@@ -122,6 +122,14 @@ export ARCHR_ENTRY_STATE="${ENTRYSTATE}"
 BASEROMNAME=${ROMNAME##*/}
 GAMEFOLDER="${ROMNAME//${BASEROMNAME}}"
 
+### Other launchers (game hubs, older scripts) pass only --core: a libretro
+### core with no --emulator is RetroArch's, not a start_<core>.sh that does
+### not exist.
+if [ -z "${EMULATOR}" ] && [ -n "${CORE}" ] &&
+   [ -f "${LIBRETRO_DIR:-/usr/lib/libretro}/${CORE}_libretro.so" ]; then
+  EMULATOR="retroarch"
+fi
+
 ### MAME 2003-Plus, the default for arcade, opens only .zip: given a .7z it
 ### reports every file of the set as NOT FOUND. Every other arcade core reads
 ### .7z; FinalBurn Neo is the one that plays best on this hardware.
