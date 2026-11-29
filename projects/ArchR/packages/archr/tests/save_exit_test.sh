@@ -102,6 +102,18 @@ check "a core without states: the game stays open" "$?|$(running)" "3|running"
 stop
 rm -f "${SWITCHER}"
 
+# The music player holds no progress: the tap just closes it, with no
+# record, no picture and no switcher.
+rm -f "${SWITCHER}" "${TMP}/osd" "${RESUME_DIR}/resume-last"
+emulator gmu.bin ":"
+game "/storage/.config/gmu/playlists/Start Music Player.sh" music gmu ""
+"${SAVE_EXIT}" switch >/dev/null 2>&1
+check "the music player: closed by the tap" "$?|$(running)" "0|closed"
+check "the music player: no record" "$([ -e "${RESUME_DIR}/resume-last" ] && echo yes || echo no)" "no"
+check "the music player: no switcher, no card" "$([ -e "${SWITCHER}" ] && echo yes || echo no)|$(cat "${TMP}/osd" 2>/dev/null)" "no|"
+check "the music player: no picture" "$(ls "${RESUME_DIR}/pictures/music" 2>/dev/null | wc -l)" "0"
+stop
+
 # No automatic state for this run (netplay, hardcore): the switcher keeps
 # the game open and says so; the battery closes it anyway.
 rm -f "${SWITCHER}" "${TMP}/osd"

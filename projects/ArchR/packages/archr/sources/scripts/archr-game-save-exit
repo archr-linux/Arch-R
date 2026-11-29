@@ -36,6 +36,10 @@
 #   mupen64plus  slot 9 on a short-lived uinput keyboard (archr-keypress):
 #                9 and F5 (save); once the .st9 file is complete, the key of
 #                the slot it had, then SIGTERM closes the game.
+#   gmu          the music player holds no progress: the switcher's tap
+#                just closes it, with no record and no switcher, as the
+#                exit hotkey does (a player who only knew that tap was left
+#                with the power button).
 #   the others   no state from outside (PPSSPP and Flycast only save to the
 #                player's current slot); battery and suspend close them with
 #                their cartridge saves.
@@ -200,23 +204,28 @@ case "${EMULATOR}" in
   duckstation)
     grep -qE '^SaveStateOnExit *= *true' "${DUCK_CFG}" 2>/dev/null && METHOD="exit"
     ;;
+  gmu) [ "${REASON}" = switch ] && METHOD=close ;;
 esac
 [ "${REASON}" = switch ] && [ "${METHOD}" = none ] && refuse
 
-# The screen as the player left it, for the switcher and the power on.
-PICTURE="${RESUME_DIR}/pictures/${PLATFORM}/${STEM//[:?*\"<>|\\]/_}.png"
-mkdir -p "${PICTURE%/*}"
-if [ -f "${PICTURE_FROM}" ]; then
-  cp -f "${PICTURE_FROM}" "${PICTURE}.$$"
-else
-  XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/var/run/0-runtime-dir}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}" \
-    "${GRIM}" "${PICTURE}.$$" 2>/dev/null
-fi
-if [ -s "${PICTURE}.$$" ]; then
-  mv -f "${PICTURE}.$$" "${PICTURE}"
-else
-  rm -f "${PICTURE}.$$"
-  PICTURE=""
+# The screen as the player left it, for the switcher and the power on;
+# none for what closes with nothing saved.
+PICTURE=""
+if [ "${METHOD}" != close ]; then
+  PICTURE="${RESUME_DIR}/pictures/${PLATFORM}/${STEM//[:?*\"<>|\\]/_}.png"
+  mkdir -p "${PICTURE%/*}"
+  if [ -f "${PICTURE_FROM}" ]; then
+    cp -f "${PICTURE_FROM}" "${PICTURE}.$$"
+  else
+    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/var/run/0-runtime-dir}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}" \
+      "${GRIM}" "${PICTURE}.$$" 2>/dev/null
+  fi
+  if [ -s "${PICTURE}.$$" ]; then
+    mv -f "${PICTURE}.$$" "${PICTURE}"
+  else
+    rm -f "${PICTURE}.$$"
+    PICTURE=""
+  fi
 fi
 
 STATE=""
@@ -236,7 +245,7 @@ if [ "${METHOD}" = key ]; then
   "${KEYPRESS}" "${SLOT:-0}"
   [ -z "${STATE}" ] && [ "${REASON}" = switch ] && refuse
 fi
-[ "${REASON}" = switch ] && : >"${SWITCHER}"
+[ "${REASON}" = switch ] && [ "${METHOD}" != close ] && : >"${SWITCHER}"
 
 # The processes to close: the names the exit shortcut kills (set_kill),
 # without its -9.
@@ -287,6 +296,11 @@ exit_state
 if alive "${PID}"; then
   echo "archr-game-save-exit: ${TARGETS} did not close, killing it" >&2
   signal KILL
+fi
+
+if [ "${METHOD}" = close ]; then
+  echo "archr-game-save-exit: ${REASON} ${EMULATOR} closed, nothing to save"
+  exit 0
 fi
 
 # The state, then the record, then the card.
