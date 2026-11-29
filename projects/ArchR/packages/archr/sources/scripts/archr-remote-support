@@ -62,7 +62,8 @@ active() { "${SYSTEMCTL}" is-active --quiet "${UNIT}" 2>/dev/null; }
 # A default route and the relay's and the inbox's names: without them the
 # session could never open, and the launcher says "no internet" at once.
 online() {
-  [ -n "$(timeout 3 ip route show default 2>/dev/null)" ] || return 1
+  # BusyBox's ip lists every route for "show default": the line itself.
+  timeout 3 ip route show default 2>/dev/null | grep -q '^default' || return 1
   timeout 5 getent hosts "${RELAY}" >/dev/null 2>&1 || return 1
   timeout 5 getent hosts "$(url_host)" >/dev/null 2>&1
 }
@@ -137,13 +138,13 @@ number() {
   grep -o "\"$1\": *[0-9]*" "${DIR}/session.json" 2>/dev/null | head -n 1 | grep -o '[0-9]*$'
 }
 
-# PUT the session to the inbox, three tries. The name is the pattern the
-# server takes: date, console id, 4 hex of the text.
+# PUT FILE (the session's text) to the inbox, TRIES times. The name is the
+# pattern the server takes: date, console id, 4 hex of the text.
 publish() {
-  local file="${DIR}/inbox.txt" id name code n
+  local file=$1 tries=$2 id name code n
   id=$(console_id) && id="_${id}"
   name="$(date +%F_%H-%M-%S)${id}_$(sha256sum "${file}" | cut -c 1-4).txt"
-  for n in 1 2 3; do
+  for n in $(seq "${tries}"); do
     code=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 30 -X PUT \
       -H 'Content-Type: text/plain; charset=utf-8' --data-binary "@${file}" \
       "${URL}/${name}" 2>/dev/null)
@@ -151,7 +152,7 @@ publish() {
       201 | 204 | 409) return 0 ;;
     esac
     log "inbox answered ${code:-nothing} (try ${n})"
-    [ "${n}" -lt 3 ] && sleep 2
+    [ "${n}" -lt "${tries}" ] && sleep 2
   done
   return 1
 }
@@ -186,6 +187,19 @@ finish() {
     write_state "state=error" "reason=${REASON}"
   else
     write_state "state=ended" "reason=${REASON}"
+  fi
+  # Then, the screen already told: the team's list drops a session that
+  # has ended ("event: support-end"); one try.
+  if [ -n "${PUBLISHED:-}" ]; then
+    {
+      echo "event: support-end"
+      echo "when: $(date '+%F %T %z')"
+      id=$(console_id) && echo "console: ${id}"
+      echo "code: ${PUBLISHED}"
+      echo "reason: ${REASON}"
+    } >"${DIR}/end.txt"
+    publish "${DIR}/end.txt" 1 || log "the inbox did not take the end"
+    rm -f "${DIR}/end.txt"
   fi
   exit 0
 }
@@ -232,12 +246,13 @@ run() {
     echo "ssh: ${ssh_cmd}"
   } >"${DIR}/inbox.txt"
   unset ssh_cmd
-  if ! publish; then
+  if ! publish "${DIR}/inbox.txt" 3; then
     log "the inbox did not take the session"
     REASON=inbox
     finish
   fi
   rm -f "${DIR}/inbox.txt"
+  PUBLISHED=${code}
   local log_file="${DIR}/state.d/upterm/upterm.log" last=""
   while :; do
     now=$(date +%s)

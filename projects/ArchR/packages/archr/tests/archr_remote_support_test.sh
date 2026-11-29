@@ -33,7 +33,9 @@ echo "uptermd.upterm.dev ssh-ed25519 AAAA relay" >"${TMP}/share/known_hosts"
 # ip: a default route unless NO_ROUTE; getent: names unless NO_DNS.
 cat >"${BIN}/ip" <<'EOF'
 #!/bin/bash
+# As BusyBox prints it: every route, the default one only when there is one.
 [ -n "${NO_ROUTE:-}" ] || echo "default via 192.168.3.1 dev wlan0"
+echo "192.168.3.0/24 dev wlan0 scope link"
 EOF
 cat >"${BIN}/getent" <<'EOF'
 #!/bin/bash
@@ -195,6 +197,9 @@ sleep 0.5
 check "the pill is sent on changes only" "$(wc -l <"${FAKE}/osd")" "${osd_lines}"
 wait "${RUN}"
 check "the deadline ends it" "$(state state) $(state reason)" "ended expired"
+check "the end goes to the inbox too" "$(sed -n 1p "${FAKE}/put-body") $(grep '^code:' "${FAKE}/put-body") $(grep '^reason:' "${FAKE}/put-body")" "event: support-end code: ${code} reason: expired"
+check "the end has no connect string" "$(grep -c ssh "${FAKE}/put-body")" "0"
+check "two PUTs: the session and its end" "$(grep -c '^curl' "${LOG}")" "2"
 check "the session stopped" "$(grep -c 'upterm session stop' "${LOG}")" "1"
 check "only the state is left" "$(ls -A "${TMP}/run")" "state"
 check "the session's process is gone" "$(kill -0 "$(cat "${FAKE}/session-pid")" 2>/dev/null && echo alive)" ""
@@ -208,6 +213,7 @@ kill -TERM "${RUN}"
 wait "${RUN}"
 check "stopped" "$(state state) $(state reason)" "ended stopped"
 check "stopped: the session too" "$(grep -c 'upterm session stop' "${LOG}")" "1"
+check "stopped: the end says so" "$(grep '^reason:' "${FAKE}/put-body")" "reason: stopped"
 check "stopped: only the state is left" "$(ls -A "${TMP}/run")" "state"
 
 # --- the session dropped by the relay ---
