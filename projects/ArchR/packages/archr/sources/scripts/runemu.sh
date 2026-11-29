@@ -304,7 +304,10 @@ function restore_ksm() {
 # runs mapper.txt: one that lost its exec bit leaves every port without
 # /tmp/gamecontrollerdb.txt (no SDL pad mapping), and the prepare restores it.
 function portmaster_ready() {
-        if [ -f /storage/roms/ports/PortMaster/control.txt ] &&
+        local pm=/storage/roms/ports/PortMaster
+        if [ -f ${pm}/control.txt ] &&
+           [ -s ${pm}/version ] && [ -s ${pm}/device_info.txt ] &&
+           [ -s ${pm}/funcs.txt ] && [ -s ${pm}/pugwash ] &&
            [ -x /storage/.config/PortMaster/mapper.txt ] &&
            cmp -s /usr/config/PortMaster/control.txt /storage/roms/ports/PortMaster/control.txt &&
            cmp -s /usr/config/PortMaster/mod_ArchR.txt /storage/roms/ports/PortMaster/mod_ArchR.txt &&
