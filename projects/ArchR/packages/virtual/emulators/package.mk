@@ -3,7 +3,7 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="6"
+PKG_REV="7"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
@@ -248,7 +248,8 @@ EOF
 
   ## Atari ST
   add_emu_core atarist retroarch hatari true
-  add_emu_core atarist hatarisa hatarisa false
+  # runemu.sh starts start_${CORE%-*}.sh: hatari-sa, start_hatari.sh.
+  add_emu_core atarist hatarisa hatari-sa false
   add_es_system atarist
   install_script "Start HATARISA.sh"
 
@@ -310,11 +311,6 @@ EOF
   add_emu_core cps1 retroarch mame2003_plus false
   add_emu_core cps1 retroarch mame2010 false
   add_emu_core cps1 retroarch fbalpha2012 false
-  case ${TARGET_ARCH} in
-    aarch64)
-      add_emu_core cps1 AdvanceMame AdvanceMame false
-      ;;
-  esac
   add_es_system cps1
 
   ### Capcom Playsystem 2
@@ -322,11 +318,6 @@ EOF
   add_emu_core cps2 retroarch mame2003_plus false
   add_emu_core cps2 retroarch mame2010 false
   add_emu_core cps2 retroarch fbalpha2012 false
-  case ${TARGET_ARCH} in
-    aarch64)
-      add_emu_core cps2 AdvanceMame AdvanceMame false
-      ;;
-  esac
   add_es_system cps2
 
   ### Capcom Playsystem 3
@@ -334,11 +325,6 @@ EOF
   add_emu_core cps3 retroarch mame2003_plus false
   add_emu_core cps3 retroarch mame2010 false
   add_emu_core cps3 retroarch fbalpha2012 false
-  case ${TARGET_ARCH} in
-    aarch64)
-      add_emu_core cps3 AdvanceMame AdvanceMame false
-      ;;
-  esac
   add_es_system cps3
 
   ### Daphne
@@ -373,10 +359,6 @@ EOF
   ### iOS
   add_emu_core ios touchhle touchhle-sa true
   add_es_system ios
-
-  ### Elektronika BK
-  add_emu_core bk retroarch bk true
-  add_es_system bk
 
   ### Nintendo Famicom
   add_emu_core famicom retroarch nestopia true
@@ -1438,8 +1420,6 @@ EOF
 
   ### Media Player
   add_emu_core mplayer mplayer mplayer true
-  # Note - there is actually no ffmpeg core, it is compiled into retroarch
-  add_emu_core mplayer retroarch ffmpeg false
   add_es_system mplayer
 
   ### Music Player
