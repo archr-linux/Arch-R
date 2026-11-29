@@ -1,0 +1,4 @@
+# Settings › System › Remote support: the keys that get into a session
+# (upterm --authorized-keys). Anyone else is refused, even with the
+# session's connect string.
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMYBkupnVdymFFW82zd9gGdaMhkHooV6HJ934UQdf0LU archr-support
