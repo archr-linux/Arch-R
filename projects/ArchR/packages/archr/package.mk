@@ -16,12 +16,14 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="97"
+PKG_REV="98"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
 # drm_tool: 055-hdmi-check and paneladj (it used to come with emulationstation).
-PKG_DEPENDS_TARGET="toolchain autostart mergerfs drm_tool"
+# upterm: archr-remote-support (Settings › System › Remote support).
+PKG_DEPENDS_TARGET="toolchain autostart mergerfs drm_tool upterm"
+PKG_PACMAN_DEPENDS="upterm"
 PKG_LONGDESC="Arch R Meta Package"
 PKG_TOOLCHAIN="make"
 
@@ -134,6 +136,9 @@ EOF
   # The compatibility runtime: the image it trusts and the ports it takes.
   install -Dm644 ${PKG_DIR}/sources/compat-debian/manifest ${INSTALL}/usr/share/archr/compat-debian/manifest
   install -Dm644 ${PKG_DIR}/sources/compat-debian/ports.list ${INSTALL}/usr/share/archr/compat-debian/ports.list
+  # Remote support: the team's key and the relay's (archr-remote-support).
+  install -Dm644 ${PKG_DIR}/sources/support/authorized_keys ${INSTALL}/usr/share/archr/support/authorized_keys
+  install -Dm644 ${PKG_DIR}/sources/support/known_hosts ${INSTALL}/usr/share/archr/support/known_hosts
 
   ### Add some quality of life customizations for hardworking devs.
   if [ -n "${LOCAL_SSH_KEYS_FILE}" ]

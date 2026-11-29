@@ -1,0 +1,289 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
+#
+# archr-remote-support: Settings › System › Remote support. Opens a terminal
+# on this console to the Arch R team through a public relay (upterm), for up
+# to 60 minutes, and only when the user allows it in the launcher.
+#
+#   archr-remote-support start   checks the network and starts the session
+#                                (exit 3: no internet; 0 when it already runs)
+#   archr-remote-support stop    ends it now
+#   archr-remote-support status  prints the state the launcher reads
+#   archr-remote-support run     the session's supervisor (started by start)
+#
+# Only the team's key gets in (/usr/share/archr/support/authorized_keys), the
+# relay's key is pinned (known_hosts there) and the session ends by itself:
+# the supervisor stops it at the deadline and systemd kills the unit a minute
+# later even if the supervisor hung. Nothing stays: the unit is transient,
+# the files live in /run and a reboot ends everything.
+#
+# The connect string goes only to the team's inbox (arch-r.io/api/reports,
+# read with a token) as "event: support"; never to the screen or a log.
+#
+# The state the launcher reads, /run/archr-remote-support/state (atomic):
+#   state=connecting|ready|ended|error
+#   reason=offline|relay|inbox|expired|stopped   (ended and error)
+#   code=K7M42Q   expires=UNIX   guests=N
+#
+# ARCHR_REMOTE_SUPPORT_DIR, _URL, _TTL (seconds), _TICK, _UPTERM, _SHARE,
+# _CURRENT_GAME, _OSD, _SYSTEMD_RUN, _SYSTEMCTL and _RELAY replace the
+# defaults (tests; _TTL also for a short session on a test console).
+
+DIR="${ARCHR_REMOTE_SUPPORT_DIR:-/run/archr-remote-support}"
+URL="${ARCHR_REMOTE_SUPPORT_URL:-https://arch-r.io/api/reports}"
+TTL="${ARCHR_REMOTE_SUPPORT_TTL:-3600}"
+TICK="${ARCHR_REMOTE_SUPPORT_TICK:-5}"
+UPTERM="${ARCHR_REMOTE_SUPPORT_UPTERM:-/usr/bin/upterm}"
+SHARE="${ARCHR_REMOTE_SUPPORT_SHARE:-/usr/share/archr/support}"
+CURRENT_GAME="${ARCHR_REMOTE_SUPPORT_CURRENT_GAME:-/run/archr/current-game}"
+OSD="${ARCHR_REMOTE_SUPPORT_OSD:-archr-osd}"
+SYSTEMD_RUN="${ARCHR_REMOTE_SUPPORT_SYSTEMD_RUN:-systemd-run}"
+SYSTEMCTL="${ARCHR_REMOTE_SUPPORT_SYSTEMCTL:-systemctl}"
+RELAY="${ARCHR_REMOTE_SUPPORT_RELAY:-uptermd.upterm.dev}"
+UNIT="archr-remote-support"
+NAME="archr-support"
+STATE="${DIR}/state"
+# Codes are read aloud and typed: no 0/O, 1/I/L.
+ALPHABET="ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+log() { echo "archr-remote-support: $*" >&2; }
+
+# KEY=VALUE lines, written whole (the launcher never sees half a file).
+write_state() {
+  local tmp="${STATE}.tmp"
+  mkdir -p "${DIR}" && chmod 700 "${DIR}" || return 1
+  printf '%s\n' "$@" >"${tmp}" && mv -f "${tmp}" "${STATE}"
+}
+state_get() { sed -n "s/^$1=//p" "${STATE}" 2>/dev/null | head -n 1; }
+
+active() { "${SYSTEMCTL}" is-active --quiet "${UNIT}" 2>/dev/null; }
+
+# A default route and the relay's and the inbox's names: without them the
+# session could never open, and the launcher says "no internet" at once.
+online() {
+  [ -n "$(timeout 3 ip route show default 2>/dev/null)" ] || return 1
+  timeout 5 getent hosts "${RELAY}" >/dev/null 2>&1 || return 1
+  timeout 5 getent hosts "$(url_host)" >/dev/null 2>&1
+}
+url_host() { local h=${URL#*://}; echo "${h%%/*}"; }
+
+start() {
+  if active; then
+    return 0
+  fi
+  online || {
+    write_state "state=error" "reason=offline"
+    return 3
+  }
+  write_state "state=connecting"
+  local env=() var
+  # The test variables reach the supervisor (a short _TTL on a console).
+  for var in "${!ARCHR_REMOTE_SUPPORT_@}" ARCHR_LAUNCHER_VERSION; do
+    [ -n "${!var:-}" ] && env+=("--setenv=${var}=${!var}")
+  done
+  # The unit dies a minute after the deadline even if the supervisor hangs.
+  "${SYSTEMD_RUN}" --quiet --collect --unit="${UNIT}" \
+    -p RuntimeMaxSec=$((TTL + 60)) -p KillMode=control-group "${env[@]}" \
+    "$(realpath "$0")" run || {
+    write_state "state=error" "reason=relay"
+    return 1
+  }
+}
+
+stop() {
+  if active; then
+    "${SYSTEMCTL}" stop "${UNIT}"
+  elif [ "$(state_get state)" = connecting ] || [ "$(state_get state)" = ready ]; then
+    # No supervisor left to say so.
+    write_state "state=ended" "reason=stopped"
+  fi
+}
+
+# 6 characters of ALPHABET.
+new_code() {
+  local code="" byte
+  for byte in $(od -An -tu1 -N64 /dev/urandom); do
+    # 248 = 8 * 31: no bias.
+    [ "${byte}" -lt 248 ] || continue
+    code+=${ALPHABET:$((byte % 31)):1}
+    [ ${#code} -eq 6 ] && break
+  done
+  echo "${code}"
+}
+
+console_id() {
+  local cmd
+  cmd=$(command -v archr-console-id) || cmd="${0%/*}/archr-console-id"
+  timeout 5 "${cmd}" 2>/dev/null | grep -xE '[0-9a-f]{12}'
+}
+
+# "R36S Soysauce · 20261127.16 · launcher 0.7.0"
+device() {
+  local model update
+  model=$(tr -d '\0' </proc/device-tree/model 2>/dev/null)
+  model=${model#Game Console }
+  update=$(cat /var/lib/archr-update/update-id 2>/dev/null)
+  [ -n "${update}" ] || update=$(sed -n 's/^VERSION_ID="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null)
+  printf '%s · %s · launcher %s' "${model% }" "${update:-?}" "${ARCHR_LAUNCHER_VERSION:-?}"
+}
+
+# The upterm session's JSON field (one string value).
+field() {
+  grep -o "\"$1\": *\"[^\"]*\"" "${DIR}/session.json" 2>/dev/null |
+    head -n 1 | sed 's/^[^:]*: *"//; s/"$//'
+}
+number() {
+  grep -o "\"$1\": *[0-9]*" "${DIR}/session.json" 2>/dev/null | head -n 1 | grep -o '[0-9]*$'
+}
+
+# PUT the session to the inbox, three tries. The name is the pattern the
+# server takes: date, console id, 4 hex of the text.
+publish() {
+  local file="${DIR}/inbox.txt" id name code n
+  id=$(console_id) && id="_${id}"
+  name="$(date +%F_%H-%M-%S)${id}_$(sha256sum "${file}" | cut -c 1-4).txt"
+  for n in 1 2 3; do
+    code=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 30 -X PUT \
+      -H 'Content-Type: text/plain; charset=utf-8' --data-binary "@${file}" \
+      "${URL}/${name}" 2>/dev/null)
+    case "${code}" in
+      201 | 204 | 409) return 0 ;;
+    esac
+    log "inbox answered ${code:-nothing} (try ${n})"
+    [ "${n}" -lt 3 ] && sleep 2
+  done
+  return 1
+}
+
+# The pill over a game (archr-osd), only while one is open.
+# Sent on changes and again every 15 s: archr-osd takes the pill away 40 s
+# after the last one, so a supervisor that died leaves nothing on screen.
+PILL=""
+PILL_AT=0
+pill() {
+  local now
+  now=$(date +%s)
+  [ "$1" = "${PILL}" ] && [ $((now - PILL_AT)) -lt 15 ] && return 0
+  PILL=$1
+  PILL_AT=${now}
+  XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/var/run/0-runtime-dir}" \
+    timeout 3 "${OSD}" send support $1 >/dev/null 2>&1 || PILL=""
+}
+
+# Ends the session, leaves only the state (no secret in it).
+REASON=stopped
+finish() {
+  trap '' TERM INT HUP
+  if [ -n "${UPTERM_ENV:-}" ]; then
+    env "${UPTERM_ENV[@]}" timeout 10 "${UPTERM}" session stop "${NAME}" >/dev/null 2>&1
+    [ -n "${UPTERM_PID:-}" ] && kill "${UPTERM_PID}" 2>/dev/null
+  fi
+  [ -n "${PILL}" ] && [ "${PILL}" != off ] && pill off
+  # Everything but the state: the connect string, upterm's log and sockets.
+  find "${DIR}" -mindepth 1 -maxdepth 1 ! -name state ! -name state.tmp -exec rm -rf {} + 2>/dev/null
+  if [ "${REASON}" = relay ] || [ "${REASON}" = inbox ]; then
+    write_state "state=error" "reason=${REASON}"
+  else
+    write_state "state=ended" "reason=${REASON}"
+  fi
+  exit 0
+}
+
+run() {
+  mkdir -p "${DIR}" && chmod 700 "${DIR}" || exit 1
+  umask 077
+  write_state "state=connecting"
+  trap finish TERM INT HUP
+  local home="${DIR}/home" code expires guests ssh_cmd joined left now minutes id
+  mkdir -p "${home}" "${DIR}/runtime" "${DIR}/config" "${DIR}/state.d"
+  # upterm keeps its sockets, log and config here, never in /storage.
+  UPTERM_ENV=(HOME="${home}" XDG_RUNTIME_DIR="${DIR}/runtime"
+    XDG_CONFIG_HOME="${DIR}/config" XDG_STATE_HOME="${DIR}/state.d")
+  code=$(new_code)
+  # The team's shell: root's own home and session bus, not upterm's.
+  if ! env "${UPTERM_ENV[@]}" timeout 40 "${UPTERM}" host --detach --accept --full-access \
+    --name "${NAME}" --authorized-keys "${SHARE}/authorized_keys" \
+    --known-hosts "${SHARE}/known_hosts" --hide-client-ip -o json \
+    -- env -u XDG_CONFIG_HOME -u XDG_STATE_HOME HOME=/storage \
+    XDG_RUNTIME_DIR=/var/run/0-runtime-dir bash -l >"${DIR}/session.json" 2>"${DIR}/upterm.err"; then
+    log "the relay did not open the session: $(tail -n 1 "${DIR}/upterm.err" 2>/dev/null)"
+    REASON=relay
+    finish
+  fi
+  ssh_cmd=$(field sshCommand)
+  UPTERM_PID=$(number pid)
+  case "${ssh_cmd}" in
+    "ssh "*"@"*) ;;
+    *)
+      log "the relay gave no connect string"
+      REASON=relay
+      finish
+      ;;
+  esac
+  expires=$(($(date +%s) + TTL))
+  {
+    echo "event: support"
+    echo "when: $(date '+%F %T %z')"
+    id=$(console_id) && echo "console: ${id}"
+    echo "code: ${code}"
+    echo "expires: ${expires}"
+    echo "device: $(device)"
+    echo "ssh: ${ssh_cmd}"
+  } >"${DIR}/inbox.txt"
+  unset ssh_cmd
+  if ! publish; then
+    log "the inbox did not take the session"
+    REASON=inbox
+    finish
+  fi
+  rm -f "${DIR}/inbox.txt"
+  local log_file="${DIR}/state.d/upterm/upterm.log" last=""
+  while :; do
+    now=$(date +%s)
+    if [ "${now}" -ge "${expires}" ]; then
+      REASON=expired
+      finish
+    fi
+    # The session's own process: gone means the relay or upterm dropped it.
+    if [ -n "${UPTERM_PID}" ] && ! kill -0 "${UPTERM_PID}" 2>/dev/null; then
+      log "the session ended on its own"
+      REASON=relay
+      finish
+    fi
+    joined=$(grep -c '"msg":"Client joined"' "${log_file}" 2>/dev/null)
+    left=$(grep -c '"msg":"Client left"' "${log_file}" 2>/dev/null)
+    guests=$((${joined:-0} - ${left:-0}))
+    [ "${guests}" -ge 0 ] || guests=0
+    local next="state=ready code=${code} expires=${expires} guests=${guests}"
+    if [ "${next}" != "${last}" ]; then
+      write_state "state=ready" "code=${code}" "expires=${expires}" "guests=${guests}"
+      last=${next}
+    fi
+    if [ -s "${CURRENT_GAME}" ]; then
+      if [ "${guests}" -gt 0 ]; then
+        pill ok
+      else
+        # As the launcher's clock reads them, never 0 before the end.
+        minutes=$(((expires - now) / 60))
+        [ "${minutes}" -ge 1 ] || minutes=1
+        pill "wait ${minutes}"
+      fi
+    elif [ -n "${PILL}" ] && [ "${PILL}" != off ]; then
+      pill off
+    fi
+    sleep "${TICK}" &
+    wait $!
+  done
+}
+
+case "${1:-}" in
+  start) start ;;
+  stop) stop ;;
+  status) cat "${STATE}" 2>/dev/null ;;
+  run) run ;;
+  *)
+    sed -n '5,13s/^# \{0,3\}//p' "$0" >&2
+    exit 2
+    ;;
+esac
