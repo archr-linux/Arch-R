@@ -3,8 +3,7 @@
 
 PKG_NAME="archr-launcher"
 PKG_VERSION="ed003a3f3d076c87a5aa76fa19f524d9a84bb040"
-# Fill once the commit is published (GitHub's archive checksum).
-PKG_SHA256=""
+PKG_SHA256="acc7f5a263f3b44e60a55a8ecec585a2cfa325192fc404e1494432dab742a0d8"
 PKG_ARCH="aarch64"
 # Bundled fonts retain their separate OFL licenses.
 PKG_LICENSE="GPL-2.0-or-later"
