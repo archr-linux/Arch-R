@@ -122,6 +122,27 @@ export ARCHR_ENTRY_STATE="${ENTRYSTATE}"
 BASEROMNAME=${ROMNAME##*/}
 GAMEFOLDER="${ROMNAME//${BASEROMNAME}}"
 
+### Other launchers that copy the systems' command line without filling it
+### (a ROM store, a game hub) pass -P%SYSTEM% and --controllers=%...%: the
+### system is the one whose folder holds the ROM (systems.cfg <path>; the
+### folder is not always the name: fbneo is fbn), and no pad list is none.
+if [[ "${PLATFORM}" == *%* || -z "${PLATFORM}" ]]; then
+  PLATFORM=""
+  case "${ROMNAME}" in
+    /storage/roms/*/* | /storage/games-external/roms/*/*)
+      ROMFOLDER=${ROMNAME#/storage/roms/}
+      ROMFOLDER=${ROMFOLDER#/storage/games-external/roms/}
+      ROMFOLDER=${ROMFOLDER%%/*}
+      PLATFORM=$(awk -v p="/storage/roms/${ROMFOLDER}" '
+        /<name>/ && !n { n = $0; sub(/.*<name>/, "", n); sub(/<\/name>.*/, "", n) }
+        /<path>/ { q = $0; sub(/.*<path>/, "", q); sub(/<\/path>.*/, "", q); if (q == p) { print n; exit } }
+        /<\/system>/ { n = "" }' "${SYSTEMS_CFG:-/usr/share/archr/systems.cfg}" 2>/dev/null)
+      : "${PLATFORM:=${ROMFOLDER}}"
+      ;;
+  esac
+fi
+[[ "${CONTROLLERCONFIG}" == *%* ]] && CONTROLLERCONFIG=""
+
 ### Other launchers (game hubs, older scripts) pass only --core: a libretro
 ### core with no --emulator is RetroArch's, not a start_<core>.sh that does
 ### not exist.
