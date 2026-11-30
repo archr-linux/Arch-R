@@ -42,13 +42,15 @@ if [ ! -d "/storage/roms/ports/PortMaster" ]; then
 fi
 
 # A power cut on a card left dirty can leave PortMaster's own files empty
-# (version, device_info.txt...): control.txt then sets no device, and every
-# port fails ("pm_finish: command not found", "controller_info.: No such
-# file"). Put the bundled release back over it; the ports and runtimes in
-# libs stay, and PortMaster updates itself from there.
+# or zero-filled (version, device_info.txt...): control.txt then sets no
+# device, and every port fails ("pm_finish: command not found", "ignored
+# null byte", a runtime harbourmaster cannot fetch). Put the bundled
+# release back over it; the ports and runtimes in libs stay, and PortMaster
+# updates itself from there.
 if [ -d /storage/roms/ports/PortMaster ]; then
-    for f in version device_info.txt funcs.txt pugwash; do
-        if [ ! -s "/storage/roms/ports/PortMaster/${f}" ]; then
+    for f in version device_info.txt funcs.txt pugwash harbourmaster; do
+        f="/storage/roms/ports/PortMaster/${f}"
+        if [ ! -s "${f}" ] || ! tr -d '\000' <"${f}" | cmp -s - "${f}"; then
             unzip -o -q /usr/config/PortMaster/release/PortMaster.zip -d /storage/roms/ports/ 2>/dev/null &&
                 chmod +x /storage/roms/ports/PortMaster/PortMaster.sh
             break
