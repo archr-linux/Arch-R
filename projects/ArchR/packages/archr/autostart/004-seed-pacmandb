@@ -20,6 +20,10 @@
 # (report 1b189b0d). Every update check seeds on demand anyway, so the
 # early seed is only a head start: run it as its own unit and move on.
 
+# A port that turned /roms or /roms2 into a directory stops every update
+# (pacman will not put the link over it): the links come back first.
+/usr/bin/archr-update links >/dev/null 2>&1 || :
+
 mkdir -p /storage/.pacman/db
 systemd-run --no-block --collect --quiet --unit=archr-pacman-seed \
   -p Nice=10 -p IOSchedulingClass=idle \

@@ -229,7 +229,7 @@ network_ok() {
 
 usage() {
     cat <<EOF
-Usage: ${0##*/} [check [--json]|update [--progress] [--from TAR]|offline [--json]|info|seed|version]
+Usage: ${0##*/} [check [--json]|update [--progress] [--from TAR]|offline [--json]|info|seed|links|version]
 
   check     Sync repo metadata and report whether updates are available.
             --json: one JSON report for frontends.
@@ -240,6 +240,7 @@ Usage: ${0##*/} [check [--json]|update [--progress] [--from TAR]|offline [--json
             --json: one JSON report for frontends.
   info      Show current OS version, channel, and configured mirror.
   seed      Record this image's packages in an empty pacman database.
+  links     Put /roms and /roms2 back as links when they became directories.
   version   Print the system's version.
   release   Print the release the system has reached (its image's, or a later one updated to).
 
@@ -1270,6 +1271,12 @@ cmd_info() {
 # Seeding needs no network (004-seed-pacmandb runs it at boot).
 if [ "${1:-}" = seed ]; then
     seed_local_db
+    exit $?
+fi
+# /roms and /roms2 back as links (restore_links), also at boot: a console
+# whose update already failed on them gets them back before the next one.
+if [ "${1:-}" = links ]; then
+    restore_links
     exit $?
 fi
 if [ "${1:-}" = version ]; then
