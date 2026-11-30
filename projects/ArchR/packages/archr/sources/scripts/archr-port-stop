@@ -45,11 +45,24 @@ parents() {
 }
 
 # The port's script: a child of the runner with the ROM as an argument.
+# Else one running another script of the ROM's own folder, by any name of
+# it: an installer that ends with "exec bash /roms/ports/<the app>.sh" (a
+# ROM store's) is that script now, and the shortcut found nothing to close.
 script_pid() {
-  local pid arg
-  for pid in $(awk -v p="${RUNNER}" '$2 == p {print $1}' <<<"${TREE}"); do
+  local pid arg dir
+  local kids
+  kids=$(awk -v p="${RUNNER}" '$2 == p {print $1}' <<<"${TREE}")
+  for pid in ${kids}; do
     while IFS= read -r -d '' arg; do
       [ "${arg}" = "${ROM}" ] && { echo "${pid}"; return 0; }
+    done 2>/dev/null <"${PROC}/${pid}/cmdline"
+  done
+  dir=$(readlink -f -- "${ROM%/*}" 2>/dev/null) || return 1
+  [ -n "${dir}" ] || return 1
+  for pid in ${kids}; do
+    while IFS= read -r -d '' arg; do
+      case "${arg}" in /*.sh | /*.SH) ;; *) continue ;; esac
+      [ "$(readlink -f -- "${arg%/*}" 2>/dev/null)" = "${dir}" ] && { echo "${pid}"; return 0; }
     done 2>/dev/null <"${PROC}/${pid}/cmdline"
   done
   return 1
