@@ -8,6 +8,14 @@ REQUESTED_MODE="${*}"
 SUSPEND_MODE=$(get_setting system.suspendmode)
 SLEEP_CONF="/storage/.config/sleep.conf.d/sleep.conf"
 
+# logind restarted several times in a row ("default" re-enters this script
+# through the quirk, then a rollback) hits systemd's start limit and stays
+# down: clear that count before each restart.
+restart_logind() {
+  systemctl reset-failed systemd-logind 2>/dev/null
+  systemctl restart systemd-logind
+}
+
 if [ ! "${REQUESTED_MODE}" = "${SUSPEND_MODE}" ]; then
   # A free-form mode becomes SuspendState= verbatim: accept only states
   # the kernel offers, before anything is touched.
@@ -78,7 +86,7 @@ SuspendState=${REQUESTED_MODE}
 EOF
       ;;
   esac
-  [ ${RC} = 0 ] && systemctl restart systemd-logind &&
+  [ ${RC} = 0 ] && restart_logind &&
     set_setting system.suspendmode ${1} || RC=1
   if [ ${RC} != 0 ]; then
     # Nothing new is persisted: restore the previous config (or its
@@ -94,7 +102,7 @@ EOF
     else
       del_setting system.suspendmode
     fi || echo "suspendmode: could not restore system.suspendmode" >&2
-    systemctl restart systemd-logind ||
+    restart_logind ||
       echo "suspendmode: systemd-logind did not restart, see journalctl -u systemd-logind" >&2
     exit 1
   fi
