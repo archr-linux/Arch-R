@@ -717,6 +717,53 @@ move_unowned() {
     return "${moved}"
 }
 
+# Moves what $1 holds into $2, entry by entry, without overwriting:
+# directories on both sides merge, and what is left in $1 (a file $2
+# already has) stays there.
+merge_into() {
+    local entry name
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ -e "${entry}" ] || [ -L "${entry}" ] || continue
+        name="${entry##*/}"
+        if [ ! -e "$2/${name}" ] && [ ! -L "$2/${name}" ]; then
+            mv -- "${entry}" "$2/${name}" || return 1
+        elif [ -d "${entry}" ] && [ ! -L "${entry}" ] && [ -d "$2/${name}" ]; then
+            merge_into "${entry}" "$2/${name}" || return 1
+        fi
+    done
+    return 0
+}
+
+# The archr package ships /roms and /roms2 as links. A port or a script
+# that turned one into a real directory stops every update halfway
+# through ("extract: not overwriting dir with file /roms"). The link
+# comes back before pacman runs: what the directory held merges into
+# the ROMs partition (/roms, nothing there overwritten), and what is
+# left (a file the partition already has, or /roms2's content) moves
+# into MOVED_DIR, path kept.
+restore_links() {
+    local link target dest
+    for link in /roms:/storage/roms /roms2:/run/archr/card2; do
+        target="${link#*:}"
+        link="${link%%:*}"
+        [ -d "${link}" ] && [ ! -L "${link}" ] || continue
+        if [ "${link}" = /roms ] && [ -d "${target}" ]; then
+            merge_into "${link}" "${target}" || return 1
+            find "${link}" -mindepth 1 -depth -type d -empty -delete 2>/dev/null
+        fi
+        if [ -n "$(ls -A -- "${link}" 2>/dev/null)" ]; then
+            dest="${MOVED_DIR}/$(date '+%Y%m%d-%H%M%S')"
+            mkdir -p "${dest}${link%/*}" && mv -- "${link}" "${dest}${link}" || return 1
+            logf "${link} held files that are now in ${dest}${link}"
+        else
+            rmdir -- "${link}" || return 1
+        fi
+        ln -s "${target}" "${link}" || return 1
+        logf "${link} was a directory: the link to ${target} is back"
+    done
+    return 0
+}
+
 run_install() {
     local rc line conflict
     # Past this point nothing stops pacman: not this script's signals, not
@@ -773,6 +820,7 @@ run_install() {
 # (often what the new kernel fixes) then boots the new kernel and the next
 # run finishes the rest. The linux package depends on nothing.
 install_upgrade() {
+    restore_links || fail install "Install failed." "could not restore the /roms link"
     if [ "${COUNT}" -gt 1 ] && grep -q '^linux ' <<<"$1"; then
         INSTALL_ARGS=(-S --needed linux)
         run_install
