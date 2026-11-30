@@ -52,5 +52,11 @@ databases) stay unmanaged; the managed set is exactly the defs directory.
   tool and cannot be reproduced; none of the platform pads needs it).
 * RetroArch cfg and es_input block: semantically exact (key/value sets);
   comments, blank lines and ordering are not preserved by `write`.
+* `extra_vendors` lists other vendor ids the same pad reports under another
+  driver; each one adds a GUID (and its es_input block) with the same
+  mapping. `r36s_Gamepad` carries `[0]`: archr-singleadc-joypad reports
+  vendor 0 when the DTB leaves `joypad-vendor` out (the eeclone DTB did),
+  and SDL then builds the name GUID. With no line for it SDL guesses
+  a = BTN_SOUTH, so A and B came out swapped outside RetroArch.
 * `sdl_mapping` may be a per-GUID dict when buses legitimately differ
   (retrogame_joypad ships guide:b10 only on the 0x19 bus line).
