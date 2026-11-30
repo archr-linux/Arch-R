@@ -12,11 +12,23 @@
 #  - a kernel state saved before (an older launcher offered them) goes
 #    back to "off", the same as an empty key.
 #
-# Runs in two roles: at boot, and from the suspendmode script when the
-# user picks "default".
+# Settings › Battery and power › Real sleep (experimental) sets
+# system.suspend.experimental=1 (issue #73): then nothing is forced, the
+# launcher offers the kernel's states and the user picks one, at their
+# own risk. Switching it off brings the sleep mode back to "off".
+#
+# Runs in three roles: at boot, from the suspendmode script when the user
+# picks "default", and from the launcher when the option changes.
 . /etc/profile
 
 mkdir -p /storage/.config/profile.d
+if [ "$(get_setting system.suspend.experimental)" = "1" ]; then
+  cat <<CFG >/storage/.config/profile.d/030-suspend-kernel
+DEVICE_SUSPEND_KERNEL="true"
+CFG
+  exit 0
+fi
+
 cat <<CFG >/storage/.config/profile.d/030-suspend-kernel
 DEVICE_SUSPEND_KERNEL="false"
 CFG
