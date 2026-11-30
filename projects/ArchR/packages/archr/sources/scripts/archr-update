@@ -90,15 +90,25 @@
 #     created=), archr.db and archr.db.sig (the repo db and its signature),
 #     changelog.txt and the .pkg.tar.zst files, all top-level.
 #
+#   A delta (scripts/repo/gen-offline-delta, archr-update-<id>-from-<base>.tar)
+#   is the same with base=<id> in archr-update.txt and a signed manifest,
+#   archr-delta.txt and archr-delta.txt.sig: it carries only the packages
+#   that changed since that one update, so it installs only on a console
+#   whose installed update id is exactly the base. The full file installs
+#   from any version. Consoles from before deltas refuse a delta as invalid.
+#
 #   archr-update offline [--json]
 #     Creates the folder when missing, then reads only the manifest and
 #     changelog of every bundle in it (no extraction) and reports the
-#     newest one (by id; one of this console's channel first). One JSON line and exit 0 in both cases:
+#     best one: of this console's channel first, then one that installs
+#     here, then the newest id. One JSON line and exit 0 in both cases:
 #       {"found":false}
 #       {"found":true,"file":"/storage/roms/update/archr-update.tar",
-#        "id":"20261113.4","channel":"stable","newer":true,
+#        "id":"20261113.4","channel":"stable","newer":true,"base":"",
 #        "current":"20261112.6","changelog":["- ...","- ..."]}
-#     newer compares the ids only; a bundle is installable when newer is
+#     newer: the file installs here as far as its manifest tells: its id is
+#     newer than the installed one and, for a delta, base (empty for a full
+#     file) is the installed id. A bundle is installable when newer is
 #     true and channel is this console's. changelog: the "- " lines of the
 #     bundle's changelog.txt above the first id not newer than current
 #     (only the first id's lines when current is empty). Without --json,
@@ -125,6 +135,18 @@
 #       offline-incomplete  this console needs a package the bundle does
 #                           not carry: older than every supported image,
 #                           reflash                                (75)
+#       offline-base        a delta whose base is not the installed update
+#                           id: download the full file             (75)
+#       offline-mismatch    a delta for the installed id, but an installed
+#                           package of the base's db is older than the
+#                           base's (the console is not really on it) (75)
+#     A delta is checked before anything is unpacked or changed: its base
+#     against the installed id, then the manifest's signature (the Arch R
+#     key in pacman's keyring, the same key as the db's), its id, base and
+#     channel against archr-update.txt, the installed packages against the
+#     base's (none older), and the tar's packages against the manifest's list; once
+#     unpacked, the sha256 of the db and of every package. Any failure
+#     leaves the system as it was.
 #
 #   Everything, pacman's output included, is appended to
 #   /storage/.config/archr-update.log. Check and update hold
@@ -153,6 +175,7 @@
 : "${ARCHR_UPDATE_OFFLINE_DIR:=/storage/roms/update}"
 : "${OFFLINE_WORK:=/storage/.archr-update-offline}"
 : "${MOVED_DIR:=/storage/.config/archr-update-moved}"
+: "${PACMAN_GNUPG:=/etc/pacman.d/gnupg}"
 # Extra pacman options: the offline path's temporary config; empty online.
 PACMAN_ARGS=()
 # The install transaction run_install runs: the whole upgrade, or one package.
@@ -320,7 +343,7 @@ fail() {
         *) echo "${2}${3:+: ${3}}" ;;
     esac
     case "$1" in
-        busy|network|battery|space|cancelled|offline-invalid|offline-old|offline-incomplete) exit 75 ;;
+        busy|network|battery|space|cancelled|offline-invalid|offline-old|offline-incomplete|offline-base|offline-mismatch) exit 75 ;;
     esac
     exit 1
 }
@@ -806,7 +829,7 @@ cmd_update_progress() {
 
 INCOMPLETE_MESSAGE="This update file lacks packages this console needs: the console is older than every image the file supports. Reflash the latest image."
 # The names a bundle holds, all top-level.
-BUNDLE_ENTRY='^(archr-update\.txt|archr\.db|archr\.db\.sig|changelog\.txt|[A-Za-z0-9@._+:-]+\.pkg\.tar\.zst)$'
+BUNDLE_ENTRY='^(archr-update\.txt|archr-delta\.txt|archr-delta\.txt\.sig|archr\.db|archr\.db\.sig|changelog\.txt|[A-Za-z0-9@._+:-]+\.pkg\.tar\.zst)$'
 
 # An update id: the date, then an optional .N (20261113, 20261113.4).
 is_update_id() {
@@ -848,11 +871,21 @@ read_manifest() {
     B_ID=""
     B_CHANNEL=""
     B_CREATED=""
+    B_BASE=""
     text="$(tar -xOf "$1" archr-update.txt 2>/dev/null | head -c 4096 | tr -d '\r')" || return 1
     B_ID="$(printf '%s\n' "${text}" | sed -n 's/^id=//p' | head -n 1)"
     B_CHANNEL="$(printf '%s\n' "${text}" | sed -n 's/^channel=//p' | head -n 1)"
     B_CREATED="$(printf '%s\n' "${text}" | sed -n 's/^created=//p' | head -n 1)"
-    is_update_id "${B_ID}" && [[ ${B_CHANNEL} =~ ^[a-z][a-z0-9-]*$ ]]
+    # A delta names the one update it installs on.
+    B_BASE="$(printf '%s\n' "${text}" | sed -n 's/^base=//p' | head -n 1)"
+    is_update_id "${B_ID}" && [[ ${B_CHANNEL} =~ ^[a-z][a-z0-9-]*$ ]] &&
+        { [ -z "${B_BASE}" ] || is_update_id "${B_BASE}"; }
+}
+
+# The bundle installs on a console whose installed update id is $1: any
+# full file, a delta only on its base.
+bundle_fits() {
+    [ -z "${B_BASE}" ] || [ "${B_BASE}" = "$1" ]
 }
 
 # changelog_json TAR CURRENT: the "- " lines of the bundle's changelog.txt
@@ -883,20 +916,28 @@ changelog_json() {
 }
 
 cmd_offline() {
-    local tar best="" best_id="" best_channel="" best_own="" own current newer=false
+    local tar best="" best_id="" best_channel="" best_own="" best_fits="" best_base="" own fits current newer=false
     # The folder shows on the card once looked for, for the player to find.
     mkdir -p "${ARCHR_UPDATE_OFFLINE_DIR}" 2>/dev/null
+    current="$(installed_update_id)"
     for tar in "${ARCHR_UPDATE_OFFLINE_DIR}"/archr-update*.tar; do
         [ -f "${tar}" ] && read_manifest "${tar}" || continue
         own=""
         [ "${B_CHANNEL}" = "${OFFLINE_CHANNEL}" ] && own=1
-        # One for this console's channel first, then the newest id.
+        fits=""
+        bundle_fits "${current}" && fits=1
+        # One for this console's channel first, then one that installs
+        # here (a full file, or a delta from this console's update), then
+        # the newest id.
         if [ -z "${best}" ] || { [ -n "${own}" ] && [ -z "${best_own}" ]; } ||
-           { [ "${own}" = "${best_own}" ] && id_newer "${B_ID}" "${best_id}"; }; then
+           { [ "${own}" = "${best_own}" ] && [ -n "${fits}" ] && [ -z "${best_fits}" ]; } ||
+           { [ "${own}" = "${best_own}" ] && [ "${fits}" = "${best_fits}" ] && id_newer "${B_ID}" "${best_id}"; }; then
             best="${tar}"
             best_id="${B_ID}"
             best_channel="${B_CHANNEL}"
             best_own="${own}"
+            best_fits="${fits}"
+            best_base="${B_BASE}"
         fi
     done
     if [ -z "${best}" ]; then
@@ -907,14 +948,15 @@ cmd_offline() {
         fi
         return 0
     fi
-    current="$(installed_update_id)"
-    id_newer "${best_id}" "${current}" && newer=true
+    [ -n "${best_fits}" ] && id_newer "${best_id}" "${current}" && newer=true
     if [ "$1" = --json ]; then
-        printf '{"found":true,"file":%s,"id":%s,"channel":%s,"newer":%s,"current":%s,"changelog":%s}\n' \
+        printf '{"found":true,"file":%s,"id":%s,"channel":%s,"newer":%s,"base":%s,"current":%s,"changelog":%s}\n' \
             "$(json "${best}")" "$(json "${best_id}")" "$(json "${best_channel}")" "${newer}" \
-            "$(json "${current}")" "$(changelog_json "${best}" "${current}")"
+            "$(json "${best_base}")" "$(json "${current}")" "$(changelog_json "${best}" "${current}")"
     elif [ -z "${best_own}" ]; then
         echo "${best} (update ${best_id}) is for the ${best_channel} channel; this console is on ${BRANCH}."
+    elif [ -z "${best_fits}" ]; then
+        echo "${best} (update ${best_id}) is only for consoles on update ${best_base}; this console is on ${current:-no recorded update}. Use the full file."
     elif [ "${newer}" = true ]; then
         echo "${best} brings update ${best_id} (installed: ${current:-none}). Install it with: ${0##*/} update --from ${best}"
     else
@@ -924,17 +966,94 @@ cmd_offline() {
 }
 
 # Only regular files, all top-level, with a bundle's names and its four
-# fixed files.
+# fixed files; a delta's two manifest files when it is one (B_BASE), never
+# otherwise. The packages' names go to WORK/packages.
 bundle_listing_ok() {
-    local kind name fixed=0
+    local kind name fixed=0 delta=0
     tar -tvf "$1" >"${WORK}/listing" 2>/dev/null || return 1
+    : >"${WORK}/packages"
     while read -r kind name; do
         [ "${kind}" = - ] && [[ ${name} =~ ${BUNDLE_ENTRY} ]] || return 1
         case "${name}" in
             archr-update.txt|archr.db|archr.db.sig|changelog.txt) fixed=$((fixed + 1)) ;;
+            archr-delta.txt|archr-delta.txt.sig) delta=$((delta + 1)) ;;
+            *) echo "${name}" >>"${WORK}/packages" ;;
         esac
     done < <(awk '{ print substr($1, 1, 1), $NF }' "${WORK}/listing")
-    [ "${fixed}" -eq 4 ]
+    [ "${fixed}" -eq 4 ] || return 1
+    if [ -n "${B_BASE}" ]; then
+        [ "${delta}" -eq 2 ]
+    else
+        [ "${delta}" -eq 0 ]
+    fi
+}
+
+# The message of a delta that is not for this console.
+base_message() {
+    echo "This file is only for consoles on update ${B_BASE}. This console is on ${1:-no recorded update}: download the full file."
+}
+
+# A delta's manifest, read and checked before anything is unpacked: its
+# signature by the Arch R key, its fields against archr-update.txt and the
+# installed id, the installed packages against the base's and the tar's
+# packages against its list. Fails (and exits) on the first fault.
+check_delta() {
+    local tar=$1 current=$2 status signer m_id m_base m_channel line
+    mkdir -p "${WORK}/delta"
+    tar -xOf "${tar}" archr-delta.txt 2>/dev/null | head -c 4194304 | tr -d '\r' >"${WORK}/delta/manifest"
+    tar -xOf "${tar}" archr-delta.txt.sig 2>/dev/null | head -c 65536 >"${WORK}/delta/manifest.sig"
+    [ -s "${WORK}/delta/manifest" ] && [ -s "${WORK}/delta/manifest.sig" ] ||
+        fail offline-invalid "This is not a readable Arch R update file; copy it again."
+    clock_from_bundle
+    ensure_key
+    # GOODSIG (a good signature by a valid key) and VALIDSIG, whose last
+    # field is the primary key: the Arch R key, not any key of the keyring.
+    status="$(LC_ALL=C gpg --homedir "${PACMAN_GNUPG}" --batch --no-auto-key-retrieve --status-fd 1 \
+        --verify "${WORK}/delta/manifest.sig" "${WORK}/delta/manifest" 2>>"${UPDATE_LOG}")"
+    signer="$(printf '%s\n' "${status}" | awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" { print $NF; exit }')"
+    if ! printf '%s\n' "${status}" | grep -q '^\[GNUPG:\] GOODSIG ' || [ "${signer}" != "${ARCHR_KEY}" ]; then
+        fail offline-invalid "The update file was refused: its manifest is not signed by Arch R." \
+            "$(printf '%s\n' "${status}" | grep -m 1 'BADSIG\|ERRSIG\|EXPKEYSIG\|REVKEYSIG\|NO_PUBKEY')"
+    fi
+    m_id="$(sed -n 's/^id=//p' "${WORK}/delta/manifest" | head -n 1)"
+    m_base="$(sed -n 's/^base=//p' "${WORK}/delta/manifest" | head -n 1)"
+    m_channel="$(sed -n 's/^channel=//p' "${WORK}/delta/manifest" | head -n 1)"
+    [ "$(sed -n '1p' "${WORK}/delta/manifest")" = format=1 ] && [ "${m_id}" = "${B_ID}" ] &&
+        [ "${m_base}" = "${B_BASE}" ] && [ "${m_channel}" = "${B_CHANNEL}" ] ||
+        fail offline-invalid "The update file was refused: its manifest does not match the file." \
+            "manifest: id=${m_id} base=${m_base} channel=${m_channel}"
+    # The signed base, once more against the installed id.
+    [ "${m_base}" = "${current}" ] || fail offline-base "$(base_message "${current}")"
+    # On the base, no installed package of the base's db is older than the
+    # base's: a stale id, a package the file would not carry. A newer one
+    # stays as pacman leaves it (an image built after the base: the R36S
+    # had a newer commander than the repo's), as with the full file.
+    local name have want
+    while read -r name have want; do
+        [ "$(vercmp "${have}" "${want}")" -lt 0 ] &&
+            fail offline-mismatch "This console's packages are older than those of update ${B_BASE}: download the full file." \
+                "installed ${name} ${have} (${want})"
+    done < <(LC_ALL=C pacman -Q 2>/dev/null | awk '
+        FNR == NR { if ($1 == "have") want[$2] = $3; next }
+        ($1 in want) && want[$1] != $2 { print $1, $2, want[$1] }' "${WORK}/delta/manifest" -)
+    # Exactly the packages the manifest lists, no more, no fewer.
+    sed -n 's/^pkg [0-9a-f]\{64\} //p' "${WORK}/delta/manifest" | sort >"${WORK}/delta/listed"
+    sort "${WORK}/packages" | cmp -s - "${WORK}/delta/listed" ||
+        fail offline-invalid "The update file was refused: its packages are not the manifest's."
+}
+
+# Unpacked: the db and every package against the manifest's sha256.
+check_delta_sums() {
+    local sum file want
+    want="$(sed -n 's/^db=\([0-9a-f]\{64\}\)$/\1/p' "${WORK}/delta/manifest" | head -n 1)"
+    sum="$(sha256sum "${OFFLINE_WORK}/archr.db" 2>/dev/null | cut -c1-64)"
+    [ -n "${want}" ] && [ "${sum}" = "${want}" ] ||
+        fail offline-invalid "The update file is damaged; copy it again." "sha256 mismatch: archr.db"
+    while read -r _ want file; do
+        sum="$(sha256sum "${OFFLINE_WORK}/${file}" 2>/dev/null | cut -c1-64)"
+        [ "${sum}" = "${want}" ] ||
+            fail offline-invalid "The update file is damaged; copy it again." "sha256 mismatch: ${file}"
+    done < <(grep '^pkg ' "${WORK}/delta/manifest")
 }
 
 # Unpacks the bundle into OFFLINE_WORK with extract lines; SIGTERM or the
@@ -999,12 +1118,15 @@ cmd_update_offline() {
     [ "${B_CHANNEL}" = "${OFFLINE_CHANNEL}" ] ||
         fail offline-invalid "This update file is for the ${B_CHANNEL} channel; this console is on ${OFFLINE_CHANNEL}."
     current="$(installed_update_id)"
+    # A delta for another update stops here, before anything else.
+    bundle_fits "${current}" || fail offline-base "$(base_message "${current}")"
     id_newer "${B_ID}" "${current}" ||
         fail offline-old "This update file (${B_ID}) is not newer than the installed update (${current})."
     low="$(battery_low)" &&
         fail battery "Battery at ${low}%; connect the charger (needs ${MIN_BATTERY}%)."
     old="$(os_version)"
-    logf "update: from ${tar} (${B_ID}, ${TOTAL} bytes)"
+    [ -n "${B_BASE}" ] && check_delta "${tar}" "${current}"
+    logf "update: from ${tar} (${B_ID}${B_BASE:+ from ${B_BASE}}, ${TOTAL} bytes)"
     rm -rf "${OFFLINE_WORK}"
     mkdir -p "${OFFLINE_WORK%/*}"
     space=$(df -Pk "${OFFLINE_WORK%/*}" 2>/dev/null | awk 'NR == 2 { print $4 }')
@@ -1013,6 +1135,7 @@ cmd_update_offline() {
     fi
     mkdir -p "${OFFLINE_WORK}" || fail install "Cannot create ${OFFLINE_WORK}."
     run_extract "${tar}"
+    [ -n "${B_BASE}" ] && check_delta_sums
     offline_conf || fail sync "No [archr] repository in ${PACMAN_CONF}."
     PACMAN_ARGS=(--config "${WORK}/pacman.conf")
     seed_local_db >>"${UPDATE_LOG}" 2>&1 ||

@@ -121,3 +121,25 @@ building from a git worktree, whose history lives outside the checkout.
 any more (a build dir keeps trees of renamed or dropped packages, such as
 the old `*-sa` emulators); the packages that replace them carry
 `PKG_REPLACES`.
+
+## Small update for one version (gen-offline-delta)
+
+`gen-offline-delta` writes, next to the full bundle, up to three small
+files `archr-update-<id>-from-<base>.tar` with only the packages whose
+version changed since one exact update, the new update's signed db and a
+manifest (`archr-delta.txt`, signed with the repo key) naming the base,
+each package's sha256 and the base's packages. `archr-update` installs one
+only when the console's installed update id is exactly the base (else
+`offline-base`, nothing touched); the script header has the format and
+the checks.
+
+```sh
+# the policy: the update before, the last update of each of the two
+# earlier days; bases whose archr-update cannot read a delta are skipped
+scripts/repo/gen-offline-delta --auto repo-out-3.0.207-inc /tmp/deltas \
+    repo-out-3.0.*-inc
+```
+
+Each delta goes to the `offline` release with the full file:
+`npm run updates:add -- <full.tar> /tmp/deltas/*.tar` in archr-website
+lists it under its update as "only for consoles on version <base>".

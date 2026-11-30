@@ -638,6 +638,145 @@ wait "${RUN}"
 check "cancel file during the extract" "$(field reason <"${TMP}/out") $([ -e "${TMP}/run/cancel" ] && echo left || echo gone)" "cancelled gone"
 rm -f "${TMP}/state/update-id"
 
+### A delta: only on its exact base, signed, every sha256 checked
+# A fake gpg: a signature is "good:<sha256 of the file>"; the primary key
+# it names is the Arch R key unless FAKE_SIGNER says otherwise.
+cat >"${TMP}/bin/gpg" <<'EOF'
+#!/bin/bash
+echo "gpg $*" >>"${FAKE}/calls"
+sig="${@: -2:1}" file="${@: -1}"
+if [ "$(cat "${sig}")" = "good:$(sha256sum "${file}" | cut -c1-64)" ]; then
+  echo "[GNUPG:] GOODSIG 8A762D5706C602A1 ArchR Master <keys@arch-r.io>"
+  echo "[GNUPG:] VALIDSIG 1111111111111111111111110D6AC52FDF8F1252 2026-11-30 1 0 4 0 22 10 00 ${FAKE_SIGNER:-0CB282379EBB394EF380AEB98A762D5706C602A1}"
+else
+  echo "[GNUPG:] BADSIG 8A762D5706C602A1 ArchR Master <keys@arch-r.io>"
+fi
+EOF
+chmod +x "${TMP}/bin/gpg"
+# delta FILE ID BASE: a delta of the offered packages for consoles on BASE,
+# whose packages are the installed ones. DELTA_* change one thing in it.
+delta() {
+  local stage="${TMP}/stage" n v s f
+  rm -rf "${stage}"
+  mkdir -p "${stage}"
+  printf 'id=%s\nchannel=stable\ncreated=2026-11-13T12:00:00Z\nbase=%s\n' "$2" "${DELTA_TXT_BASE:-$3}" >"${stage}/archr-update.txt"
+  printf '%s\n\n- Delta fix.\n%s\n\n- Older fix.\n' "$2" "$3" >"${stage}/changelog.txt"
+  echo db >"${stage}/archr.db"
+  echo sig >"${stage}/archr.db.sig"
+  {
+    printf 'format=1\nid=%s\nbase=%s\nchannel=stable\ncreated=2026-11-13T12:00:00Z\n' "$2" "$3"
+    printf 'db=%s\n' "$(sha256sum "${stage}/archr.db" | cut -c1-64)"
+    while read -r n v s; do
+      f="${n}-${v}-aarch64.pkg.tar.zst"
+      head -c $((s * 100)) /dev/zero >"${stage}/${f}"
+      printf 'pkg %s %s\n' "$(sha256sum "${stage}/${f}" | cut -c1-64)" "${f}"
+    done <"${TMP}/offered"
+    awk '{ print "have", $1, $2 }' "${TMP}/installed"
+  } >"${stage}/archr-delta.txt"
+  echo "good:$(sha256sum "${stage}/archr-delta.txt" | cut -c1-64)" >"${stage}/archr-delta.txt.sig"
+  [ -n "${DELTA_BAD_SIG:-}" ] && echo "good:0" >"${stage}/archr-delta.txt.sig"
+  [ -n "${DELTA_EXTRA:-}" ] && echo x >"${stage}/extra-1-1-aarch64.pkg.tar.zst"
+  [ -n "${DELTA_CORRUPT:-}" ] && echo corrupt >>"${stage}/retroarch-1.22.0-1-aarch64.pkg.tar.zst"
+  (cd "${stage}" && command tar -cf "$1" archr-update.txt archr-delta.txt archr-delta.txt.sig changelog.txt archr.db archr.db.sig ./*.pkg.tar.zst --transform 's#^\./##')
+}
+
+ARGS=(offline --json)
+offline_reset
+delta "${CARD}/archr-update-20261113.4-from-20261112.6.tar" 20261113.4 20261112.6
+OUT=$(run)
+check "delta scan: on its base it installs" "$(field id <<<"${OUT}")|$(field newer <<<"${OUT}")|$(field base <<<"${OUT}")|$(field current <<<"${OUT}")" \
+  "20261113.4|true|20261112.6|20261112.6"
+offline_reset
+delta "${CARD}/archr-update-20261113.4-from-20261112.5.tar" 20261113.4 20261112.5
+OUT=$(run)
+check "delta scan: another base does not install" "$(field newer <<<"${OUT}")|$(field base <<<"${OUT}")|$(field current <<<"${OUT}")" \
+  "false|20261112.5|20261112.6"
+bundle "${CARD}/archr-update-20261113.3.tar" 20261113.3
+check "delta scan: a full file that installs wins over a newer delta that does not" \
+  "$(field file <<<"$(run)")|$(field newer <<<"$(run)")" "${CARD}/archr-update-20261113.3.tar|true"
+check "scan of a full file: base is empty" "$(field base <<<"$(run)")" ""
+rm -f "${CARD}/archr-update-20261113.3.tar"
+ARGS=(offline)
+check "delta scan: a human line" "$(run)" \
+  "${CARD}/archr-update-20261113.4-from-20261112.5.tar (update 20261113.4) is only for consoles on update 20261112.5; this console is on 20261112.6. Use the full file."
+
+# The wrong base: refused at once, nothing read, unpacked or run.
+offline_reset
+delta "${CARD}/d.tar" 20261113.4 20261112.5
+ARGS=(update --from "${CARD}/d.tar")
+OUT=$(run)
+check "delta, wrong base: offline-base, exit 75" "$?|$(field reason <<<"${OUT}")|$(field changed <<<"${OUT}")" "75|offline-base|false"
+check "delta, wrong base: the message" "$(field message <<<"${OUT}")" \
+  "This file is only for consoles on update 20261112.5. This console is on 20261112.6: download the full file."
+check "delta, wrong base: no pacman, no gpg, nothing unpacked, file kept, id kept" \
+  "$(cat "${TMP}/calls" 2>/dev/null | grep -c '^pacman\|^gpg')|$(count "${TMP}/storage")|$(ls "${CARD}")|$(cat "${TMP}/state/update-id")" \
+  "0|0|d.tar|20261112.6"
+offline_reset
+rm -f "${TMP}/state/update-id"
+delta "${CARD}/d.tar" 20261113.4 20261112.6
+check "delta on a console never updated: offline-base" "$(run | field message)" \
+  "This file is only for consoles on update 20261112.6. This console is on no recorded update: download the full file."
+
+# The right base: installed.
+offline_reset
+delta "${CARD}/d.tar" 20261113.4 20261112.6
+OUT=$(FAKE_PING=1 run)
+check "delta on its base: done, exit 0" "$?|$(field phase <<<"${OUT}")|$(field count <<<"${OUT}")" "0|done|2"
+check "delta on its base: signature checked with pacman's keyring" \
+  "$(grep -c "^gpg --homedir /etc/pacman.d/gnupg .*--verify " "${TMP}/calls")" 1
+check "delta on its base: id recorded, file and work dir gone" \
+  "$(cat "${TMP}/state/update-id")|$(count "${CARD}")|$(count "${TMP}/storage")" "20261113.4|0|0"
+
+# Every fault of the file: refused, nothing installed, the id kept.
+refused() {
+  check "$1" "$(field reason <<<"${OUT}")|$(cat "${TMP}/calls" 2>/dev/null | grep -c '^pacman -Su\|^pacman -S ')|$(count "${TMP}/storage")|$(cat "${TMP}/state/update-id")" \
+    "$2|0|0|20261112.6"
+}
+offline_reset
+DELTA_BAD_SIG=1 delta "${CARD}/d.tar" 20261113.4 20261112.6
+OUT=$(run)
+refused "delta, bad signature: offline-invalid, nothing done" offline-invalid
+offline_reset
+delta "${CARD}/d.tar" 20261113.4 20261112.6
+OUT=$(run FAKE_SIGNER=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA)
+refused "delta signed by another key of the keyring: offline-invalid" offline-invalid
+offline_reset
+DELTA_TXT_BASE=20261112.6 delta "${CARD}/d.tar" 20261113.4 20261112.5
+OUT=$(run)
+refused "delta whose archr-update.txt lies about the base: offline-invalid" offline-invalid
+offline_reset
+delta "${CARD}/d.tar" 20261113.4 20261112.6
+cp "${TMP}/installed" "${TMP}/installed.saved"
+printf 'linux 6.12.94-3\nretroarch 1.21.0-2\n' >"${TMP}/installed"
+OUT=$(run)
+refused "delta on a console with a package older than the base's: offline-mismatch" offline-mismatch
+check "offline-mismatch names the package" "$(field line <<<"${OUT}")" "installed retroarch 1.21.0-2 (1.21.0-3)"
+offline_reset
+mv "${TMP}/installed.saved" "${TMP}/installed"
+delta "${CARD}/d.tar" 20261113.4 20261112.6
+cp "${TMP}/installed" "${TMP}/installed.saved"
+printf 'linux 6.12.94-3\nretroarch 1.21.0-4\n' >"${TMP}/installed"
+OUT=$(FAKE_PING=1 run)
+check "a package newer than the base's (image built later) does not stop it" "$(field phase <<<"${OUT}")|$(cat "${TMP}/state/update-id")" "done|20261113.4"
+echo 20261112.6 >"${TMP}/state/update-id"
+mv "${TMP}/installed.saved" "${TMP}/installed"
+offline_reset
+DELTA_EXTRA=1 delta "${CARD}/d.tar" 20261113.4 20261112.6
+OUT=$(run)
+refused "delta with a package the manifest does not list: offline-invalid" offline-invalid
+offline_reset
+DELTA_CORRUPT=1 delta "${CARD}/d.tar" 20261113.4 20261112.6
+OUT=$(run)
+refused "delta with a damaged package: offline-invalid after unpacking, nothing installed" offline-invalid
+check "damaged package: named" "$(field line <<<"${OUT}")" "sha256 mismatch: retroarch-1.22.0-1-aarch64.pkg.tar.zst"
+# A full file carrying a delta's manifest files is not a valid file.
+offline_reset
+delta "${TMP}/d.tar" 20261113.4 20261112.6
+(cd "${TMP}/stage" && sed -i '/^base=/d' archr-update.txt && command tar -cf "${CARD}/d.tar" archr-update.txt archr-delta.txt archr-delta.txt.sig changelog.txt archr.db archr.db.sig)
+OUT=$(run)
+refused "manifest files without base=: offline-invalid" offline-invalid
+rm -f "${TMP}/state/update-id"
+
 ### version: the recorded one only when newer than the image's
 ARGS=(version)
 rm -rf "${TMP}/state"
