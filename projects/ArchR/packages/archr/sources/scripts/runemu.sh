@@ -126,22 +126,61 @@ GAMEFOLDER="${ROMNAME//${BASEROMNAME}}"
 ### (a ROM store, a game hub) pass -P%SYSTEM% and --controllers=%...%: the
 ### system is the one whose folder holds the ROM (systems.cfg <path>; the
 ### folder is not always the name: fbneo is fbn), and no pad list is none.
-if [[ "${PLATFORM}" == *%* || -z "${PLATFORM}" ]]; then
-  PLATFORM=""
-  case "${ROMNAME}" in
-    /storage/roms/*/* | /storage/games-external/roms/*/*)
-      ROMFOLDER=${ROMNAME#/storage/roms/}
-      ROMFOLDER=${ROMFOLDER#/storage/games-external/roms/}
-      ROMFOLDER=${ROMFOLDER%%/*}
-      PLATFORM=$(awk -v p="/storage/roms/${ROMFOLDER}" '
-        /<name>/ && !n { n = $0; sub(/.*<name>/, "", n); sub(/<\/name>.*/, "", n) }
-        /<path>/ { q = $0; sub(/.*<path>/, "", q); sub(/<\/path>.*/, "", q); if (q == p) { print n; exit } }
-        /<\/system>/ { n = "" }' "${SYSTEMS_CFG:-/usr/share/archr/systems.cfg}" 2>/dev/null)
-      : "${PLATFORM:=${ROMFOLDER}}"
-      ;;
+### Such a launcher names the ROM by the paths ArkOS and dArkOS use (/roms,
+### /roms2), or by the second card's own.
+function rom_platform() {
+  local rom=$1 folder platform
+  case "${rom}" in
+    /storage/roms/*/*) folder=${rom#/storage/roms/} ;;
+    /roms/*/*) folder=${rom#/roms/} ;;
+    /roms2/*/*) folder=${rom#/roms2/} ;;
+    /run/archr/roms2/*/*) folder=${rom#/run/archr/roms2/} ;;
+    /run/archr/card2/*/*) folder=${rom#/run/archr/card2/} ;;
+    /storage/games-external/roms/*/*) folder=${rom#/storage/games-external/roms/} ;;
+    /storage/games-external/*/*) folder=${rom#/storage/games-external/} ;;
+    *) return 0 ;;
   esac
+  folder=${folder%%/*}
+  platform=$(awk -v p="/storage/roms/${folder}" '
+    /<name>/ && !n { n = $0; sub(/.*<name>/, "", n); sub(/<\/name>.*/, "", n) }
+    /<path>/ { q = $0; sub(/.*<path>/, "", q); sub(/<\/path>.*/, "", q); if (q == p) { print n; exit } }
+    /<\/system>/ { n = "" }' "${SYSTEMS_CFG:-/usr/share/archr/systems.cfg}" 2>/dev/null)
+  echo "${platform:-${folder}}"
+}
+if [[ "${PLATFORM}" == *%* || -z "${PLATFORM}" ]]; then
+  PLATFORM=$(rom_platform "${ROMNAME}")
 fi
 [[ "${CONTROLLERCONFIG}" == *%* ]] && CONTROLLERCONFIG=""
+
+### Nor do they all read <core default="true">: a system's command with no
+### core (or %CORE% as is) runs the default core of the emulator it names,
+### else the system's default emulator and core (the first when none is
+### marked), as EmulationStation would. N64 came with --emulator=mupen64plus
+### and no core: start_.sh.
+function system_core() { # SYSTEM [EMULATOR] -> "emulator core"
+  awk -v s="$1" -v want="${2:-}" '
+    /<system>/ { named = 0; insys = 0 }
+    /<name>/ && !named { named = 1; n = $0; sub(/.*<name>/, "", n); sub(/<\/name>.*/, "", n); insys = (n == s) }
+    !insys { next }
+    /<emulator / { e = $0; sub(/.*<emulator[^>]*name="/, "", e); sub(/".*/, "", e) }
+    /<core[ >]/ && (want == "" || e == want) {
+      c = $0; sub(/.*<core[^>]*>/, "", c); sub(/<\/core>.*/, "", c)
+      if (first == "") first = e " " c
+      if (pick == "" && $0 ~ /default="true"/) pick = e " " c
+    }
+    /<\/system>/ { exit }
+    END { if (pick != "") print pick; else if (first != "") print first }' \
+    "${SYSTEMS_CFG:-/usr/share/archr/systems.cfg}" 2>/dev/null
+}
+[[ "${CORE}" == *%* ]] && CORE=""
+[[ "${EMULATOR}" == *%* ]] && EMULATOR=""
+if [ -z "${CORE}" ] && [ -n "${PLATFORM}" ]; then
+  read -r DEFAULT_EMULATOR DEFAULT_CORE <<<"$(system_core "${PLATFORM}" "${EMULATOR}")"
+  if [ -n "${DEFAULT_CORE}" ]; then
+    EMULATOR=${DEFAULT_EMULATOR}
+    CORE=${DEFAULT_CORE}
+  fi
+fi
 
 ### Other launchers (game hubs, older scripts) pass only --core: a libretro
 ### core with no --emulator is RetroArch's, not a start_<core>.sh that does
@@ -365,6 +404,9 @@ function port_dir() {
 # PortMaster's own tools (gptokeyb, oga_controls...) lose it the same way
 # when the PortMaster folder was copied from a PC or another system: the
 # port then runs without its controls ("gptokeyb: Permission denied").
+# Its unpacked runtimes too: a LÖVE port that runs love_11.5's $LOVE_RUN
+# itself (not our love shim) died on "env: .../love.aarch64: Permission
+# denied".
 function port_programs() {
         find "$1" -maxdepth "$2" -type f ! -perm -u+x \( ! -name '*.*' -o -name '*.sh' \
                 -o -name '*.aarch64' -o -name '*.arm64' -o -name '*.armhf' -o -name '*.bin' \
@@ -417,7 +459,8 @@ function port_exec_bits() {
         local dir file magic
         dir=$(port_dir "$1")
         { [ -n "${dir}" ] && port_programs "${dir}" 4
-          port_programs /storage/roms/ports/PortMaster 1; } |
+          port_programs /storage/roms/ports/PortMaster 1
+          port_programs /storage/roms/ports/PortMaster/runtimes 2; } |
         while IFS= read -r -d '' file; do
                 magic=$(head -c 4 "${file}" 2>/dev/null | od -An -c | tr -d ' ')
                 case "${magic}" in

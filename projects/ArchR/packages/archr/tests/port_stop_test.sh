@@ -87,4 +87,23 @@ sleep 0.3
 check "it is killed" "$(alive "${STUCK}")" gone
 check "and the kill is said" "$(cat "${TMP}/err")" "archr-port-stop: My Port.sh did not close, killing it"
 
+# An installer that ends with "exec bash <the app>.sh", by another name of
+# the folder (/roms/ports for /storage/roms/ports): that script is the port.
+ln -s "${TMP}/roms (ports)" "${TMP}/alias"
+INST="${TMP}/roms (ports)/Installer.sh"
+printf '#!/bin/bash\nexec bash "%s/alias/App.sh"\n' "${TMP}" >"${INST}"
+printf '#!/bin/bash\nsleep 300 &\nwait\n' >"${TMP}/roms (ports)/App.sh"
+bash "${TMP}/runner" "${INST}" &
+R3=$!
+RUNNERS="${RUNNERS} ${R3}"
+sleep 0.5
+printf '%s\n%s\nports\n' "${INST}" "${R3}" >"${CURRENT_GAME}"
+P3=$(pgrep -P "${R3}" -f "/App.sh$" | head -1)
+H3=$(pgrep -P "${R3}" -f "^bash -c sleep 300; :" | head -1)
+bash "${STOP}"
+check "the installer's app: exit status" "$?" 0
+sleep 0.3
+check "the app it became is gone" "$(alive "${P3}")" gone
+check "the helper beside it stays" "$(alive "${H3}")" alive
+
 exit "${FAILED}"
