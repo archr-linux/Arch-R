@@ -81,8 +81,13 @@ def sdl_guid(name, bus, vendor, product, version):
 
 
 def guids_for(pad):
-    return [sdl_guid(pad['name'], bus, pad['vendor'], pad['product'],
-                     pad['version']) for bus in pad['buses']]
+    # extra_vendors: the same pad as another driver reports it. The R36S
+    # pad is vendor 1 on odroidgo3-joypad, while archr-singleadc-joypad
+    # defaults to vendor 0 when a DTB (the eeclone one before the fix, or an
+    # old image) leaves joypad-vendor out. Vendor 0 gives the name GUID.
+    vendors = [pad['vendor']] + pad.get('extra_vendors', [])
+    return [sdl_guid(pad['name'], bus, vendor, pad['product'], pad['version'])
+            for vendor in vendors for bus in pad['buses']]
 
 
 # ---------------------------------------------------------------------------

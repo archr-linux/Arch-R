@@ -110,6 +110,12 @@
         compatible = "archr-singleadc-joypad";
 
         joypad-name = "r36s_Gamepad";
+        /* The same identity as the R36S pad (odroidgo3-joypad hardcodes
+         * vendor 1). This driver defaults to vendor 0, and then SDL builds
+         * a name GUID that no gamecontrollerdb line knows: it guesses
+         * a = BTN_SOUTH and A/B come out swapped in the launcher and every
+         * SDL program, while RetroArch (matched by name) stays right. */
+        joypad-vendor = <0x0001>;
         joypad-product = <0x1188>;
         joypad-revision = <0x0188>;
 

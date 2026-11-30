@@ -1,6 +1,9 @@
 {
   "name": "r36s_Gamepad",
   "vendor": 1,
+  "extra_vendors": [
+    0
+  ],
   "product": 4488,
   "version": 392,
   "buses": [
