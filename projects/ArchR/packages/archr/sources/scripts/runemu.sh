@@ -303,11 +303,17 @@ function restore_ksm() {
 # that changed control.txt or mod_ArchR.txt, must not depend on it. control.txt
 # runs mapper.txt: one that lost its exec bit leaves every port without
 # /tmp/gamecontrollerdb.txt (no SDL pad mapping), and the prepare restores it.
+# A file a power cut left empty, or zero-filled (its length kept, its bytes
+# NUL): either breaks PortMaster ("ignored null byte", every port failing).
+function pm_file_ok() {
+        [ -s "$1" ] && tr -d '\000' <"$1" | cmp -s - "$1"
+}
 function portmaster_ready() {
         local pm=/storage/roms/ports/PortMaster
         if [ -f ${pm}/control.txt ] &&
-           [ -s ${pm}/version ] && [ -s ${pm}/device_info.txt ] &&
-           [ -s ${pm}/funcs.txt ] && [ -s ${pm}/pugwash ] &&
+           pm_file_ok ${pm}/version && pm_file_ok ${pm}/device_info.txt &&
+           pm_file_ok ${pm}/funcs.txt && pm_file_ok ${pm}/pugwash &&
+           pm_file_ok ${pm}/harbourmaster &&
            [ -x /storage/.config/PortMaster/mapper.txt ] &&
            cmp -s /usr/config/PortMaster/control.txt /storage/roms/ports/PortMaster/control.txt &&
            cmp -s /usr/config/PortMaster/mod_ArchR.txt /storage/roms/ports/PortMaster/mod_ArchR.txt &&
