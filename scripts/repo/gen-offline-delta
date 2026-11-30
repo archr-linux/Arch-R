@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
+#
+# gen-offline-delta: the small update file, only for consoles on one exact
+# update (the base).
+#
+# Usage:
+#   gen-offline-delta REPO_DIR BASE_REPO_DIR OUT
+#       One delta from BASE_REPO_DIR's update to REPO_DIR's.
+#   gen-offline-delta --auto REPO_DIR OUT_DIR CANDIDATE_REPO_DIR...
+#       The policy: up to three deltas for REPO_DIR's update, written to
+#       OUT_DIR as archr-update-<id>-from-<base>.tar, from these bases among
+#       the candidates (repo-out dirs of earlier updates), without repeats:
+#         1. the update right before it;
+#         2. the last update of the most recent earlier day;
+#         3. the last update of the day before that.
+#       A player without network installs the newest file each time and is
+#       left on one of those. Anyone else takes the full file
+#       (gen-offline-update), which works from any version.
+#
+#   REPO_DIR / BASE_REPO_DIR  published repo dirs (repo-out): archr.db.tar.gz
+#             and its .sig, changelog.txt (first line: the update id) and the
+#             .pkg.tar.zst files.
+#   CHANNEL   the manifest's channel (default stable), as gen-offline-update.
+#   SIGNER    the key that signs the manifest (default 0D6AC52FDF8F1252, the
+#             key that signs the repo db).
+#   ALLOW_OLD_BASE=1  also from a base whose archr-update cannot read a delta
+#             (tests only: such a console refuses the file as invalid).
+#
+# The file has the full bundle's layout (gen-offline-update) plus a signed
+# manifest; it is one uncompressed tar, top-level entries only:
+#   archr-update.txt     id=, channel=, created=, base=<the exact base id>
+#   archr-delta.txt      the manifest (below)
+#   archr-delta.txt.sig  its detached signature by SIGNER
+#   changelog.txt        the new update's
+#   archr.db, .sig       the NEW update's whole db and its signature
+#   *.pkg.tar.zst        every package whose version is not the base's
+# The manifest, one field per line:
+#   format=1
+#   id=<new id>  base=<base id>  channel=<channel>  created=<UTC>
+#   db=<sha256 of archr.db>
+#   pkg <sha256> <file>      each package the file carries
+#   have <name> <version>    each package of the base's db
+# archr-update installs it only when the console's installed update id is
+# the base, the signature is good and every sha256 matches, and every
+# installed package of the base's db has the base's version; else it
+# refuses and changes nothing. Consoles from before deltas refuse it too
+# (archr-delta.txt is not a name their archr-update accepts).
+
+set -euo pipefail
+
+CHANNEL="${CHANNEL:-stable}"
+SIGNER="${SIGNER:-0D6AC52FDF8F1252}"
+ALLOW_OLD_BASE="${ALLOW_OLD_BASE:-}"
+
+die() { echo "gen-offline-delta: $*" >&2; exit 1; }
+TOP="$(mktemp -d)"
+trap 'rm -rf "${TOP}"' EXIT
+[[ ${CHANNEL} =~ ^[a-z][a-z0-9-]*$ ]] || die "bad CHANNEL '${CHANNEL}'"
+
+is_id() { [[ $1 =~ ^[0-9]{8}(\.[0-9]+)?$ ]]; }
+# id_newer A B: A is a later update id than B.
+id_newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]; }
+
+repo_id() {
+    local id
+    [ -f "$1/changelog.txt" ] || return 1
+    id="$(sed -n '1s/^[[:space:]]*\([^[:space:]]*\)[[:space:]]*$/\1/p' "$1/changelog.txt")"
+    is_id "${id}" && echo "${id}"
+}
+
+repo_db() {
+    local db="$1/archr.db.tar.gz"
+    [ -e "${db}" ] || db="$1/archr.db"
+    [ -f "${db}" ] && echo "${db}"
+}
+
+# "name version filename" of every desc in a repo db.
+db_list() {
+    local dir
+    dir="$(mktemp -d -p "${TOP}")"
+    tar -xf "$1" -C "${dir}" || return 1
+    find "${dir}" -type f -name desc -print0 | sort -z | xargs -0 -r awk '
+        function flush() { if (name != "") print name, ver, (file == "" ? "-" : file) }
+        FNR == 1 { flush(); name = ver = file = key = "" }
+        /^%[A-Z0-9]+%$/ { key = $0; next }
+        /^$/ { key = ""; next }
+        key == "%NAME%" && name == "" { name = $0 }
+        key == "%VERSION%" && ver == "" { ver = $0 }
+        key == "%FILENAME%" && file == "" { file = $0 }
+        END { flush() }'
+    rm -rf "${dir}"
+}
+
+# The base's archr-update reads deltas: a console on that update can install
+# the file. Its archr package is read from the base repo.
+base_reads_deltas() {
+    local file
+    file="$(awk '$1 == "archr" { print $3; exit }' "$2")"
+    [ -n "${file}" ] && [ -f "$1/${file}" ] &&
+        tar --zstd -xOf "$1/${file}" usr/bin/archr-update 2>/dev/null | grep -q 'archr-delta\.txt'
+}
+
+# make_delta REPO_DIR BASE_REPO_DIR OUT
+make_delta() {
+    local repo=$1 base=$2 out=$3 id base_id db sig work stage tmp="" count size created file sum
+    id="$(repo_id "${repo}")" || die "${repo}: changelog.txt's first line is not an update id"
+    base_id="$(repo_id "${base}")" || die "${base}: changelog.txt's first line is not an update id"
+    id_newer "${id}" "${base_id}" || die "the base ${base_id} is not older than ${id}"
+    db="$(repo_db "${repo}")" || die "no archr.db.tar.gz in ${repo}"
+    sig="${db}.sig"
+    [ -f "${sig}" ] || die "no signature ${sig}: consoles only accept a signed db"
+    local base_db
+    base_db="$(repo_db "${base}")" || die "no archr.db.tar.gz in ${base}"
+
+    work="$(mktemp -d -p "${TOP}")"
+    db_list "${db}" >"${work}/new.list" || die "cannot read ${db}"
+    db_list "${base_db}" >"${work}/base.list" || die "cannot read ${base_db}"
+    [ -s "${work}/new.list" ] && [ -s "${work}/base.list" ] || die "an empty db"
+    if [ -z "${ALLOW_OLD_BASE}" ] && ! base_reads_deltas "${base}" "${work}/base.list"; then
+        echo "gen-offline-delta: skipping base ${base_id}: its archr-update cannot install a delta" >&2
+        return 3
+    fi
+
+    # Every package whose name and version the base's db does not have.
+    awk 'FNR == NR { have[$1 " " $2] = 1; next } !(($1 " " $2) in have) { print $3 }' \
+        "${work}/base.list" "${work}/new.list" >"${work}/selected"
+    while read -r file; do
+        [[ ${file} =~ ^[A-Za-z0-9@._+:-]+\.pkg\.tar\.zst$ ]] || die "unexpected package file name in the db: '${file}'"
+        [ -f "${repo}/${file}" ] || die "selected package missing in ${repo}: ${file}"
+    done <"${work}/selected"
+    count=$(wc -l <"${work}/selected" | tr -d ' ')
+
+    stage="${work}/stage"
+    mkdir -p "${stage}"
+    created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf 'id=%s\nchannel=%s\ncreated=%s\nbase=%s\n' "${id}" "${CHANNEL}" "${created}" "${base_id}" >"${stage}/archr-update.txt"
+    cp -L "${repo}/changelog.txt" "${stage}/changelog.txt"
+    cp -L "${db}" "${stage}/archr.db"
+    cp -L "${sig}" "${stage}/archr.db.sig"
+    {
+        printf 'format=1\nid=%s\nbase=%s\nchannel=%s\ncreated=%s\n' "${id}" "${base_id}" "${CHANNEL}" "${created}"
+        printf 'db=%s\n' "$(sha256sum "${stage}/archr.db" | cut -c1-64)"
+        while read -r file; do
+            sum="$(sha256sum "${repo}/${file}" | cut -c1-64)"
+            printf 'pkg %s %s\n' "${sum}" "${file}"
+        done <"${work}/selected"
+        awk '{ print "have", $1, $2 }' "${work}/base.list"
+    } >"${stage}/archr-delta.txt"
+    gpg --batch --yes --quiet --local-user "${SIGNER}" --detach-sign \
+        -o "${stage}/archr-delta.txt.sig" "${stage}/archr-delta.txt" ||
+        die "cannot sign the manifest with ${SIGNER}"
+    LC_ALL=C gpg --batch --status-fd 1 --verify "${stage}/archr-delta.txt.sig" "${stage}/archr-delta.txt" 2>/dev/null |
+        grep -q '^\[GNUPG:\] VALIDSIG ' || die "the manifest's signature does not verify"
+    {
+        printf '%s\n' archr-update.txt archr-delta.txt archr-delta.txt.sig changelog.txt archr.db archr.db.sig
+        while read -r file; do
+            ln -s "$(realpath "${repo}/${file}")" "${stage}/${file}"
+            printf '%s\n' "${file}"
+        done <"${work}/selected"
+    } >"${work}/members"
+
+    mkdir -p "$(dirname "${out}")"
+    tmp="$(mktemp "$(dirname "${out}")/.$(basename "${out}").XXXXXX")"
+    # GNU format: BusyBox tar on the console reads its long names.
+    if ! tar -C "${stage}" -c -h -f "${tmp}" --format=gnu --owner=0 --group=0 --numeric-owner \
+        --no-recursion -T "${work}/members"; then
+        rm -f "${tmp}"
+        die "cannot write ${out}"
+    fi
+    chmod 644 "${tmp}"
+    mv -f "${tmp}" "${out}"
+    rm -rf "${work}"
+    size=$(stat -c %s "${out}")
+    echo "gen-offline-delta: ${out}: ${base_id} -> ${id} (${CHANNEL}), ${count} packages, ${size} bytes ($((size / 1024)) KiB)"
+}
+
+# The policy's bases for REPO_DIR among the candidates, one dir per line.
+pick_bases() {
+    local repo=$1 id dir cid day
+    shift
+    id="$(repo_id "${repo}")" || die "${repo}: changelog.txt's first line is not an update id"
+    local -A dir_of=()
+    for dir in "$@"; do
+        cid="$(repo_id "${dir}")" || continue
+        id_newer "${id}" "${cid}" || continue
+        dir_of["${cid}"]="${dir}"
+    done
+    [ ${#dir_of[@]} -gt 0 ] || return 0
+    local ids previous days
+    ids="$(printf '%s\n' "${!dir_of[@]}" | sort -V)"
+    previous="$(tail -n 1 <<<"${ids}")"
+    # The earlier days, newest first, and the last update of each.
+    days="$(cut -c1-8 <<<"${ids}" | sort -u | awk -v today="${id:0:8}" '$1 < today' | sort -r | head -n 2)"
+    {
+        echo "${previous}"
+        for day in ${days}; do
+            grep "^${day}" <<<"${ids}" | sort -V | tail -n 1
+        done
+    } | awk '!seen[$0]++' | while read -r cid; do
+        echo "${dir_of[${cid}]}"
+    done
+}
+
+if [ "${1:-}" = --auto ]; then
+    shift
+    [ $# -ge 2 ] || die "usage: ${0##*/} --auto REPO_DIR OUT_DIR CANDIDATE_REPO_DIR..."
+    repo=$1 outdir=$2
+    shift 2
+    id="$(repo_id "${repo}")" || die "${repo}: changelog.txt's first line is not an update id"
+    made=0
+    while read -r base; do
+        [ -n "${base}" ] || continue
+        base_id="$(repo_id "${base}")"
+        rc=0
+        make_delta "${repo}" "${base}" "${outdir}/archr-update-${id}-from-${base_id}.tar" || rc=$?
+        case "${rc}" in
+            0) made=$((made + 1)) ;;
+            3) ;;
+            *) exit "${rc}" ;;
+        esac
+    done < <(pick_bases "${repo}" "$@")
+    echo "gen-offline-delta: ${made} delta(s) for ${id}"
+    exit 0
+fi
+
+[ $# -eq 3 ] || die "usage: ${0##*/} REPO_DIR BASE_REPO_DIR OUT | --auto REPO_DIR OUT_DIR CANDIDATE_REPO_DIR..."
+rc=0
+make_delta "$1" "$2" "$3" || rc=$?
+exit "${rc}"
