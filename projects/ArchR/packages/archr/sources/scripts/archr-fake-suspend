@@ -365,6 +365,17 @@ ENABLE_CORE_PARKING="$(get_setting system.suspend.park_cores)"
 # On suspend, should DPMS be used
 ENABLE_DPMS="$(get_setting system.suspend.dpms)"
 [[ "${ENABLE_DPMS}" = "" ]] && ENABLE_DPMS="1"
+# A panel that needs its init sequence sent in video mode (archr,init-in-
+# video-mode: the R45H/R46H 1024x768 panels, patch 062) only comes up
+# because U-Boot already lit it: powered off by DPMS, it came back black
+# with lines, then faded to white, until a reboot (an R45H V22, 01/12).
+# On those the sleep cuts the backlight only and leaves the panel on.
+for PANEL_NODE in /proc/device-tree/dsi@*/panel@*; do
+  if [[ -e "${PANEL_NODE}/archr,init-in-video-mode" ]]; then
+    ENABLE_DPMS="0"
+    break
+  fi
+done
 
 # flag files
 PID=$$
