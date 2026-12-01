@@ -18,6 +18,9 @@
 ###                                  ssid<TAB>security<TAB>signal<TAB>connected<TAB>known
 ###                                  (format in /usr/bin/iwd_get-networks)
 ###     wifictl forget <ssid>        drop the saved iwd profile(s) of <ssid>
+###     wifictl saved-key <ssid>     print the passphrase iwd saved for <ssid>
+###                                  (exit 1 when it has none): the UI joins a
+###                                  known network without asking again
 ###     wifictl boot-off             boot with Wi-Fi saved off: the radio off
 ###                                  and the mux to the external port
 ###
@@ -84,7 +87,7 @@ if [ -z "${WIFI_DEV}" ] || [ ! -d "/sys/class/net/${WIFI_DEV}" ]; then
       done
     fi
   fi
-  if [ -z "${WIFI_DEV}" ] && [ "${1}" != "forget" ]; then
+  if [ -z "${WIFI_DEV}" ] && [ "${1}" != "forget" ] && [ "${1}" != "saved-key" ]; then
     echo "wifictl: no WiFi interface" >&2
     exit 1
   fi
@@ -591,6 +594,20 @@ case "${1}" in
     else
       list_wifi
     fi
+    ;;
+  saved-key)
+    # A senha que o iwd guardou para a rede: Passphrase= no perfil que o
+    # wifictl grava, ou PreSharedKey= (64 hex) num perfil gravado pelo
+    # próprio iwd ao conectar. Sem perfil ou sem nenhuma das duas, sai 1
+    # e a interface pede a senha.
+    SSID="${2}"
+    [ -n "${SSID}" ] || exit 1
+    PROFILE="/var/lib/iwd/$(encode_iwd_name "${SSID}").psk"
+    [ -r "${PROFILE}" ] || exit 1
+    KEY=$(sed -n 's/^Passphrase=//p' "${PROFILE}" | head -n 1)
+    [ -n "${KEY}" ] || KEY=$(sed -n 's/^PreSharedKey=\([0-9A-Fa-f]\{64\}\)$/\1/p' "${PROFILE}" | head -n 1)
+    [ -n "${KEY}" ] || exit 1
+    printf '%s\n' "${KEY}"
     ;;
   forget)
     # Só o SSID do argumento: sem ele o SSID cairia no wifi.ssid salvo
