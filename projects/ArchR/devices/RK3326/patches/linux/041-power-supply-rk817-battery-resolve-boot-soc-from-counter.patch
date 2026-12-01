@@ -1,10 +1,11 @@
+From: Chris Morgan <macroalpha82@gmail.com>
+Date: Mon, 02 Nov 2026 08:39:40 -0600
+Subject: [PATCH V2 2/4] power: supply: rk817-charger: Resolve boot state of charge from the coulomb counter
+
 From: Chris Morgan <macromorgan@hotmail.com>
-Date: Wed, 3 Sep 2026 10:00:00 -0500
-Subject: [PATCH 2/2] power: supply: rk817-battery: Resolve boot state of
- charge from the columb counter
 
 The boot state of charge comes from PWRON_VOL when OFF_CNT reads three
-or more and from the columb counter otherwise, and both fail in the
+or more and from the coulomb counter otherwise, and both fail in the
 field.
 
 PWRON_VOL is sampled at the power-on instant. A power-on caused by
@@ -22,15 +23,16 @@ OFF_CNT into a flag it never uses, consults PWRON_VOL only when
 BAT_CON marks a new battery, and adopts the counter when it diverges
 from the saved capacity ("system halt last time").
 
-Do the same. Keep the PWRON_VOL lookup for the first boot. Otherwise
-take the counter, capped at full, unless it reads zero or negative,
-in which case keep the saved soc, which is at most one update
-interval old. Then read the
-relax voltage pair every update interval and, while the battery is
-resting and the pair disagrees with the tracked soc by more than 5%,
-re-init the counter from it. The pair is a true open circuit voltage,
-so this corrects a counter that is wrong by any amount, and it is the
-mechanism the BSP driver uses at resume.
+Keep the PWRON_VOL lookup for the first boot, but "guess" the SoC on
+boot based on available signals such as the stored NVRAM value, the
+state of charge from the battery voltage (which would be high if
+charging, or low if discharging, but based on testing within about
+10% of the actual value), and the value reported by the gauge. Then,
+periodically read the OCV value reported when it is available and
+use that to adjust the gauge if it differs too much from what the
+OCV says the state of charge should be. This combined with calibrating
+to full when the battery stops charging while plugged in should give
+us a better way to report an accurate value of the battery's SOC.
 
 Expose PWRON_VOL as POWER_SUPPLY_PROP_VOLTAGE_BOOT and the current
 rested pair as POWER_SUPPLY_PROP_VOLTAGE_OCV, -ENODATA while the
@@ -38,22 +40,22 @@ battery is not resting.
 
 Log the counter, saved soc and battery voltage at boot, as the BSP logs
 its saved and present capacity, so a counter that diverged from the
-saved soc is visible.
+saved soc is visible. Report it when debugging is enabled so as to not
+spam the dmesg log otherwise.
 
 Fixes: 11cb8da0189b ("power: supply: Add charger driver for Rockchip RK817")
-Suggested-by: Jacob Cook <jacobmcook1984@gmail.com>
 Co-developed-by: Jacob Cook <jacobmcook1984@gmail.com>
 Signed-off-by: Jacob Cook <jacobmcook1984@gmail.com>
 Signed-off-by: Chris Morgan <macromorgan@hotmail.com>
 
-Rebased for Linux 6.12 after the RK3326 battery calibration patch;
-retain system_wq (the system_percpu_wq name is not available here).
-
+[ArchR: backported to 6.12 (system_wq); applied in place of the earlier
+ version of this patch.]
 ---
 diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_charger.c
+index 0b33991..689f7bc 100644
 --- a/drivers/power/supply/rk817_charger.c
 +++ b/drivers/power/supply/rk817_charger.c
-@@ -95,6 +95,15 @@
+@@ -95,6 +95,15 @@ struct rk817_charger {
  	int bat_voltage_min_design_uv;
  	int bat_voltage_max_design_uv;
  
@@ -69,7 +71,72 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  	/* Values updated periodically by driver for display. */
  	int charge_now_uah;
  	int volt_avg_uv;
-@@ -327,6 +336,42 @@
+@@ -167,6 +176,20 @@ static int rk817_chg_cur_from_reg(u8 reg)
+ 	}
+ }
+ 
++static int rk817_initialize_coulumb_counter(struct rk817_charger *charger,
++					    u32 charge_ua)
++{
++	int tmp = CHARGE_TO_ADC(charge_ua, charger->res_div);
++	u8 bulk_reg[4];
++	int ret;
++
++	put_unaligned_be32(tmp, bulk_reg);
++	ret = regmap_bulk_write(charger->rk808->regmap, RK817_GAS_GAUGE_Q_INIT_H3,
++				bulk_reg, 4);
++
++	return ret;
++}
++
+ static void rk817_bat_calib_vol(struct rk817_charger *charger)
+ {
+ 	uint32_t vcalib0 = 0;
+@@ -242,6 +265,7 @@ static int rk817_bat_calib_cap(struct rk817_charger *charger)
+ 	struct rk808 *rk808 = charger->rk808;
+ 	int charge_now, charge_now_adc;
+ 	u8 bulk_reg[4];
++	int ret;
+ 
+ 	/* Don't do anything if there's no battery. */
+ 	if (!charger->battery_present)
+@@ -276,11 +300,9 @@ static int rk817_bat_calib_cap(struct rk817_charger *charger)
+ 		 */
+ 
+ 		charger->soc = 100000;
+-		charge_now_adc = CHARGE_TO_ADC(charger->fcc_mah,
+-					       charger->res_div);
+-		put_unaligned_be32(charge_now_adc, bulk_reg);
+-		regmap_bulk_write(rk808->regmap, RK817_GAS_GAUGE_Q_INIT_H3,
+-				  bulk_reg, 4);
++		ret = rk817_initialize_coulumb_counter(charger, charger->fcc_mah);
++		if (ret)
++			return ret;
+ 
+ 		charger->soc_cal = 1;
+ 		dev_dbg(charger->dev,
+@@ -308,17 +330,9 @@ static int rk817_bat_calib_cap(struct rk817_charger *charger)
+ 			dev_dbg(charger->dev,
+ 				"Recalibrating columb counter to %d uah\n",
+ 				charge_now);
+-			/*
+-			 * Order of operations matters here to ensure we keep
+-			 * enough precision until the last step to keep from
+-			 * making needless updates to columb counter.
+-			 */
+-			charge_now_adc = CHARGE_TO_ADC(charger->fcc_mah,
+-					 charger->res_div);
+-			put_unaligned_be32(charge_now_adc, bulk_reg);
+-			regmap_bulk_write(rk808->regmap,
+-					  RK817_GAS_GAUGE_Q_INIT_H3,
+-					  bulk_reg, 4);
++			ret = rk817_initialize_coulumb_counter(charger, charger->fcc_mah);
++			if (ret)
++				return ret;
+ 		}
+ 	}
+ 
+@@ -327,6 +341,42 @@ static int rk817_bat_calib_cap(struct rk817_charger *charger)
  	return 0;
  }
  
@@ -112,7 +179,7 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  static void rk817_read_props(struct rk817_charger *charger)
  {
  	int tmp, reg;
-@@ -362,11 +407,8 @@
+@@ -362,11 +412,8 @@ static void rk817_read_props(struct rk817_charger *charger)
  	charger->soc = charger->charge_now_uah * 100 / charger->fcc_mah;
  
  	/* Update reported voltage. */
@@ -126,7 +193,7 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  
  	/*
  	 * Update reported current. Note value from registers is a signed 16
-@@ -425,6 +467,8 @@
+@@ -425,6 +472,8 @@ static void rk817_read_props(struct rk817_charger *charger)
  		charger->charger_input_volt_avg_uv = 0;
  	}
  
@@ -135,7 +202,7 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  	/* Calibrate battery capacity and soc. */
  	rk817_bat_calib_cap(charger);
  }
-@@ -511,6 +555,14 @@
+@@ -511,6 +560,14 @@ static int rk817_bat_get_prop(struct power_supply *ps,
  	case POWER_SUPPLY_PROP_VOLTAGE_AVG:
  		val->intval = charger->volt_avg_uv;
  		break;
@@ -150,7 +217,7 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  	case POWER_SUPPLY_PROP_CURRENT_AVG:
  		val->intval = charger->cur_avg_ua;
  		break;
-@@ -649,6 +701,8 @@
+@@ -649,6 +706,8 @@ static enum power_supply_property rk817_bat_props[] = {
  	POWER_SUPPLY_PROP_CHARGE_NOW,
  	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
  	POWER_SUPPLY_PROP_VOLTAGE_AVG,
@@ -159,7 +226,7 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
  	POWER_SUPPLY_PROP_CURRENT_AVG,
  	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
-@@ -741,15 +795,50 @@
+@@ -741,15 +800,88 @@ static int rk817_read_battery_nvram_values(struct rk817_charger *charger)
  	return 0;
  }
  
@@ -170,9 +237,7 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
 + */
 +static void rk817_bat_ocv_recalibrate(struct rk817_charger *charger)
 +{
-+	struct rk808 *rk808 = charger->rk808;
-+	int ocv_soc, charge_now_adc;
-+	u8 bulk_reg[4];
++	int ocv_soc;
 +
 +	if (!charger->battery_present)
 +		return;
@@ -186,34 +251,74 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
 +	if (ocv_soc < 0 || abs(ocv_soc - charger->soc) <= 5000)
 +		return;
 +
-+	dev_info(charger->dev,
-+		 "OCV %duV disagrees with soc, recalibrating (%d -> %d)\n",
-+		 charger->relax_voltage_uv, charger->soc, ocv_soc);
++	dev_dbg(charger->dev,
++		"OCV %duV disagrees with soc, recalibrating (%d -> %d)\n",
++		charger->relax_voltage_uv, charger->soc, ocv_soc);
 +	charger->soc = ocv_soc;
-+	charge_now_adc = CHARGE_TO_ADC(ocv_soc * charger->fcc_mah / 100000,
-+				       charger->res_div);
-+	put_unaligned_be32(charge_now_adc, bulk_reg);
-+	regmap_bulk_write(rk808->regmap, RK817_GAS_GAUGE_Q_INIT_H3,
-+			  bulk_reg, 4);
++	rk817_initialize_coulumb_counter(charger,
++					 (ocv_soc * charger->fcc_mah) / 100000);
 +	rk817_record_battery_nvram_values(charger);
++}
++
++/*
++ * Since we cannot perfectly control the bootloader, we cannot trust the
++ * POWERON_VOL value. Instead, we have to guess with what we have available;
++ * the state of charge saved to NVRAM, the SoC reported by the gauge, and
++ * a lookup of the battery voltage against the OCV table. None of these will
++ * give us a true value of the state of charge, but it should ensure what we
++ * report to userspace is "slightly correct" until we can get an OCV value or
++ * we hit the charge_term_current_ua where we can stop guessing. If we have
++ * only the NVRAM value and the SoC from the gauge, use the NVRAM value if
++ * it's within 10% of the gauge SoC, otherwise use the gauge SoC. If we have
++ * all 3 values, sort them and keep the middle value. Then, drop the first
++ * or 3rd value (whichever is further away) and average the remaining 2 values.
++ */
++static int rk817_select_boot_soc(struct rk817_charger *charger, int gauge_soc,
++				 int table_soc, int nvram_soc)
++{
++	int soc[3];
++
++	if (table_soc <= 0) {
++		if (abs(gauge_soc - nvram_soc) >= 10000)
++			return gauge_soc;
++		return nvram_soc;
++	}
++
++	/* Sort the values so we can drop the outlier */
++	soc[0] = gauge_soc;
++	soc[1] = table_soc;
++	soc[2] = nvram_soc;
++
++	if (soc[0] > soc[1])
++		swap(soc[0], soc[1]);
++	if (soc[1] > soc[2])
++		swap(soc[1], soc[2]);
++	if (soc[0] > soc[1])
++		swap(soc[0], soc[1]);
++
++	/* Drop whichever end is further from the middle and average the rest. */
++	if (soc[1] - soc[0] > soc[2] - soc[1])
++		return (soc[1] + soc[2]) / 2;
++
++	return (soc[0] + soc[1]) / 2;
 +}
 +
  static int
  rk817_read_or_set_full_charge_on_boot(struct rk817_charger *charger,
  				struct power_supply_battery_info *bat_info)
  {
++	int ret, reg, tmp, off_cnt, bat_uv, boot_soc, table_soc;
  	struct rk808 *rk808 = charger->rk808;
 -	u8 bulk_reg[4];
 -	u32 boot_voltage, boot_charge_mah;
 -	int ret, reg, off_time, tmp;
 +	u32 boot_charge_mah;
-+	int ret, reg, tmp;
  	bool first_boot;
 +	u8 bulk_reg[4];
  
  	/*
  	 * Check if the battery is uninitalized. If it is, the columb counter
-@@ -759,25 +848,22 @@
+@@ -759,25 +891,22 @@ rk817_read_or_set_full_charge_on_boot(struct rk817_charger *charger,
  	if (ret < 0)
  		return ret;
  	first_boot = reg & RK817_BAT_CON;
@@ -251,12 +356,12 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  		if (charger->soc < 0)
  			charger->soc = 0;
  
-@@ -798,39 +884,31 @@
+@@ -798,39 +927,45 @@ rk817_read_or_set_full_charge_on_boot(struct rk817_charger *charger,
  		if (ret < 0)
  			return ret;
  
 +		/*
-+		 * The columb counter keeps counting while the system is off,
++		 * The coulomb counter keeps counting while the system is off,
 +		 * so take it, capped at full, unless it reads invalid; the
 +		 * saved soc is then at most one update interval old. A counter
 +		 * that is merely wrong is corrected by the next rested relax
@@ -292,27 +397,55 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
 -				power_supply_batinfo_ocv2cap(bat_info,
 -							     boot_voltage,
 -							     20) * 1000;
-+		dev_info(charger->dev,
-+			 "boot: counter %d uAh, saved soc %d, fcc %d mAh, battery %d uV\n",
-+			 tmp > 0 ? ADC_TO_CHARGE_UAH(tmp, charger->res_div) : 0,
-+			 charger->soc, charger->fcc_mah,
-+			 rk817_bat_voltage_uv(charger, RK817_GAS_GAUGE_BAT_VOL_H));
++		regmap_read(rk808->regmap, RK817_GAS_GAUGE_OFF_CNT, &off_cnt);
++		bat_uv = rk817_bat_voltage_uv(charger, RK817_GAS_GAUGE_BAT_VOL_H);
++		dev_dbg(charger->dev,
++			"boot: counter %d uAh, saved soc %d, fcc %d mAh, battery %d uV, off_cnt %d\n",
++			tmp > 0 ? ADC_TO_CHARGE_UAH(tmp, charger->res_div) : 0,
++			charger->soc, charger->fcc_mah, bat_uv, off_cnt);
 +		if (tmp > 0) {
 +			boot_charge_mah = ADC_TO_CHARGE_UAH(tmp,
 +							    charger->res_div) / 1000;
 +			if (boot_charge_mah > charger->fcc_mah)
 +				boot_charge_mah = charger->fcc_mah;
-+			charger->soc = boot_charge_mah * 100000 /
-+				       charger->fcc_mah;
++			boot_soc = boot_charge_mah * 100000 / charger->fcc_mah;
++
++			/*
++			 * The gauge re-derives this count from its own ocv
++			 * model while the pack rests, so bound it with the ocv
++			 * table: under load the terminal voltage sits below the
++			 * open circuit voltage, making the table a floor, and
++			 * under charge above it, making it a ceiling on any
++			 * saved soc that would displace the counter.
++			 */
++			table_soc = power_supply_batinfo_ocv2cap(bat_info, bat_uv,
++								 20) * 1000;
++
++			charger->soc = rk817_select_boot_soc(charger, boot_soc,
++							     table_soc, charger->soc);
  		} else {
 -			charger->soc = (boot_charge_mah * 1000 * 100 /
 -					charger->fcc_mah);
-+			dev_info(charger->dev,
-+				 "columb counter invalid, keeping saved soc\n");
++			dev_dbg(charger->dev,
++				"coulomb counter invalid, keeping saved soc\n");
  		}
  	}
  
-@@ -1039,6 +1117,7 @@
+@@ -841,11 +976,8 @@ rk817_read_or_set_full_charge_on_boot(struct rk817_charger *charger,
+ 	boot_charge_mah = charger->soc * charger->fcc_mah / 100 / 1000;
+ 	if (boot_charge_mah > charger->fcc_mah)
+ 		boot_charge_mah = charger->fcc_mah;
+-	tmp = CHARGE_TO_ADC(boot_charge_mah, charger->res_div);
+-	put_unaligned_be32(tmp, bulk_reg);
+-	ret = regmap_bulk_write(rk808->regmap, RK817_GAS_GAUGE_Q_INIT_H3,
+-			  bulk_reg, 4);
+-	if (ret < 0)
++	ret = rk817_initialize_coulumb_counter(charger, boot_charge_mah);
++	if (ret)
+ 		return ret;
+ 
+ 	/* Set QMAX value to max design capacity. */
+@@ -1039,6 +1171,7 @@ static void rk817_charging_monitor(struct work_struct *work)
  	charger = container_of(work, struct rk817_charger, work.work);
  
  	rk817_read_props(charger);
@@ -320,7 +453,7 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  
  	/* Run every 8 seconds like the BSP driver did. */
  	queue_delayed_work(system_wq, &charger->work, msecs_to_jiffies(8000));
-@@ -1051,6 +1130,13 @@
+@@ -1051,6 +1184,13 @@ static void rk817_cleanup_node(void *data)
  	of_node_put(node);
  }
  
@@ -334,7 +467,7 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  static int rk817_charger_probe(struct platform_device *pdev)
  {
  	struct rk808 *rk808 = dev_get_drvdata(pdev->dev.parent);
-@@ -1167,7 +1253,14 @@
+@@ -1167,7 +1307,14 @@ static int rk817_charger_probe(struct platform_device *pdev)
  	if (ret)
  		return ret;
  
@@ -351,9 +484,10 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  	plugin_irq = platform_get_irq(pdev, 0);
  	if (plugin_irq < 0)
 diff --git a/include/linux/mfd/rk808.h b/include/linux/mfd/rk808.h
+index 69cbea7..0774b65 100644
 --- a/include/linux/mfd/rk808.h
 +++ b/include/linux/mfd/rk808.h
-@@ -1092,6 +1092,8 @@
+@@ -1092,6 +1092,8 @@ enum rk809_reg_id {
  
  #define RK817_GAS_GAUGE_RELAX_THRE_H	0x58
  #define RK817_GAS_GAUGE_RELAX_THRE_L	0x59

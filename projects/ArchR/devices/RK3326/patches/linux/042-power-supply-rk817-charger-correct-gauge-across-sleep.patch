@@ -37,6 +37,7 @@ retain system_wq (the system_percpu_wq name is not available here).
 
 ---
 diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_charger.c
+index 689f7bc..4f256dc 100644
 --- a/drivers/power/supply/rk817_charger.c
 +++ b/drivers/power/supply/rk817_charger.c
 @@ -10,6 +10,7 @@
@@ -47,7 +48,7 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  #include <linux/mfd/rk808.h>
  #include <linux/irq.h>
  #include <linux/of.h>
-@@ -104,6 +105,12 @@
+@@ -104,6 +105,12 @@ struct rk817_charger {
  	/* Retained for the ocv-capacity table the recalibration needs. */
  	struct power_supply_battery_info *bat_info;
  
@@ -60,7 +61,7 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  	/* Values updated periodically by driver for display. */
  	int charge_now_uah;
  	int volt_avg_uv;
-@@ -350,14 +357,20 @@
+@@ -355,14 +362,20 @@ static int rk817_bat_voltage_uv(struct rk817_charger *charger, unsigned int reg)
  /*
   * Voltage the gauge latched while the battery was resting. Relax mode only
   * samples below RELAX_THRE_CUR, so this is a true open circuit voltage with
@@ -85,7 +86,7 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  	ret = regmap_read(charger->rk808->regmap, RK817_GAS_GAUGE_GG_STS, &sts);
  	if (ret < 0 || (sts & need) != need)
  		return 0;
-@@ -467,7 +480,7 @@
+@@ -472,7 +485,7 @@ static void rk817_read_props(struct rk817_charger *charger)
  		charger->charger_input_volt_avg_uv = 0;
  	}
  
@@ -94,7 +95,7 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  
  	/* Calibrate battery capacity and soc. */
  	rk817_bat_calib_cap(charger);
-@@ -1299,12 +1312,96 @@
+@@ -1353,12 +1366,96 @@ static int rk817_charger_probe(struct platform_device *pdev)
  	return 0;
  }
  
@@ -191,7 +192,7 @@ diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_c
  	return 0;
  }
  
-@@ -1313,6 +1410,8 @@
+@@ -1367,6 +1464,8 @@ static int __maybe_unused rk817_resume(struct device *dev)
  
  	struct rk817_charger *charger = dev_get_drvdata(dev);
  

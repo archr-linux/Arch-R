@@ -21,9 +21,11 @@ Reported-by: Zetarancio <zetarancio@users.noreply.github.com>
 Fixes: 11cb8da0189b ("power: supply: Add charger driver for Rockchip RK817")
 Signed-off-by: Chris Morgan <macromorgan@hotmail.com>
 ---
+diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_charger.c
+index 6ca413d..03e0ead 100644
 --- a/drivers/power/supply/rk817_charger.c
 +++ b/drivers/power/supply/rk817_charger.c
-@@ -1196,6 +1196,15 @@
+@@ -1250,6 +1250,15 @@ static int rk817_battery_init(struct rk817_charger *charger,
  	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN, RK817_USB_ILIM_EN,
  			  (0x01 << 3));
  
@@ -39,9 +41,11 @@ Signed-off-by: Chris Morgan <macromorgan@hotmail.com>
  	return 0;
  }
  
+diff --git a/include/linux/mfd/rk808.h b/include/linux/mfd/rk808.h
+index 0774b65..2d0d43a 100644
 --- a/include/linux/mfd/rk808.h
 +++ b/include/linux/mfd/rk808.h
-@@ -1178,6 +1178,7 @@
+@@ -1178,6 +1178,7 @@ enum rk809_reg_id {
  #define RK817_USB_ILIM_EN		(0x01 << 3)
  #define RK817_USB_ILIM_SEL		(0x07 << 0)
  #define RK817_PMIC_CHRG_TERM		0xe6

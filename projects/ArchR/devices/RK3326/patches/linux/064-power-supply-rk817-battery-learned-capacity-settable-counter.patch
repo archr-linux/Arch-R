@@ -1,0 +1,102 @@
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Tue, 1 Dec 2026 18:00:00 -0300
+Subject: [PATCH] power: supply: rk817-battery: learned capacity and a
+ settable counter
+
+The R36S device trees declare 3200 mAh for packs that measure from about
+2450 mAh (an R36S V22: 4.03 V full to the 3.32 V shutdown, 4 h 27 at 0.4
+to 0.9 A) to over 3100 mAh (a Soysauce), and the cells sold for these
+boards are marked 3000 to 4000 mAh. With the wrong full charge capacity
+the soc falls 1% per 32 mAh: the V22 shut down at the low voltage
+cutoff showing 23%, and read 31% right after.
+
+Let user space correct both ends, as archr-battery-learn does from a
+full charge to the low voltage shutdown:
+- charge_full (the learned capacity) may now go up to twice the design
+  capacity, and the NVRAM sanity check follows;
+- charge_now is writable: it sets the columb counter, so the pack the
+  shutdown left empty reads 0% at once instead of after the next full
+  charge.
+
+Signed-off-by: Douglas Teles <dga.teles@gmail.com>
+---
+diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_charger.c
+index af3cf20..78ea627 100644
+--- a/drivers/power/supply/rk817_charger.c
++++ b/drivers/power/supply/rk817_charger.c
+@@ -145,6 +145,12 @@ struct rk817_charger {
+ #define ADC_TO_CHARGE_UAH(adc_value, res_div)	\
+ 	(adc_value / 3600 * 172 / res_div)
+ 
++/*
++ * A learned full charge capacity may exceed the design one: the boards'
++ * device trees declare one value for packs sold from 3000 to 4000 mAh.
++ */
++#define RK817_FCC_MAX_UAH(charger)	((charger)->bat_charge_full_design_uah * 2)
++
+ static int rk817_chg_cur_to_reg(u32 chg_cur_ma)
+ {
+ 	if (chg_cur_ma >= 3500)
+@@ -721,6 +727,31 @@ static irqreturn_t rk817_plug_out_isr(int irq, void *cg)
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * Set the columb counter to a charge known from outside the gauge: the
++ * charge an empty pack holds at the low voltage shutdown (0), learned by
++ * archr-battery-learn. Between 0 and the full charge capacity.
++ */
++static int rk817_bat_set_charge_now(struct rk817_charger *charger, int uah)
++{
++	u8 bulk_reg[4];
++	int tmp;
++
++	if (uah < 0 || uah > charger->fcc_mah * 1000)
++		return -EINVAL;
++
++	tmp = CHARGE_TO_ADC(uah / 1000, charger->res_div);
++	put_unaligned_be32(tmp, bulk_reg);
++	regmap_bulk_write(charger->rk808->regmap, RK817_GAS_GAUGE_Q_INIT_H3,
++			  bulk_reg, 4);
++	charger->charge_now_uah = uah;
++	charger->soc = div_s64((s64)uah * 100, charger->fcc_mah);
++	dev_info(charger->dev, "counter set to %d uAh (soc %d) from user space\n",
++		 uah, charger->soc);
++	rk817_record_battery_nvram_values(charger);
++	return 0;
++}
++
+ static int rk817_bat_set_prop(struct power_supply *ps,
+ 			      enum power_supply_property prop,
+ 			      const union power_supply_propval *val)
+@@ -730,10 +761,12 @@ static int rk817_bat_set_prop(struct power_supply *ps,
+ 	switch (prop) {
+ 	case POWER_SUPPLY_PROP_CHARGE_FULL:
+ 		if ((val->intval < 500000) ||
+-			(val->intval > charger->bat_charge_full_design_uah))
++			(val->intval > RK817_FCC_MAX_UAH(charger)))
+ 			return -EINVAL;
+ 		charger->fcc_mah = val->intval / 1000;
+ 		return rk817_bat_calib_cap(charger);
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++		return rk817_bat_set_charge_now(charger, val->intval);
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -771,6 +804,7 @@ static int rk817_bat_prop_writeable(struct power_supply *psy,
+ {
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CHARGE_FULL:
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
+ 		return 1;
+ 	default:
+ 		return 0;
+@@ -816,7 +850,7 @@ static int rk817_read_battery_nvram_values(struct rk817_charger *charger)
+ 	 * correct it.
+ 	 */
+ 	if ((charger->fcc_mah < 500) ||
+-	   ((charger->fcc_mah * 1000) > charger->bat_charge_full_design_uah)) {
++	   ((charger->fcc_mah * 1000) > RK817_FCC_MAX_UAH(charger))) {
+ 		dev_info(charger->dev,
+ 			 "Invalid NVRAM max charge, setting to %u uAH\n",
+ 			 charger->bat_charge_full_design_uah);

@@ -17,10 +17,12 @@ promptly. The current
 tapers well below 100 mA in the constant-voltage phase, while running
 on battery the gauge always reads a clearly negative current.
 
-diff --color -ru a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_charger.c
+---
+diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_charger.c
+index 4f256dc..6d7473f 100644
 --- a/drivers/power/supply/rk817_charger.c
 +++ b/drivers/power/supply/rk817_charger.c
-@@ -486,6 +486,9 @@
+@@ -491,6 +491,9 @@ static void rk817_read_props(struct rk817_charger *charger)
  	rk817_bat_calib_cap(charger);
  }
  
@@ -30,7 +32,7 @@ diff --color -ru a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/r
  static int rk817_bat_get_prop(struct power_supply *ps,
  		enum power_supply_property prop,
  		union power_supply_propval *val)
-@@ -503,7 +506,17 @@
+@@ -508,7 +511,17 @@ static int rk817_bat_get_prop(struct power_supply *ps,
  		}
  		switch (charger->charge_status) {
  		case CHRG_OFF:
@@ -49,7 +51,7 @@ diff --color -ru a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/r
  			break;
  		/*
  		 * Dead charge is documented, but not explained. I never
-@@ -1132,7 +1145,7 @@
+@@ -1186,8 +1199,8 @@ static void rk817_charging_monitor(struct work_struct *work)
  	rk817_read_props(charger);
  	rk817_bat_ocv_recalibrate(charger);
  
@@ -59,3 +61,4 @@ diff --color -ru a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/r
 +	queue_delayed_work(system_wq, &charger->work, msecs_to_jiffies(2000));
  }
  
+ static void rk817_cleanup_node(void *data)
