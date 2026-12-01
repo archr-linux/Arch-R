@@ -1,0 +1,13 @@
+[Unit]
+Description=ArchR battery capacity learning
+RequiresMountsFor=/storage
+After=archr-automount.service
+ConditionPathExists=/sys/class/power_supply/battery/charge_now
+
+[Service]
+ExecStart=/usr/bin/archr-battery-learn
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,129 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# Host test for archr-battery-learn on a fake power_supply directory: a
+# cycle from a full charge to the power off teaches the capacity, a cycle
+# without a full start teaches nothing, the counter goes to 0 at the power
+# off, the current added up wins over a counter stopped at 0, the mean
+# of the last cycles, and a counter that moved while off drops the cycle.
+#   bash projects/ArchR/packages/archr/tests/battery_learn_test.sh
+
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+PKG=$(dirname "${HERE}")
+LEARN="${PKG}/sources/scripts/archr-battery-learn"
+TMP=$(mktemp -d)
+trap 'rm -rf "${TMP}"' EXIT
+FAILED=0
+BAT="${TMP}/battery"
+mkdir -p "${BAT}"
+echo "boot-a" >"${TMP}/boot_id"
+echo 1000 >"${TMP}/clock"
+
+check() {
+  if [ "$2" != "$3" ]; then
+    echo "FAIL: $1: got '$2', expected '$3'"
+    FAILED=1
+  fi
+}
+
+state() { sed -n "s/^$1=//p" "${TMP}/state"; }
+
+# A fake gauge: status, counter, capacity, current (uA, negative on
+# battery), design.
+gauge() {
+  echo "$1" >"${BAT}/status"
+  echo "$2" >"${BAT}/charge_now"
+  echo "$3" >"${BAT}/charge_full"
+  echo "${4:-0}" >"${BAT}/current_avg"
+  echo 3200000 >"${BAT}/charge_full_design"
+}
+
+# The clock moves 10 seconds per wait, or what the jump file says once.
+cat >"${TMP}/tick" <<TICK
+#!/bin/bash
+step=10
+[ -s "${TMP}/jump" ] && { step=\$(cat "${TMP}/jump"); rm -f "${TMP}/jump"; }
+echo \$((\$(cat "${TMP}/clock") + step)) >"${TMP}/clock"
+TICK
+chmod +x "${TMP}/tick"
+
+run() {
+  BATTERY="${BAT}" STATE="${TMP}/state" BOOT_ID="${TMP}/boot_id" \
+    SLEEP="${TMP}/tick" NOW="cat ${TMP}/clock" ROUNDS="${ROUNDS:-1}" \
+    bash "${LEARN}" "$@" >>"${TMP}/log" 2>&1
+}
+
+# 1. Full charge: the cycle starts at the counter.
+gauge Charging 3200000 3200000 0
+run
+check "full starts a cycle" "$(state anchor)" 3200000
+
+# 2. Discharge to the power off: counter 3200000 -> 747000 = 2453000.
+gauge Discharging 747000 3200000 -500000
+ROUNDS=3 run
+run empty
+check "capacity learned from the counter" "$(state fcc)" 2453000
+check "applied to the gauge" "$(cat "${BAT}/charge_full")" 2453000
+check "counter to 0" "$(cat "${BAT}/charge_now")" 0
+check "cycle closed" "$(state anchor)" ""
+
+# 3. A power off without a full charge before it: capacity kept, counter 0.
+gauge Discharging 400000 2453000 -500000
+run
+run empty
+check "no full start: capacity kept" "$(state fcc)" 2453000
+check "no full start: counter 0" "$(cat "${BAT}/charge_now")" 0
+
+# 4. A pack larger than the capacity: the counter stops at 0, the current
+# added up says more: 300 readings 10 s apart at 3 A = 2500000 uAh
+# (8333 a reading, rounded down: 2499900).
+gauge Charging 2453000 2453000 0
+run
+gauge Discharging 0 2453000 -3000000
+ROUNDS=301 run
+run empty
+check "the current wins over a stopped counter" "$(state history)" "2453000 2499900"
+check "mean of the cycles" "$(state fcc)" 2476450
+
+# 5. A counter that moved while off drops the cycle.
+gauge Charging 2476450 2476450 0
+run
+check "cycle open" "$(state anchor)" 2476450
+echo "boot-b" >"${TMP}/boot_id"
+gauge Discharging 1400000 2476450 0
+run empty
+check "moved while off: capacity kept" "$(state fcc)" 2476450
+grep -q "cycle dropped" "${TMP}/log" || { echo "FAIL: no 'cycle dropped' in the log"; FAILED=1; }
+
+# 6. A gap longer than a minute (a suspend) adds no current.
+gauge Charging 2476450 2476450 0
+run
+gauge Discharging 2000000 2476450 -1000000
+echo 600 >"${TMP}/jump"
+ROUNDS=2 run
+check "a suspend adds nothing" "$(state used)" 0
+ROUNDS=2 run
+check "10 s at 1 A after it" "$(state used)" 2777
+
+# 7. A counter that cannot be set (the RK3562 kernel) or no counter at all
+# (another gauge): the service does nothing.
+cp "${TMP}/state" "${TMP}/state.before"
+echo 500000 >"${BAT}/charge_now"
+chmod 444 "${BAT}/charge_now"
+run empty
+cmp -s "${TMP}/state" "${TMP}/state.before" || { echo "FAIL: touched the state with a read-only counter"; FAILED=1; }
+check "read-only counter left alone" "$(cat "${BAT}/charge_now")" 500000
+rm -f "${BAT}/charge_now"
+cp "${TMP}/state" "${TMP}/state.before"
+run empty
+cmp -s "${TMP}/state" "${TMP}/state.before" || { echo "FAIL: touched the state without charge_now"; FAILED=1; }
+
+if [ "${FAILED}" = 0 ]; then
+  echo "battery_learn_test: ok"
+else
+  echo "--- log"
+  cat "${TMP}/log"
+fi
+exit "${FAILED}"

@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="107"
+PKG_REV="108"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -272,6 +272,11 @@ EOF
   for unit in archr-error-report.path archr-error-report-kernel.service; do
     ln -sf ../${unit} ${units}/multi-user.target.wants/${unit}
   done
+  # The battery's real capacity, learned from a full charge to the low
+  # battery power off (archr-battery-learn): packaged with its link, so an
+  # update brings it enabled.
+  cp ${PKG_DIR}/sources/systemd/archr-battery-learn.service ${units}
+  ln -sf ../archr-battery-learn.service ${units}/multi-user.target.wants/archr-battery-learn.service
   # Boot tuning (archr-boot-tuning): its stop at a clean shutdown tells the
   # initramfs guard that the voltages held.
   cp ${PKG_DIR}/sources/systemd/archr-boot-tuning.service ${units}

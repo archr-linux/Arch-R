@@ -1,0 +1,203 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# Learns the real capacity of the battery, so the percentage is the pack's
+# and not the one the device tree declares (3200 mAh on every R36S, for
+# packs that measure from about 2450 to over 3100 mAh).
+#
+#   archr-battery-learn         the service: applies the learned capacity,
+#                               then follows the battery every INTERVAL
+#   archr-battery-learn empty   archr-battery-guard, at its low battery
+#                               power off: the pack is empty
+#
+# A cycle starts when the gauge counter reaches the full charge (a finished
+# charge sets it there) and ends at the low battery power off. What the
+# pack gave in between is its capacity: the counter's drop, or the current
+# added up here (the kernel stops the counter at 0, so a pack larger than
+# the capacity it has would never show more), whichever is larger. The
+# learned capacity is the mean of the last SAMPLES cycles. A cycle without
+# a full start (a partial charge) teaches nothing, but the power off still
+# sets the counter to 0: the pack is empty there, whatever it held.
+#
+# The state survives a reboot; a counter that moved while the console was
+# off (charged off, a pack swapped) ends the cycle.
+# Needs the rk817 driver with a writable charge_now (patch 064).
+
+: "${BATTERY:=/sys/class/power_supply/battery}"
+: "${STATE:=/storage/.config/archr/battery-learn}"
+: "${INTERVAL:=10}"
+: "${SAMPLES:=3}"
+: "${BOOT_ID:=/proc/sys/kernel/random/boot_id}"
+# Host tests replace the wait and the clock, and stop after ROUNDS.
+: "${SLEEP:=sleep}"
+: "${NOW:=date +%s}"
+: "${ROUNDS:=0}"
+# Readings further apart than this (a suspend) do not add current.
+MAX_GAP=60
+# A counter that moved more than this across a reboot ends the cycle.
+DRIFT=100000
+# A cycle shorter than this, or a capacity outside 1000 mAh - twice the
+# design, is not a measure.
+MIN_UAH=1000000
+
+say() { echo "archr-battery-learn: $*"; }
+
+read_int() {
+  local value
+  value=$(cat "${BATTERY}/$1" 2>/dev/null)
+  [[ "${value}" =~ ^-?[0-9]+$ ]] && echo "${value}"
+}
+
+# key=value state; unknown keys are dropped.
+load() {
+  FCC="" ANCHOR="" USED=0 LAST="" BOOT="" HISTORY=""
+  [ -r "${STATE}" ] || return 0
+  local key value
+  while IFS='=' read -r key value; do
+    case "${key}" in
+      fcc) [[ "${value}" =~ ^[0-9]+$ ]] && FCC=${value} ;;
+      anchor) [[ "${value}" =~ ^[0-9]+$ ]] && ANCHOR=${value} ;;
+      used) [[ "${value}" =~ ^-?[0-9]+$ ]] && USED=${value} ;;
+      last) [[ "${value}" =~ ^[0-9]+$ ]] && LAST=${value} ;;
+      boot) BOOT=${value} ;;
+      history) [[ "${value}" =~ ^[0-9\ ]*$ ]] && HISTORY=${value} ;;
+    esac
+  done <"${STATE}"
+}
+
+save() {
+  mkdir -p "${STATE%/*}" || return 1
+  printf 'fcc=%s\nanchor=%s\nused=%s\nlast=%s\nboot=%s\nhistory=%s\n' \
+    "${FCC}" "${ANCHOR}" "${USED}" "${LAST}" "${BOOT}" "${HISTORY}" >"${STATE}.new" &&
+    mv -f "${STATE}.new" "${STATE}"
+}
+
+boot_id() { cat "${BOOT_ID}" 2>/dev/null; }
+
+# The learned capacity on the gauge, when it differs.
+apply() {
+  local full
+  [ -n "${FCC}" ] || return 0
+  full=$(read_int charge_full)
+  [ "${full}" = "${FCC}" ] && return 0
+  if echo "${FCC}" >"${BATTERY}/charge_full" 2>/dev/null; then
+    say "capacity ${FCC} uAh applied (the gauge had ${full:-?} uAh)"
+  else
+    say "the gauge refused capacity ${FCC} uAh"
+  fi
+}
+
+# A cycle carried across a reboot only when the counter did not move.
+check_boot() {
+  local id now
+  id=$(boot_id)
+  if [ -z "${ANCHOR}" ] || [ -z "${BOOT}" ] || [ "${BOOT}" = "${id}" ]; then
+    BOOT=${id}
+    return 0
+  fi
+  now=$(read_int charge_now)
+  if [ -z "${now}" ] || [ -z "${LAST}" ] || [ $((now - LAST)) -gt "${DRIFT}" ] ||
+     [ $((LAST - now)) -gt "${DRIFT}" ]; then
+    say "the counter moved while off (${LAST:-?} -> ${now:-?} uAh): cycle dropped"
+    ANCHOR="" USED=0
+  fi
+  BOOT=${id}
+}
+
+# One reading: a full counter starts a cycle, the current adds up.
+step() {
+  local status now full current
+  status=$(cat "${BATTERY}/status" 2>/dev/null)
+  now=$(read_int charge_now)
+  full=$(read_int charge_full)
+  current=$(read_int current_avg)
+  [ -n "${now}" ] && LAST=${now}
+  # Full: the counter at the full charge, on a charger.
+  if [ "${status}" != Discharging ] && [ -n "${now}" ] && [ -n "${full}" ] &&
+     [ "${now}" -ge $((full - full / 100)) ]; then
+    [ -z "${ANCHOR}" ] && say "full charge: cycle started at ${now} uAh"
+    ANCHOR=${now} USED=0
+    return 0
+  fi
+  if [ -n "${ANCHOR}" ] && [ -n "${current}" ] && [ -n "${GAP}" ] &&
+     [ "${GAP}" -gt 0 ] && [ "${GAP}" -le "${MAX_GAP}" ]; then
+    USED=$((USED - current * GAP / 3600))
+  fi
+  return 0
+}
+
+mean() {
+  local sum=0 n=0 v
+  for v in $1; do sum=$((sum + v)); n=$((n + 1)); done
+  [ "${n}" -gt 0 ] && echo $((sum / n))
+}
+
+# The low battery power off: the cycle's capacity, and the counter to 0.
+empty() {
+  local now design dropped given keep
+  load
+  check_boot
+  now=$(read_int charge_now)
+  design=$(read_int charge_full_design)
+  if [ -n "${ANCHOR}" ] && [ -n "${now}" ] && [ -n "${design}" ]; then
+    dropped=$((ANCHOR - now))
+    given=${dropped}
+    [ "${USED}" -gt "${given}" ] && given=${USED}
+    if [ "${given}" -ge "${MIN_UAH}" ] && [ "${given}" -le $((design * 2)) ]; then
+      # shellcheck disable=SC2086
+      keep=$(printf '%s\n' ${HISTORY} "${given}" | tail -n "${SAMPLES}" | tr '\n' ' ')
+      HISTORY=${keep% }
+      FCC=$(mean "${HISTORY}")
+      say "empty: the pack gave ${given} uAh (counter ${dropped}, current ${USED}); capacity ${FCC} uAh (${HISTORY})"
+      apply
+    else
+      say "empty: ${given} uAh is no measure (counter ${dropped}, current ${USED}); capacity kept"
+    fi
+  else
+    say "empty: no full charge before it; capacity kept"
+  fi
+  ANCHOR="" USED=0
+  if echo 0 >"${BATTERY}/charge_now" 2>/dev/null; then
+    LAST=0
+    say "counter set to 0"
+  else
+    say "the gauge refused the counter (no patch 064?)"
+  fi
+  save
+}
+
+# Only a gauge whose counter can be set (the RK3326 kernel, patch 064):
+# sysfs marks a writable property with the owner's write bit.
+[ -r "${BATTERY}/charge_now" ] && [ $((0$(stat -c %a "${BATTERY}/charge_now" 2>/dev/null) & 0200)) -ne 0 ] || exit 0
+
+if [ "$1" = empty ]; then
+  empty
+  exit 0
+fi
+
+load
+check_boot
+apply
+save
+ROUND=0 THEN="" SAVED=0
+while :; do
+  T=$(${NOW})
+  GAP=""
+  [ -n "${THEN}" ] && GAP=$((T - THEN))
+  THEN=${T}
+  # The power off writes the state too: read it again before writing, and
+  # keep the current added up here while the cycle is the same.
+  OLD_ANCHOR=${ANCHOR} OLD_USED=${USED}
+  load
+  [ "${ANCHOR}" = "${OLD_ANCHOR}" ] && USED=${OLD_USED}
+  step
+  # Every reading in memory, on the card once a minute and on a change
+  # (the power off reads the card: it misses at most a minute of current).
+  if [ "${ANCHOR}" != "${OLD_ANCHOR}" ] || [ $((T - SAVED)) -ge 60 ]; then
+    save && SAVED=${T}
+  fi
+  ROUND=$((ROUND + 1))
+  [ "${ROUNDS}" -gt 0 ] && [ "${ROUND}" -ge "${ROUNDS}" ] && { save; exit 0; }
+  ${SLEEP} "${INTERVAL}"
+done
