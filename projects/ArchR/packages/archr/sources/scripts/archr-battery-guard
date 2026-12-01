@@ -41,6 +41,7 @@
 : "${CURRENT_GAME:=/run/archr/current-game}"
 : "${SAVE_EXIT:=/usr/bin/archr-game-save-exit}"
 : "${POWEROFF:=systemctl poweroff}"
+: "${LEARN:=/usr/bin/archr-battery-learn}"
 : "${GRIM:=grim}"
 : "${OSD:=archr-osd}"
 : "${SOFT_MARGIN:=150000}" # microvolts over the design minimum (warning)
@@ -166,6 +167,9 @@ power_off() {
     rm -f "${shot}"
     # The save took time: the same checks again.
     if confirm "${mode}"; then
+      # The pack is empty: archr-battery-learn takes what it gave since
+      # the last full charge as its capacity, and sets the gauge to 0%.
+      [ -x "${LEARN}" ] && "${LEARN}" empty
       ${POWEROFF}
       return 0
     fi

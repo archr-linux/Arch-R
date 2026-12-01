@@ -22,4 +22,4 @@ Target = archr-gamma
 [Action]
 Description = Reloading systemd and restarting Arch R background services...
 When = PostTransaction
-Exec = /bin/sh -c 'systemctl daemon-reload; systemctl try-restart --no-block archr-battery-guard.service archr-gamma.service; systemctl start --no-block archr-error-report.path; { echo 1 >/proc/sys/debug/exception-trace; } 2>/dev/null; true'
+Exec = /bin/sh -c 'systemctl daemon-reload; systemctl try-restart --no-block archr-battery-guard.service archr-gamma.service; systemctl start --no-block archr-error-report.path; systemctl start --no-block archr-battery-learn.service; { echo 1 >/proc/sys/debug/exception-trace; } 2>/dev/null; true'
