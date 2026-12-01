@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+
+# The PX30 (RK3326) CPU zone under power_allocator, the governor its
+# device tree is written for (sustainable-power, the CPUs' dynamic power
+# coefficients). step_wise, the kernel default, lowers the CPU one step
+# per rise and only above 85 C: on an R36S Soysauce four busy cores went
+# past 100 C at 1.3 GHz in 10 s and reached the 115 C critical trip, a
+# power-off mid-game. power_allocator held the same load at about 82 C
+# (816 MHz to 1 GHz). Only the zone whose device tree gives a power
+# budget; the GPU zone has none and stays step_wise.
+ACTION=="add", SUBSYSTEM=="thermal", KERNEL=="thermal_zone*", ATTR{type}=="soc-thermal", TEST=="/proc/device-tree/thermal-zones/soc-thermal/sustainable-power", RUN+="/bin/sh -c 'grep -qz rockchip,rk3326 /proc/device-tree/compatible && echo power_allocator > /sys%p/policy'"
