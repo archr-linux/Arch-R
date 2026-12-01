@@ -27,7 +27,8 @@
 #   code=K7M42Q   expires=UNIX   guests=N
 #
 # ARCHR_REMOTE_SUPPORT_DIR, _URL, _TTL (seconds), _TICK, _UPTERM, _SHARE,
-# _CURRENT_GAME, _OSD, _SYSTEMD_RUN, _SYSTEMCTL and _RELAY replace the
+# _CURRENT_GAME, _OSD, _SYSTEMD_RUN, _SYSTEMCTL, _RELAY, _GUEST_HOLD and
+# _RECHECK replace the
 # defaults (tests; _TTL also for a short session on a test console).
 
 DIR="${ARCHR_REMOTE_SUPPORT_DIR:-/run/archr-remote-support}"
@@ -41,6 +42,8 @@ OSD="${ARCHR_REMOTE_SUPPORT_OSD:-archr-osd}"
 SYSTEMD_RUN="${ARCHR_REMOTE_SUPPORT_SYSTEMD_RUN:-systemd-run}"
 SYSTEMCTL="${ARCHR_REMOTE_SUPPORT_SYSTEMCTL:-systemctl}"
 RELAY="${ARCHR_REMOTE_SUPPORT_RELAY:-uptermd.upterm.dev}"
+GUEST_HOLD="${ARCHR_REMOTE_SUPPORT_GUEST_HOLD:-300}"
+RECHECK="${ARCHR_REMOTE_SUPPORT_RECHECK:-30}"
 UNIT="archr-remote-support"
 NAME="archr-support"
 STATE="${DIR}/state"
@@ -253,7 +256,10 @@ run() {
   fi
   rm -f "${DIR}/inbox.txt"
   PUBLISHED=${code}
-  local log_file="${DIR}/state.d/upterm/upterm.log" last=""
+  local log_file="${DIR}/state.d/upterm/upterm.log" last="" seen=0 checked=0 current
+  # The connect string as published, hashed: never kept in clear.
+  local sent
+  sent=$(printf '%s' "$(field sshCommand)" | sha256sum | cut -c 1-16)
   while :; do
     now=$(date +%s)
     if [ "${now}" -ge "${expires}" ]; then
@@ -270,6 +276,45 @@ run() {
     left=$(grep -c '"msg":"Client left"' "${log_file}" 2>/dev/null)
     guests=$((${joined:-0} - ${left:-0}))
     [ "${guests}" -ge 0 ] || guests=0
+    # The team runs one command at a time: each joins and leaves in
+    # seconds, and the screen said "waiting" between them. A guest counts
+    # for GUEST_HOLD seconds after the last one left.
+    if [ "${guests}" -gt 0 ]; then
+      seen=${now}
+    elif [ $((now - seen)) -lt "${GUEST_HOLD}" ]; then
+      guests=1
+    fi
+    # After a network drop upterm reconnects by itself, and some relays
+    # then give the session a new connect string (seen on 01/12: the team
+    # kept the old one, the console kept "waiting"). Every RECHECK seconds,
+    # a changed string goes to the inbox again, with the same code.
+    if [ $((now - checked)) -ge "${RECHECK}" ]; then
+      checked=${now}
+      env "${UPTERM_ENV[@]}" timeout 10 "${UPTERM}" session info "${NAME}" -o json \
+        >"${DIR}/session.json.new" 2>/dev/null && mv -f "${DIR}/session.json.new" "${DIR}/session.json"
+      current=$(field sshCommand)
+      case "${current}" in
+        "ssh "*"@"*)
+          if [ "$(printf '%s' "${current}" | sha256sum | cut -c 1-16)" != "${sent}" ]; then
+            {
+              echo "event: support"
+              echo "when: $(date '+%F %T %z')"
+              id=$(console_id) && echo "console: ${id}"
+              echo "code: ${code}"
+              echo "expires: ${expires}"
+              echo "device: $(device)"
+              echo "ssh: ${current}"
+            } >"${DIR}/inbox.txt"
+            if publish "${DIR}/inbox.txt" 3; then
+              sent=$(printf '%s' "${current}" | sha256sum | cut -c 1-16)
+              log "the relay gave a new connect string: published again"
+            fi
+            rm -f "${DIR}/inbox.txt"
+          fi
+          ;;
+      esac
+      current=""
+    fi
     local next="state=ready code=${code} expires=${expires} guests=${guests}"
     if [ "${next}" != "${last}" ]; then
       write_state "state=ready" "code=${code}" "expires=${expires}" "guests=${guests}"

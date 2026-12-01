@@ -70,6 +70,12 @@ case "$1 ${2:-}" in
   "session stop")
     kill "$(cat "${FAKE}/session-pid")" 2>/dev/null
     ;;
+  "session info")
+    # After a reconnect some relays give a new string (NEW_SSH file).
+    ssh="ssh SECRETid123@uptermd.upterm.dev"
+    [ -s "${FAKE}/new-ssh" ] && ssh=$(cat "${FAKE}/new-ssh")
+    printf '{\n  "status": "ready",\n  "sshCommand": "%s",\n  "guestCount": 0\n}\n' "${ssh}"
+    ;;
 esac
 EOF
 # curl: keeps the URL and the body; answers CURL_CODE (201).
@@ -110,6 +116,7 @@ export ARCHR_REMOTE_SUPPORT_URL="https://inbox.test/api/reports"
 export ARCHR_REMOTE_SUPPORT_UPTERM="${BIN}/upterm" ARCHR_REMOTE_SUPPORT_OSD="${BIN}/archr-osd"
 export ARCHR_REMOTE_SUPPORT_CURRENT_GAME="${TMP}/current-game"
 export ARCHR_REMOTE_SUPPORT_TICK=0.2
+export ARCHR_REMOTE_SUPPORT_RECHECK=0
 rs() { bash "${SCRIPT}" "$@"; }
 state() { sed -n "s/^$1=//p" "${TMP}/run/state"; }
 wait_for() { # SECONDS COMMAND...
@@ -149,7 +156,7 @@ check "already running: exit 0, nothing started" "$?:$(grep -c systemd-run "${LO
 # --- a session to its deadline ---
 reset
 echo "nes /roms/nes/game.nes" >"${TMP}/current-game"
-ARCHR_REMOTE_SUPPORT_TTL=3 ARCHR_LAUNCHER_VERSION=0.7.0 bash "${SCRIPT}" run 2>"${TMP}/err" &
+ARCHR_REMOTE_SUPPORT_TTL=6 ARCHR_REMOTE_SUPPORT_GUEST_HOLD=2 ARCHR_LAUNCHER_VERSION=0.7.0 bash "${SCRIPT}" run 2>"${TMP}/err" &
 RUN=$!
 wait_for 5 grep -q '^state=ready' "${TMP}/run/state"
 check "ready" "$(state state)" "ready"
@@ -157,7 +164,7 @@ code=$(state code)
 check "the code: 6 of the alphabet" "$(grep -cxE '[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}' <<<"${code}")" "1"
 now=$(date +%s)
 expires=$(state expires)
-check "expires in the TTL" "$((expires - now <= 3 && expires - now >= 1))" "1"
+check "expires in the TTL" "$((expires - now <= 6 && expires - now >= 1))" "1"
 check "no guest yet" "$(state guests)" "0"
 check "the state has no connect string" "$(grep -c SECRET "${TMP}/run/state")" "0"
 name=$(sed 's#.*/##' "${FAKE}/put-url")
@@ -187,8 +194,10 @@ check "a guest joined" "$(state guests)" "1"
 wait_for 3 grep -q 'support ok' "${FAKE}/osd"
 check "the pill: the team is in" "$(tail -n 1 "${FAKE}/osd")" "osd send support ok"
 echo '{"msg":"Client left","client":"x"}' >>"${upterm_log}"
+sleep 0.3
+check "a guest that just left still counts (one command at a time)" "$(state guests)" "1"
 wait_for 3 grep -q '^guests=0' "${TMP}/run/state"
-check "the guest left" "$(state guests)" "0"
+check "the guest left, after the hold" "$(state guests)" "0"
 rm -f "${TMP}/current-game"
 wait_for 3 grep -q 'support off' "${FAKE}/osd"
 check "the game closed: the pill goes" "$(tail -n 1 "${FAKE}/osd")" "osd send support off"
@@ -203,6 +212,26 @@ check "two PUTs: the session and its end" "$(grep -c '^curl' "${LOG}")" "2"
 check "the session stopped" "$(grep -c 'upterm session stop' "${LOG}")" "1"
 check "only the state is left" "$(ls -A "${TMP}/run")" "state"
 check "the session's process is gone" "$(kill -0 "$(cat "${FAKE}/session-pid")" 2>/dev/null && echo alive)" ""
+
+# --- a new connect string after a reconnect goes to the inbox again ---
+reset
+ARCHR_REMOTE_SUPPORT_TTL=60 bash "${SCRIPT}" run 2>"${TMP}/err" &
+RUN=$!
+wait_for 5 grep -q '^state=ready' "${TMP}/run/state"
+sleep 0.5
+check "the same string: published once" "$(grep -c '^curl' "${LOG}")" "1"
+first_code=$(grep '^code:' "${FAKE}/put-body")
+echo "ssh SECRETnew456@uptermd.upterm.dev" >"${FAKE}/new-ssh"
+wait_for 5 grep -q SECRETnew456 "${FAKE}/put-body"
+check "a new string: published again" "$(grep -c '^curl' "${LOG}")" "2"
+check "the new string in the inbox" "$(grep -c '^ssh: ssh SECRETnew456@' "${FAKE}/put-body")" "1"
+check "with the same code" "$(grep '^code:' "${FAKE}/put-body")" "${first_code}"
+sleep 0.5
+check "and only once" "$(grep -c '^curl' "${LOG}")" "2"
+check "the new string never in the stderr" "$(grep -c SECRET "${TMP}/err")" "0"
+kill -TERM "${RUN}"
+wait "${RUN}"
+rm -f "${FAKE}/new-ssh"
 
 # --- a stop (TERM from systemctl stop) ---
 reset
