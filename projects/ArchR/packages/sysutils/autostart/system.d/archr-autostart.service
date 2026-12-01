@@ -21,10 +21,12 @@ Type=oneshot
 Environment=HOME=/storage
 ExecStart=/bin/bash -a -c 'source /etc/profile && exec /usr/bin/autostart'
 RemainAfterExit=yes
-# Cap the autostart at 60s so that a misbehaving script (drm_tool with
-# DRM not ready, a daemon source hanging, etc.) doesn't lock the boot
-# indefinitely.
-TimeoutStartSec=60s
+# Cap the autostart so that a misbehaving script (drm_tool with DRM not
+# ready, a daemon source hanging, etc.) doesn't lock the boot
+# indefinitely. 120s: a slow card on an R36S clone took 60s for a run
+# that finishes in 25-35s elsewhere, and the cap killed it as it ended
+# (the UI was already up, so this cap guards nothing the user waits on).
+TimeoutStartSec=120s
 
 [Install]
 WantedBy=archr.target
