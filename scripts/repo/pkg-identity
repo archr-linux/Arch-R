@@ -208,7 +208,10 @@ pkg_identity() {
     # -U of this one package pulls them into the same transaction.
     # PKG_DEPENDS_TARGET is build order only and never reaches pacman.
     depends=""
-    if [ -n "${relmk}" ]; then
+    if grep -q '^INFO_PKG_PACMAN_DEPENDS=' "${src}/.archr-package" 2>/dev/null; then
+        # What the build itself evaluated, per-device additions included.
+        depends="$(awk -F'"' '/^INFO_PKG_PACMAN_DEPENDS=/ {print $2; exit}' "${src}/.archr-package")"
+    elif [ -n "${relmk}" ]; then
         depends="$(awk -F'"' '/^PKG_PACMAN_DEPENDS=/ {print $2; exit}' "${relmk}")"
     fi
 

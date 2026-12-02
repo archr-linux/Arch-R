@@ -626,6 +626,11 @@ fi
 
 if [ -n "${INSTALL}" -a -d "${INSTALL}" ]; then
   echo "INFO_PKG_NAME=\"${PKG_NAME}\"" >"${INSTALL}/.archr-package"
+  # The runtime dependencies as this device's build set them (a package.mk
+  # may add some per device); pkg-identity prefers these to the first
+  # PKG_PACMAN_DEPENDS line of the package.mk.
+  [ -n "${PKG_PACMAN_DEPENDS}" ] && \
+    echo "INFO_PKG_PACMAN_DEPENDS=\"${PKG_PACMAN_DEPENDS}\"" >>"${INSTALL}/.archr-package"
 fi
 
 cd ${ROOT}

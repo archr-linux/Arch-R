@@ -38,6 +38,8 @@ case "${DEVICE}" in
       PKG_VERSION="bf621d15f009509557d6b28f81427651695cac20"
       PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.zip"
       PKG_DEPENDS_TARGET+=" vulkan-wsi-layer"
+      # The Vulkan driver is no use without the layer: pull it on update.
+      PKG_PACMAN_DEPENDS="vulkan-wsi-layer"
     else
       # 32-bit stays on g24p0 (lib32 bundles it): the 32-bit g29p1 faults in
       # its GLSL linker (retroarch32 died on the stock shader).
