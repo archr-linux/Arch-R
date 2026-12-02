@@ -16,7 +16,11 @@
 # In the Debian compatibility mode (archr-compat-debian) /etc is Debian's:
 # Arch R's profile and its pad functions are not there. runemu.sh made the
 # pad mapping before entering it, and get_controls reuses it.
-[ "${ARCHR_COMPAT}" = debian ] || . /etc/profile
+# A port script may run with "set -u" (Yakumo): the system profile is not
+# written for it and stopped the port with "unbound variable". It is read
+# with -u off, and -u is back on at the end of this file if it was on.
+case $- in *u*) _pm_nounset=1; set +u ;; *) _pm_nounset= ;; esac
+[ "${ARCHR_COMPAT:-}" = debian ] || . /etc/profile
 
 directory="roms"
 controlfolder="/$directory/ports/PortMaster"
@@ -130,14 +134,14 @@ get_controls() {
 
     # Generate controller file for controllers mapped in emulationstation
     # (in the Debian mode, the one runemu.sh made on Arch R).
-    if [ "${ARCHR_COMPAT}" != debian ] || [ ! -s "${SDL_GAMECONTROLLERCONFIG_FILE}" ]; then
+    if [ "${ARCHR_COMPAT:-}" != debian ] || [ ! -s "${SDL_GAMECONTROLLERCONFIG_FILE}" ]; then
         /storage/.config/PortMaster/mapper.txt ${SDL_GAMECONTROLLERCONFIG_FILE} ${controlfolder}
     fi
 
     # Set compatability libs. In the Debian mode /.archr/gl holds Arch R's
     # GL, GBM and SDL2 for the driver in use: dropping it left SDL2 without
     # libgbm.so.1 on libmali (KPlayer).
-    if [ "${ARCHR_COMPAT}" = debian ]; then
+    if [ "${ARCHR_COMPAT:-}" = debian ]; then
         export LD_LIBRARY_PATH=${clibs}:/.archr/gl
     else
         export LD_LIBRARY_PATH=${clibs}
@@ -149,3 +153,6 @@ get_controls() {
 
 GPTOKEYB2="$ESUDO env LD_PRELOAD=$controlfolder/libinterpose.${DEVICE_ARCH}.so $controlfolder/gptokeyb2 $ESUDOKILL"
 GPTOKEYB="$ESUDO $controlfolder/gptokeyb $ESUDOKILL"
+
+[ -n "${_pm_nounset}" ] && set -u
+unset _pm_nounset
