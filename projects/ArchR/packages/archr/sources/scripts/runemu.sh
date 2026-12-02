@@ -584,8 +584,16 @@ function port_runtime_ready() {
                 for runtime in "${missing[@]}"; do
                         log $0 "Port runtime ${runtime} missing: fetching it"
                         # Its download bars ("X MB / Y MB") feed the screen.
+                        # --no-check skips refreshing PortMaster's lists, and
+                        # only works for a runtime they already know: on a
+                        # PortMaster never opened (no config/runtimes.json)
+                        # it answered "Unknown runtime", fetched nothing, and
+                        # Stardew Valley died without its mono.
                         prep_run "runtime:${runtime}" --bars -- sh -c \
-                                'cd "$1" && exec timeout 900 ./harbourmaster --quiet --no-check runtime_check "$2.squashfs" 2>&1' \
+                                'cd "$1" || exit 1
+                                 nc=--no-check
+                                 grep -qF "\"$2.squashfs\"" config/runtimes.json 2>/dev/null || nc=
+                                 exec timeout 900 ./harbourmaster --quiet ${nc} runtime_check "$2.squashfs" 2>&1' \
                                 sh "${PM_DIR}" "${runtime}" >>${OUTPUT_LOG} 2>&1
                         if [ $? = 130 ]; then
                                 log $0 "Port runtime ${runtime}: download cancelled"

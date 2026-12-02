@@ -50,6 +50,7 @@ mkdir -p "${PM_DIR}/libs" "${PM_DIR}/runtimes"
 cat >"${PM_DIR}/harbourmaster" <<EOF
 #!/bin/bash
 echo "\${@: -1}" >>"${TMP}/fetched"
+echo "\$*" >>"${TMP}/args"
 [ -e "${TMP}/unknown" ] && exit 255
 { printf 'hsqs'; head -c 36 /dev/zero; printf '\\x60\\0\\0\\0\\0\\0\\0\\0'; head -c 48 /dev/zero; } >"libs/\${@: -1}"
 EOF
@@ -85,6 +86,16 @@ printf '{"items": ["Timespinner.sh", "timespinner/"], "attr": {"title": "Timespi
 check "online: the missing runtime is fetched, the port starts" "$(ready Timespinner.sh)" \
   "0 [mono-6.12.0.122-aarch64.squashfs ] "
 check "then it is there: nothing fetched" "$(ready Timespinner.sh)" "0 [] "
+
+# --no-check (no list refresh) only for a runtime PortMaster's list knows.
+check "PortMaster never opened (no runtimes.json): the lists are refreshed" \
+  "$(grep -c -- --no-check "${TMP}/args")" "0"
+rm -f "${TMP}/args" "${PM_DIR}/libs/mono-6.12.0.122-aarch64.squashfs"
+mkdir -p "${PM_DIR}/config"
+printf '{\n    "mono-6.12.0.122-aarch64.squashfs": {}\n}\n' >"${PM_DIR}/config/runtimes.json"
+ready Timespinner.sh >/dev/null
+check "a runtime the list knows: fetched with --no-check" \
+  "$(cat "${TMP}/args")" "--quiet --no-check runtime_check mono-6.12.0.122-aarch64.squashfs"
 
 # A dArkOS-style script with no port.json: runtime="..." and its libs path.
 mkdir -p "${PORTS}/frtgame"
