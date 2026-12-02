@@ -1,0 +1,64 @@
+From: Arch R
+Subject: drm/panfrost: reset after a bus fault, keep the GPU powered on timeout
+
+Two fixes from the dri-devel queue, for the 6.12 driver:
+- Pedro Olimpio, "fix stuck reset.pending on JOB_BUS_FAULT" (2026-11-19):
+  after a bus fault the reset never ran and every later job waited for
+  the 500 ms timeout.
+- Arun Iyengar, "Keep the GPU powered in the job timeout handler" (v5
+  14/17, 2026-11-28, Cc: stable, tested on a Mali-G31): the handler read
+  the job registers without a runtime PM reference of its own, the
+  panfrost_job_timedout panic the Soysauce had.
+
+--- a/drivers/gpu/drm/panfrost/panfrost_job.c	2026-12-02 14:19:47.308371481 -0300
++++ b/drivers/gpu/drm/panfrost/panfrost_job.c	2026-12-02 14:20:17.382799076 -0300
+@@ -492,10 +492,8 @@
+ 
+ 	pm_runtime_put_autosuspend(pfdev->dev);
+ 
+-	if (panfrost_exception_needs_reset(pfdev, js_status)) {
+-		atomic_set(&pfdev->reset.pending, 1);
+-		drm_sched_fault(&pfdev->js->queue[js].sched);
+-	}
++	if (panfrost_exception_needs_reset(pfdev, js_status))
++		panfrost_device_schedule_reset(pfdev);
+ }
+ 
+ static void panfrost_job_handle_done(struct panfrost_device *pfdev,
+@@ -759,8 +757,8 @@
+ 	dma_fence_end_signalling(cookie);
+ }
+ 
+-static enum drm_gpu_sched_stat panfrost_job_timedout(struct drm_sched_job
+-						     *sched_job)
++static enum drm_gpu_sched_stat
++panfrost_job_handle_timeout(struct drm_sched_job *sched_job)
+ {
+ 	struct panfrost_job *job = to_panfrost_job(sched_job);
+ 	struct panfrost_device *pfdev = job->pfdev;
+@@ -805,6 +803,25 @@
+ 	return DRM_GPU_SCHED_STAT_NOMINAL;
+ }
+ 
++/*
++ * The timeout handler reads the job registers: it holds a runtime PM
++ * reference of its own, or a job finishing after the fence check could let
++ * the GPU suspend under it (Arun Iyengar's "Keep the GPU powered in the job
++ * timeout handler", v5 14/17).
++ */
++static enum drm_gpu_sched_stat panfrost_job_timedout(struct drm_sched_job
++						     *sched_job)
++{
++	struct panfrost_device *pfdev = to_panfrost_job(sched_job)->pfdev;
++	enum drm_gpu_sched_stat stat;
++
++	pm_runtime_get_noresume(pfdev->dev);
++	stat = panfrost_job_handle_timeout(sched_job);
++	pm_runtime_put_autosuspend(pfdev->dev);
++
++	return stat;
++}
++
+ static void panfrost_reset_work(struct work_struct *work)
+ {
+ 	struct panfrost_device *pfdev;

@@ -1,0 +1,143 @@
+From: Arch R
+Subject: pmdomain: rockchip: report power and idle errors, roll back a failed power-on
+
+Backport of mainline 6b2690df3f03 ("fix rockchip_pd_power error handling"),
+7ab6c930b923 ("forward rockchip_do_pmu_set_power_domain errors") and
+faa6cd23f626 ("Roll back power-on when leaving idle fails"), rewritten on
+top of 024 (the PX30S GPU domain guard). A domain whose idle request or
+power switch got no ack ("failed to get ack on domain") was taken as done:
+the driver touched hardware that was off and an SError took the console
+down. The error now reaches genpd and the driver.
+
+--- a/drivers/pmdomain/rockchip/pm-domains.c	2026-12-02 14:19:47.307438480 -0300
++++ b/drivers/pmdomain/rockchip/pm-domains.c	2026-12-02 14:20:17.382311710 -0300
+@@ -534,16 +534,17 @@
+ 	return ret;
+ }
+ 
+-static void rockchip_do_pmu_set_power_domain(struct rockchip_pm_domain *pd,
+-					     bool on)
++static int rockchip_do_pmu_set_power_domain(struct rockchip_pm_domain *pd,
++					    bool on)
+ {
+ 	struct rockchip_pmu *pmu = pd->pmu;
+ 	struct generic_pm_domain *genpd = &pd->genpd;
+ 	u32 pd_pwr_offset = pd->info->pwr_offset;
+ 	bool is_on, is_mem_on = false;
++	int ret;
+ 
+ 	if (pd->info->pwr_mask == 0)
+-		return;
++		return 0;
+ 
+ 	if (on && pd->info->mem_status_mask)
+ 		is_mem_on = rockchip_pmu_domain_is_mem_on(pd);
+@@ -558,22 +559,51 @@
+ 
+ 	wmb();
+ 
+-	if (is_mem_on && rockchip_pmu_domain_mem_reset(pd))
+-		return;
++	if (is_mem_on) {
++		ret = rockchip_pmu_domain_mem_reset(pd);
++		if (ret)
++			return ret;
++	}
+ 
+-	if (readx_poll_timeout_atomic(rockchip_pmu_domain_is_on, pd, is_on,
+-				      is_on == on, 0, 10000)) {
++	ret = readx_poll_timeout_atomic(rockchip_pmu_domain_is_on, pd, is_on,
++					is_on == on, 0, 10000);
++	if (ret) {
+ 		dev_err(pmu->dev,
+-			"failed to set domain '%s', val=%d\n",
+-			genpd->name, is_on);
++			"failed to set domain '%s' %s, val=%d\n",
++			genpd->name, on ? "on" : "off", is_on);
++		return ret;
++	}
++
++	return 0;
++}
++
++/*
++ * The caller holds the PMU lock and the transition's resources. The low-level
++ * power-off path keeps the saved QoS state (mainline faa6cd23f626).
++ */
++static void rockchip_pd_power_on_rollback(struct rockchip_pm_domain *pd)
++{
++	int ret;
++
++	ret = rockchip_pmu_set_idle_request(pd, true);
++	if (ret < 0) {
++		dev_err(pd->pmu->dev,
++			"failed to idle domain '%s' on rollback: %d\n",
++			pd->genpd.name, ret);
+ 		return;
+ 	}
++
++	ret = rockchip_do_pmu_set_power_domain(pd, false);
++	if (ret < 0)
++		dev_err(pd->pmu->dev,
++			"failed to power off domain '%s' on rollback: %d\n",
++			pd->genpd.name, ret);
+ }
+ 
+ static int rockchip_pd_power(struct rockchip_pm_domain *pd, bool power_on)
+ {
+ 	struct rockchip_pmu *pmu = pd->pmu;
+-	int ret;
++	int ret = 0;
+ 	/*
+ 	 * True for the GPU domain on PX30S: mali_kbase already fully owns
+ 	 * SCLK_GPU's prepare/enable state via its own clk_prepare_enable()/
+@@ -618,29 +648,45 @@
+ 
+ 		rockchip_pmu_ungate_clk(pd, true);
+ 
++		/*
++		 * Errors go back to genpd and the driver instead of being
++		 * ignored: an idle request or a power switch that never got its
++		 * ack ("failed to get ack on domain") left the domain off while
++		 * the driver went on touching it, and the SError that followed
++		 * took the console down (mainline 6b2690df3f03, 7ab6c930b923).
++		 */
+ 		if (!power_on) {
+ 			rockchip_pmu_save_qos(pd);
+ 
+ 			/* if powering down, idle request to NIU first */
+-			rockchip_pmu_set_idle_request(pd, true);
++			ret = rockchip_pmu_set_idle_request(pd, true);
++			if (ret < 0)
++				goto out;
+ 		}
+ 
+-		rockchip_do_pmu_set_power_domain(pd, power_on);
++		ret = rockchip_do_pmu_set_power_domain(pd, power_on);
++		if (ret < 0)
++			goto out;
+ 
+ 		if (power_on) {
+ 			/* if powering up, leave idle mode */
+-			rockchip_pmu_set_idle_request(pd, false);
++			ret = rockchip_pmu_set_idle_request(pd, false);
++			if (ret < 0) {
++				rockchip_pd_power_on_rollback(pd);
++				goto out;
++			}
+ 
+ 			rockchip_pmu_restore_qos(pd);
+ 		}
+ 
++out:
+ 		rockchip_pmu_ungate_clk(pd, false);
+ 		if (!gpu_owns_clk)
+ 			clk_bulk_disable(pd->num_clks, pd->clks);
+ 	}
+ 
+ 	mutex_unlock(&pmu->mutex);
+-	return 0;
++	return ret;
+ }
+ 
+ static int rockchip_pd_power_on(struct generic_pm_domain *domain)
