@@ -1,0 +1,22 @@
+devfreq: default the simple_ondemand thresholds to 40/10
+
+The RK3326 trees (ours and the ones the DTB generator writes) carry no
+"upthreshold"/"downdifferential" on the GPU node, so 002 left the governor
+at 90/5 and the GPU stayed on its low OPPs until it was 90% busy. Start
+from 40/10, what the vendor PX30 tree sets (ROCKNIX fixed 40/5 in code);
+the properties, when present, still win.
+
+--- a/product/kernel/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.c	2026-12-02 14:42:14.868119912 -0300
++++ b/product/kernel/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.c	2026-12-02 14:42:14.882842068 -0300
+@@ -653,6 +653,11 @@
+ 	 * thresholds the vendor tree sets on the GPU node ("upthreshold",
+ 	 * "downdifferential"); without them, zero keeps the governor default.
+ 	 */
++	/* Without the properties, the vendor PX30 tree's 40/10: the GPU
++	 * moves up once it is 40% busy instead of 90%.
++	 */
++	kbdev->devfreq_ondemand_data.upthreshold = 40;
++	kbdev->devfreq_ondemand_data.downdifferential = 10;
+ 	of_property_read_u32(kbdev->dev->of_node, "upthreshold",
+ 			     &kbdev->devfreq_ondemand_data.upthreshold);
+ 	of_property_read_u32(kbdev->dev->of_node, "downdifferential",
