@@ -2,18 +2,26 @@
 # Copyright (C) 2023 JELOS (https://github.com/JustEnoughLinuxOS)
 
 PKG_NAME="mali-bifrost"
-PKG_REV="2"
+PKG_REV="3"
 PKG_LICENSE="GPL"
 PKG_SITE="https://developer.arm.com/downloads/-/mali-drivers/bifrost-kernel"
 PKG_LONGDESC="mali-bifrost: Linux drivers for Mali Bifrost GPUs"
 PKG_TOOLCHAIN="manual"
 PKG_IS_KERNEL_PKG="yes"
+# The pacman name carries the Arm release (pkg-identity cuts the dirname at
+# its first "-<digit>"): r54p3 on the RK3326 takes over r52p0's module.
+PKG_REPLACES="mali-bifrost-r52p0"
 
 case ${DEVICE} in
   RK3326)
-  PKG_VERSION="r52p0-00eac0"
-  PKG_URL="https://developer.arm.com/-/media/Files/downloads/mali-drivers/kernel/mali-valhall-gpu/VX504X08X-SW-99002-${PKG_VERSION}.tar"
-  PKG_PATCH_DIRS+=" 6.12-LTS"
+  # Mali-G31 on the Bifrost release (BX304EG52, job manager, UK 11.46): it
+  # pairs with the libmali g29p1 user blob of libmali-next. It takes optional
+  # regulators by itself, so the RK3326 device patches that took devm_
+  # regulator/clock (and made rmmod oops in power_control_term) are gone.
+  PKG_VERSION="r54p3-02eac0"
+  # Arm publishes no direct link for it: our unmodified mirror (GPLv2).
+  PKG_URL="https://github.com/archr-linux/mali_kbase/releases/download/bifrost-${PKG_VERSION}/BX304EG52-SW-99002-${PKG_VERSION}.tar"
+  PKG_PATCH_DIRS+=" r54p3"
   ;;
   RK3562)
   # Mali-G52 (Bifrost, job manager) takes the same Arm release as the

@@ -109,20 +109,26 @@ fi
 	esac
 	[ -n "${FSKIP}" ] && ini_set FrameSkip "${FSKIP}"
 
-  #Graphics Backend. Vulkan exists only while panfrost drives the GPU: on
-  #libmali a Vulkan backend, set here or in PPSSPP, would not start. The
-  #SDL the system loads must have Vulkan too: an SDL2 from before the
-  #Vulkan update, or the glesonly copy the libmali mode mounts, has none,
-  #and PPSSPP then aborts ("Vulkan support is either not configured in
-  #SDL") instead of opening the game.
+  #Graphics Backend. Vulkan needs a Vulkan driver for the GPU in use:
+  #PanVK while panfrost drives it, or the libmali-next ICD (with the WSI
+  #layer) while mali_kbase does; an older libmali has none, and a Vulkan
+  #backend, set here or in PPSSPP, would not start. The SDL the system
+  #loads must have Vulkan too: an SDL2 from before the Vulkan update has
+  #none, and PPSSPP then aborts ("Vulkan support is either not configured
+  #in SDL") instead of opening the game.
 	SDL_LIB=/usr/lib/libSDL2-2.0.so.0
 	sdl_vulkan() { grep -q VK_KHR_wayland_surface "$(readlink -f "${SDL_LIB}")" 2>/dev/null; }
+	gpu_vulkan() {
+		[ -d /sys/module/panfrost ] && return 0
+		[ -d /sys/module/mali_kbase ] && [ -s /usr/share/vulkan/icd.d/mali.json ] && \
+			[ -s /usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration.json ]
+	}
 	case "${GRENDERER}" in
 		opengl) ini_set GraphicsBackend "0 (OPENGL)" ;;
 		vulkan) ini_set GraphicsBackend "3 (VULKAN)" ;;
 	esac
-	if grep -q '^GraphicsBackend = 3' "${INI}" && { [ ! -d /sys/module/panfrost ] || ! sdl_vulkan; }; then
-		echo "Vulkan unavailable here (panfrost $([ -d /sys/module/panfrost ] && echo on || echo off), SDL $(sdl_vulkan && echo with || echo without) Vulkan): OpenGL"
+	if grep -q '^GraphicsBackend = 3' "${INI}" && { ! gpu_vulkan || ! sdl_vulkan; }; then
+		echo "Vulkan unavailable here (GPU driver $(gpu_vulkan && echo with || echo without) Vulkan, SDL $(sdl_vulkan && echo with || echo without) Vulkan): OpenGL"
 
 		GRENDERER="opengl"
 		ini_set GraphicsBackend "0 (OPENGL)"
@@ -130,7 +136,7 @@ fi
 	# Nor may PPSSPP's own menu switch to Vulkan there: it restarts itself
 	# on the new backend and aborts the same way. With no Vulkan driver in
 	# sight it finds no Vulkan device and offers none.
-	if [ ! -d /sys/module/panfrost ] || ! sdl_vulkan; then
+	if ! gpu_vulkan || ! sdl_vulkan; then
 		export VK_DRIVER_FILES=/dev/null VK_ICD_FILENAMES=/dev/null
 	fi
 	# PPSSPP marks the backend it starts in FailedGraphicsBackends.txt and

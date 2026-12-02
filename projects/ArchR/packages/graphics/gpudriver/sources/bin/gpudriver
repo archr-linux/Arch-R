@@ -185,6 +185,19 @@ load_driver() {
       fi
       modprobe mali_kbase
 
+      # libmali-next (g29p1) has no wl_egl_*: wayland's own libwayland-egl
+      # must stay. The old libmali left /usr/lib*/mali/libwayland-egl.so*
+      # behind (images shipped it outside any package, so pacman never
+      # removes it); bound over the real one, it broke every EGL program
+      # (the launcher crashed on start, retroarch missed wl_egl_window_create).
+      if [ -e /usr/lib/mali/libMaliVulkan.so.1 ]; then
+        # 64-bit only: lib32 keeps g24p0, which pairs with its own stub.
+        for stale in /usr/lib/mali/libwayland-egl.so*; do
+          [ -e "${stale}" ] || [ -L "${stale}" ] || continue
+          rm -f "${stale}" && log_event "libmali: removed stale ${stale}"
+        done
+      fi
+
       # Bind-mount mali GLES libraries over mesa if not already done.
       # Use mount output (not /proc/mounts) to avoid squashfs false positives.
       mount | grep -q "on /usr/lib/libEGL.so" || find /usr/{lib,lib32}/mali -type f -exec bash -c 'lib={}; mount --bind $lib ${lib/\/mali\//\/}' ';'
@@ -301,6 +314,12 @@ load_driver() {
       [ -f /usr/share/vulkan/icd.d/mali.json ] && \
         ( mount | grep -q "on /usr/share/vulkan/icd.d/mali.json" || \
           mount --bind /dev/null /usr/share/vulkan/icd.d/mali.json )
+      # The WSI layer gives the mali ICD its Wayland surface; panvk has its
+      # own and must not get the layer on top of it.
+      for layer in /usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration.json; do
+        [ -f "${layer}" ] || continue
+        mount | grep -q "on ${layer}" || mount --bind /dev/null "${layer}"
+      done
       ;;
     *)
       exit 3

@@ -3,7 +3,7 @@
 
 PKG_NAME="gpudriver"
 PKG_VERSION=""
-PKG_REV="3"
+PKG_REV="5"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""

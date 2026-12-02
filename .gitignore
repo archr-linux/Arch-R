@@ -149,9 +149,8 @@ projects/ArchR/packages/emulators/standalone/xemu-sa/
 projects/ArchR/packages/emulators/standalone/skyemu-sa/
 projects/ArchR/packages/emulators/libretro/kronos-lr/
 
-# Graphics packages not used by RK3326 (no Vulkan on Mali G31)
+# Graphics packages not used by RK3326
 projects/ArchR/packages/graphics/libmali-vulkan/
-projects/ArchR/packages/graphics/vulkan-wsi-layer/
 
 # Qualcomm/non-RK3326 tools
 projects/ArchR/packages/tools/archr-abl/
