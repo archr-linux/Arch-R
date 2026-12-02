@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="110"
+PKG_REV="111"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -281,6 +281,10 @@ EOF
   # at 528 and this lifts the cap once the board has shown it takes 666.
   cp ${PKG_DIR}/sources/systemd/archr-ddr-speed.service ${units}
   ln -sf ../archr-ddr-speed.service ${units}/multi-user.target.wants/archr-ddr-speed.service
+  # A USB Wi-Fi adapter that fails every join after a warm reboot is
+  # re-plugged in software (archr-wifi-usb-guard).
+  cp ${PKG_DIR}/sources/systemd/archr-wifi-usb-guard.service ${units}
+  ln -sf ../archr-wifi-usb-guard.service ${units}/multi-user.target.wants/archr-wifi-usb-guard.service
   # Boot tuning (archr-boot-tuning): its stop at a clean shutdown tells the
   # initramfs guard that the voltages held.
   cp ${PKG_DIR}/sources/systemd/archr-boot-tuning.service ${units}

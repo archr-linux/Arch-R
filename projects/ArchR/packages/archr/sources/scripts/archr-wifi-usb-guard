@@ -1,0 +1,81 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# A USB Wi-Fi adapter keeps its power across a warm reboot (a panic, the
+# watchdog, sysrq): some come back in a state where every join fails
+# (iwd "connect-failed, status: 1"; an RTL8851BU stayed so all night until
+# it was replugged). In the first minutes after boot, when iwd keeps failing
+# to join while no address comes up, this re-plugs the adapter in software
+# (USB authorized 0 then 1), at most twice a boot. An access point that is
+# off or out of range makes no join attempts, so it never triggers this.
+# iwd runs with UseDefaultInterface=true and does not take a netdev that
+# shows up after it started ("No default interface for wiphy"): once the
+# adapter is back, iwd is restarted so it picks the new one up, as at boot.
+
+WINDOW_S=${ARCHR_WIFI_GUARD_WINDOW:-600}	# watch the first minutes only
+FAILS=${ARCHR_WIFI_GUARD_FAILS:-3}		# failed joins in a row
+MAX_RESETS=2
+JOURNAL=${ARCHR_WIFI_GUARD_JOURNAL:-journalctl -b -f -n all -o cat -u iwd}
+
+log() { echo "archr-wifi-usb-guard: $*"; }
+
+wifi_dev() { ls /sys/class/net 2>/dev/null | grep -m1 '^wl'; }
+
+# The USB device (…/usb1/1-1) behind the interface, or nothing
+usb_dev() {
+    local path
+    path=$(readlink -f "/sys/class/net/$1/device" 2>/dev/null) || return 1
+    case "${path}" in */usb[0-9]*/*) ;; *) return 1 ;; esac
+    path=${path%/*}		# drop the interface (1-1:1.0)
+    [ -e "${path}/authorized" ] && echo "${path}"
+}
+
+connected() {
+    ip -4 -o addr show dev "$1" 2>/dev/null | grep -q ' inet '
+}
+
+replug() {
+    local dev usb
+    dev=$(wifi_dev) || return 1
+    usb=$(usb_dev "${dev}") || { log "${dev} is not on USB, nothing to do"; return 1; }
+    log "${dev} fails every join: re-plugging $(basename "${usb}")"
+    echo 0 >"${usb}/authorized" || return 1
+    sleep 2
+    echo 1 >"${usb}/authorized" || return 1
+    local i
+    for i in $(seq 30); do
+        sleep 1
+        dev=$(wifi_dev) && [ -n "${dev}" ] && break
+    done
+    [ -n "${dev}" ] || { log "the adapter did not come back"; return 1; }
+    log "${dev} is back: restarting iwd"
+    systemctl restart iwd.service
+}
+
+[ "$1" = replug ] && { replug; exit $?; }
+
+resets=0
+fails=0
+start=${SECONDS}
+while read -r -t $((WINDOW_S - (SECONDS - start) > 0 ? WINDOW_S - (SECONDS - start) : 1)) line; do
+    [ $((SECONDS - start)) -ge "${WINDOW_S}" ] && break
+    case "${line}" in
+        *connect-failed*) fails=$((fails + 1)) ;;
+        *"event: connected"*|*"event: roaming"*) fails=0 ;;
+        *) continue ;;
+    esac
+    [ "${fails}" -lt "${FAILS}" ] && continue
+    dev=$(wifi_dev)
+    if [ -n "${dev}" ] && connected "${dev}"; then
+        fails=0
+        continue
+    fi
+    if [ "${resets}" -ge "${MAX_RESETS}" ]; then
+        log "still failing after ${resets} re-plugs; leaving it"
+        break
+    fi
+    replug && resets=$((resets + 1))
+    fails=0
+done < <(${JOURNAL} 2>/dev/null)
+exit 0

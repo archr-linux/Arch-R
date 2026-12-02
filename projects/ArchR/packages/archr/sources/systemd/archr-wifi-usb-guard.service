@@ -1,0 +1,11 @@
+[Unit]
+Description=ArchR: re-plug a USB Wi-Fi adapter that fails every join after a warm reboot
+After=iwd.service
+Wants=iwd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/archr-wifi-usb-guard
+
+[Install]
+WantedBy=multi-user.target

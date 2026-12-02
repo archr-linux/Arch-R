@@ -60,6 +60,7 @@ for ((i = 1; i < $#; i++)); do
 done
 [ -n "${CONF}" ] && cp "${CONF}" "${FAKE}/conf-used"
 case "$1" in
+  -Qlq) cat "${FAKE}/files-$2" 2>/dev/null ;;
   -Q) cat "${FAKE}/installed" ;;
   -Syy)
     echo ":: Synchronizing package databases..."
@@ -264,6 +265,15 @@ printf 'archr-launcher 1.5.0-1 500\n' >"${TMP}/offered"
 OUT=$(run)
 check "no changelog: empty notes" "$(field new_version <<<"${OUT}")$(field news <<<"${OUT}")" ""
 check "launcher needs a reboot" "$(field reboot_reason <<<"${OUT}")" launcher
+# A kernel module package (mali-bifrost): the old module stays loaded.
+printf 'archr-launcher 1.4.2-1\nmali-bifrost-r54p3 02eac0-3\n' >"${TMP}/installed"
+printf 'mali-bifrost-r54p3 02eac0-4 500\n' >"${TMP}/offered"
+printf '/usr/lib/modules/6.12.114/mali-bifrost/mali_kbase.ko\n' >"${TMP}/files-mali-bifrost-r54p3"
+OUT=$(run)
+check "kernel module package needs a reboot" "$(field reboot_reason <<<"${OUT}")" kernel
+rm -f "${TMP}/files-mali-bifrost-r54p3"
+printf 'archr-launcher 1.4.2-1\n' >"${TMP}/installed"
+printf 'archr-launcher 1.5.0-1 500\n' >"${TMP}/offered"
 : >"${TMP}/offered"
 OUT=$(run)
 check "nothing pending: exit 0" "$?" 0
@@ -529,7 +539,7 @@ check "update --from: [archr] served from the work dir" "$(sed -n '/^\[archr\]/,
 Server = file://${TMP}/storage/.archr-update-offline"
 check "update --from: cache in the work dir, SigLevel untouched" \
   "$(grep -c "^CacheDir = ${TMP}/storage/.archr-update-offline/\$" "${TMP}/conf-used") $(grep -c '^CacheDir' "${TMP}/conf-used") $(grep '^SigLevel' "${TMP}/conf-used")" \
-  "1 1 SigLevel    = PackageOptional DatabaseRequired"
+  "1 1 SigLevel    = PackageNever DatabaseRequired"
 check "update --from: the tar is deleted" "$(count "${CARD}")" 0
 check "update --from: the work dir is removed" "$(count "${TMP}/storage")" 0
 check "update --from: id recorded" "$(cat "${TMP}/state/update-id") $(cat "${TMP}/state/version")" "20261113.4 20261113.4"

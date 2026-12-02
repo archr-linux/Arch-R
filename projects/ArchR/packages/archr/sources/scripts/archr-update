@@ -527,11 +527,19 @@ fetch_notes() {
     NEWS="${NEWS:0:2000}"
 }
 
+# A package that installs kernel modules (mali-bifrost, Wi-Fi drivers): the
+# running kernel keeps the old module until the next boot. Its installed
+# file list says so; a package not installed yet loads at the next boot.
+kernel_module_package() {
+    LC_ALL=C pacman -Qlq "$1" 2>/dev/null | grep -qm1 '^/usr/lib/modules/'
+}
+
 # "kernel", "launcher" or nothing, from target lines on stdin.
 reboot_reason() {
     local name reason=""
     while read -r name _; do
         [[ ${name} =~ ${REBOOT_KERNEL} ]] && { echo kernel; return; }
+        kernel_module_package "${name}" && { echo kernel; return; }
         [[ ${name} =~ ${REBOOT_LAUNCHER} ]] && reason=launcher
     done
     echo "${reason}"
