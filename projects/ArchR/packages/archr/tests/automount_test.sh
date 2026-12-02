@@ -289,6 +289,37 @@ check "card2 link kept while unified" '[ "$(readlink "${TMP}/run/card2")" = "${E
 run eject
 check "card2 link removed on eject" '! [ -L "${TMP}/run/card2" ]'
 
+# PortMaster in the card's ports folder: always SD1's, bound while the card is in.
+setup exfat 62000000 "ports/Broforce/x" "ports/PortMaster/funcs.txt"
+mkdir -p "${STORAGE}/roms/ports/PortMaster"
+run
+check "card ports: SD1's PortMaster bound over the card's copy" 'called "mount --bind ${STORAGE}/roms/ports/PortMaster ${EXT}/ports/PortMaster" && mounted "${EXT}/ports/PortMaster"'
+run
+check "card ports: bound once" '[ "$(grep -c -- "--bind ${STORAGE}/roms/ports/PortMaster" "${TMP}/calls")" -eq 1 ]'
+run eject
+check "eject: the PortMaster bind goes before the card" '! mounted "${EXT}/ports/PortMaster" && ! mounted "${EXT}" && [ "$(call_line "umount ${EXT}/ports/PortMaster")" -lt "$(call_line "umount ${EXT}\$")" ]'
+setup exfat 62000000 "roms/ports/x/x"
+mkdir -p "${STORAGE}/roms/ports/PortMaster"
+run
+check "card roms/ports without PortMaster: folder made and bound" 'mounted "${EXT}/roms/ports/PortMaster" && ! [ -e "${EXT}/ports" ]'
+MERGED=1 setup exfat 62000000 "roms/ports/x/x"
+mkdir -p "${STORAGE}/roms/ports/PortMaster"
+run
+check "unified: bound from SD1 itself, before the union" 'called "mount --bind ${STORAGE}/roms/ports/PortMaster ${EXT}/roms/ports/PortMaster" && [ "$(call_line "mount --bind ${STORAGE}/roms/ports")" -lt "$(call_line mergerfs)" ]'
+setup exfat 62000000 "ports/x/x"
+run
+check "SD1 without PortMaster yet: nothing bound" '! called -- "--bind"'
+mkdir -p "${STORAGE}/roms/ports/PortMaster"
+run portmaster
+check "automount portmaster: bound once SD1 has it" 'mounted "${EXT}/ports/PortMaster"'
+run eject
+run portmaster
+check "automount portmaster without a card: nothing" '[ "$(grep -c -- "--bind" "${TMP}/calls")" -eq 1 ]'
+setup exfat 62000000 "snes/A.sfc"
+mkdir -p "${STORAGE}/roms/ports/PortMaster"
+run
+check "no ports on the card: nothing made, nothing bound" '! [ -e "${EXT}/ports" ] && ! called -- "--bind"'
+
 # Automount off: never mounts.
 setup exfat 62000000 "snes/A.sfc"
 echo "system.automount=0" >>"${TMP}/system.cfg"

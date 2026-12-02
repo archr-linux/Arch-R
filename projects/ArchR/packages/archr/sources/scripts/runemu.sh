@@ -378,10 +378,14 @@ function portmaster_ready() {
            cmp -s /usr/config/PortMaster/control.txt /storage/roms/ports/PortMaster/control.txt &&
            cmp -s /usr/config/PortMaster/mod_ArchR.txt /storage/roms/ports/PortMaster/mod_ArchR.txt &&
            cmp -s /usr/config/PortMaster/libgl_ArchR.txt /storage/roms/ports/PortMaster/libgl_ArchR.txt; then
-                return
+                :
+        else
+                ${VERBOSE} && log $0 "Preparing PortMaster"
+                ( . /usr/bin/portmaster_prepare ) >/dev/null 2>>${OUTPUT_LOG}
         fi
-        ${VERBOSE} && log $0 "Preparing PortMaster"
-        ( . /usr/bin/portmaster_prepare ) >/dev/null 2>>${OUTPUT_LOG}
+        # Ports on the second card find this PortMaster in their own ports
+        # folder too (automount binds it; none was while SD1 had none yet).
+        ${AUTOMOUNT:-automount} portmaster >/dev/null 2>&1
 }
 
 # A port copied from a PC or unpacked by hand often loses the execute bit on
