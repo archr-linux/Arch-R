@@ -1,0 +1,145 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] devfreq: px30-dmc: 666 MHz behind a cap userspace lifts
+
+The DDR runs at 528 MHz from the one-entry table of 052. 666 MHz at the
+same 1.1 V, with our timing and the v1.37 BL31, passed memtester and
+copies about 15% faster on the R36S V22 and the Soy Sauce (memcpy
+1153 to 1398 MB/s, latency 194 to 174 ns, glmark2 325 to 373).
+
+The DTBs in the field (ours and the generator's) carry only 528, so the
+driver adds 666 when the table tops out at 528. A max-frequency request
+holds devfreq at 528 until userspace writes px30_dmc.max_mhz=666: a
+board that cannot take 666 is found by the boot after it, not by an
+image that no longer starts.
+---
+--- a/drivers/devfreq/px30_dmc.c	2026-12-02 15:40:11.427739910 -0300
++++ b/drivers/devfreq/px30_dmc.c	2026-12-02 15:40:21.020212345 -0300
+@@ -28,6 +28,7 @@
+ #include <linux/io.h>
+ #include <linux/irq.h>
+ #include <linux/mod_devicetable.h>
++#include <linux/moduleparam.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
+@@ -36,6 +37,7 @@
+ #include <linux/rockchip/cpu.h>
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
++#include <linux/units.h>
+ 
+ #include <linux/workqueue.h>
+ 
+@@ -49,6 +51,18 @@
+ #define PX30_DMC_WAIT_MS	85
+ /* Oldest DDR interface of BL31 the vendor driver accepts */
+ #define PX30_DMC_MIN_VERSION	0x103
++
++/*
++ * 666 MHz, the top rate of the vendor table (DDR3-1333, LPDDR3 goes
++ * further), at the 1.1 V the 528 MHz entry already holds. The trees carry
++ * only 528 (and the DTB generator's copies of them), so the driver adds it.
++ * The DDR boots capped at 528: userspace lifts the cap once the boot before
++ * it proved the board takes 666, and a board that does not stays at 528
++ * with no new image (archr-ddr-speed).
++ */
++#define PX30_DMC_FAST_HZ	666000000UL
++#define PX30_DMC_FAST_UV	1100000
++#define PX30_DMC_SAFE_HZ	528000000UL
+ /* A board with a VOP that shows nothing this long after probe has no screen */
+ #define PX30_DMC_SCREEN_WAIT_MS	30000
+ 
+@@ -144,6 +158,7 @@
+ 	unsigned long volt;	/* our floor on vdd_logic */
+ 	bool screen_due;	/* the board has a VOP: wait for its screen */
+ 	bool deferred;
++	struct dev_pm_qos_request cap;	/* max_mhz below */
+ };
+ 
+ /* Held across VOP mode sets and DDR switches */
+@@ -152,6 +167,60 @@
+ static u32 px30_dmc_screen_type;
+ static struct px30_dmc *px30_dmc_dev;
+ 
++/* The highest DDR rate devfreq may pick, in MHz (px30_dmc.max_mhz) */
++static unsigned int px30_dmc_max_mhz = PX30_DMC_SAFE_HZ / HZ_PER_MHZ;
++static struct px30_dmc *px30_dmc_capped;
++
++static int px30_dmc_set_max_mhz(const char *val, const struct kernel_param *kp)
++{
++	unsigned int mhz;
++	int ret;
++
++	ret = kstrtouint(val, 0, &mhz);
++	if (ret)
++		return ret;
++	if (mhz < 100 || mhz > PX30_DMC_FAST_HZ / HZ_PER_MHZ)
++		return -EINVAL;
++	px30_dmc_max_mhz = mhz;
++	if (px30_dmc_capped)
++		dev_pm_qos_update_request(&px30_dmc_capped->cap,
++					  mhz * (HZ_PER_MHZ / HZ_PER_KHZ));
++	return 0;
++}
++
++static const struct kernel_param_ops px30_dmc_max_mhz_ops = {
++	.set = px30_dmc_set_max_mhz,
++	.get = param_get_uint,
++};
++module_param_cb(max_mhz, &px30_dmc_max_mhz_ops, &px30_dmc_max_mhz, 0644);
++MODULE_PARM_DESC(max_mhz, "highest DDR rate in MHz (528 until userspace lifts it)");
++
++static void px30_dmc_drop_cap(void *data)
++{
++	struct px30_dmc *dmc = data;
++
++	px30_dmc_capped = NULL;
++	dev_pm_qos_remove_request(&dmc->cap);
++}
++
++/* Add 666 MHz when the tree tops out at 528 */
++static void px30_dmc_add_fast_opp(struct px30_dmc *dmc)
++{
++	unsigned long freq = ULONG_MAX;
++	struct dev_pm_opp *opp;
++	int ret;
++
++	opp = dev_pm_opp_find_freq_floor(dmc->dev, &freq);
++	if (IS_ERR(opp))
++		return;
++	dev_pm_opp_put(opp);
++	if (freq != PX30_DMC_SAFE_HZ)
++		return;
++	ret = dev_pm_opp_add(dmc->dev, PX30_DMC_FAST_HZ, PX30_DMC_FAST_UV);
++	if (ret)
++		dev_warn(dmc->dev, "cannot add %lu Hz: %d\n", PX30_DMC_FAST_HZ, ret);
++}
++
+ void px30_dmc_display_lock(void)
+ {
+ 	mutex_lock(&px30_dmc_screen_lock);
+@@ -507,6 +576,7 @@
+ 	ret = devm_pm_opp_of_add_table(dev);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "no operating points\n");
++	px30_dmc_add_fast_opp(dmc);
+ 
+ 	irq = platform_get_irq_byname(pdev, "complete_irq");
+ 	if (irq < 0)
+@@ -580,6 +650,16 @@
+ 		return ret;
+ 	dmc->screen_due = px30_dmc_has_vop();
+ 
++	/* devfreq reads the cap from its first request on */
++	ret = dev_pm_qos_add_request(dev, &dmc->cap, DEV_PM_QOS_MAX_FREQUENCY,
++				     px30_dmc_max_mhz * (HZ_PER_MHZ / HZ_PER_KHZ));
++	if (ret < 0)
++		return ret;
++	ret = devm_add_action_or_reset(dev, px30_dmc_drop_cap, dmc);
++	if (ret)
++		return ret;
++	px30_dmc_capped = dmc;
++
+ 	/* The VOP may report its screen before the devfreq device exists */
+ 	scoped_guard(mutex, &px30_dmc_screen_lock) {
+ 		dmc->deferred = true;

@@ -1,0 +1,65 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# RK3326: the DDR boots at 528 MHz and px30_dmc caps it there. This lifts
+# the cap to 666 MHz (about 15% more memory bandwidth) once the board has
+# shown it takes it. A boot at 666 that dies before it is confirmed counts
+# against it: after two in a row the console stays at 528 for good, with no
+# new image. "archr-ddr-speed safe" / "archr-ddr-speed fast" pick by hand.
+
+PARAM=/sys/module/px30_dmc/parameters/max_mhz
+STATE=/storage/.config/archr-ddr
+PENDING=${STATE}/pending	# boots at 666 not confirmed yet
+SAFE=${STATE}/safe		# stay at 528
+FAST_MHZ=666
+CONFIRM_S=180
+
+log() { echo "archr-ddr-speed: $*"; }
+
+case "$1" in
+  stop)
+    # A clean shutdown is not a failed boot
+    rm -f "${PENDING}"
+    exit 0
+    ;;
+  safe)
+    mkdir -p "${STATE}" && touch "${SAFE}" && rm -f "${PENDING}"
+    [ -w "${PARAM}" ] && echo 528 > "${PARAM}"
+    sync; log "staying at 528 MHz"; exit 0
+    ;;
+  fast)
+    rm -f "${SAFE}" "${PENDING}"; sync
+    log "666 MHz from the next boot on"; exit 0
+    ;;
+esac
+
+[ -w "${PARAM}" ] || exit 0
+grep -qw "${FAST_MHZ}000000" /sys/class/devfreq/dmc/available_frequencies 2>/dev/null || exit 0
+mkdir -p "${STATE}"
+
+if [ -e "${SAFE}" ]; then
+  log "safe mode: DDR stays at 528 MHz"
+  exit 0
+fi
+
+strikes=0
+[ -s "${PENDING}" ] && strikes=$(cat "${PENDING}" 2>/dev/null)
+case "${strikes}" in ''|*[!0-9]*) strikes=1 ;; esac
+if [ -e "${PENDING}" ]; then
+  strikes=$((strikes + 1))
+  log "the last boot at ${FAST_MHZ} MHz ended before it was confirmed (${strikes})"
+  if [ "${strikes}" -ge 2 ]; then
+    touch "${SAFE}"; rm -f "${PENDING}"; sync
+    log "this board stays at 528 MHz"
+    exit 0
+  fi
+fi
+
+echo "${strikes}" > "${PENDING}"; sync
+echo "${FAST_MHZ}" > "${PARAM}" || { rm -f "${PENDING}"; exit 1; }
+log "DDR cap lifted to ${FAST_MHZ} MHz"
+
+sleep "${CONFIRM_S}"
+rm -f "${PENDING}"; sync
+log "${FAST_MHZ} MHz confirmed"

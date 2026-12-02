@@ -1,0 +1,13 @@
+[Unit]
+Description=ArchR DDR at 666 MHz once the board has shown it takes it
+RequiresMountsFor=/storage
+After=archr-automount.service
+ConditionPathExists=/sys/module/px30_dmc/parameters/max_mhz
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/archr-ddr-speed
+ExecStop=/usr/bin/archr-ddr-speed stop
+
+[Install]
+WantedBy=multi-user.target

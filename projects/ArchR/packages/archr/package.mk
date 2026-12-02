@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="109"
+PKG_REV="110"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -277,6 +277,10 @@ EOF
   # update brings it enabled.
   cp ${PKG_DIR}/sources/systemd/archr-battery-learn.service ${units}
   ln -sf ../archr-battery-learn.service ${units}/multi-user.target.wants/archr-battery-learn.service
+  # DDR at 666 MHz on the RK3326 (archr-ddr-speed): px30_dmc boots capped
+  # at 528 and this lifts the cap once the board has shown it takes 666.
+  cp ${PKG_DIR}/sources/systemd/archr-ddr-speed.service ${units}
+  ln -sf ../archr-ddr-speed.service ${units}/multi-user.target.wants/archr-ddr-speed.service
   # Boot tuning (archr-boot-tuning): its stop at a clean shutdown tells the
   # initramfs guard that the voltages held.
   cp ${PKG_DIR}/sources/systemd/archr-boot-tuning.service ${units}
