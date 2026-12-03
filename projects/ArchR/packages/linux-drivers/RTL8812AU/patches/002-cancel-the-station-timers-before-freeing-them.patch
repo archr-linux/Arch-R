@@ -1,0 +1,31 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] 8812au: cancel the station timers before their memory is freed
+
+_rtw_free_sta_priv() frees the block holding every sta_info with
+rtw_vmfree() but only cancels the reordering timers. addba_retry_timer
+(armed for 2 s on each ADDBA) and dot11w_expire_timer are cancelled in
+rtw_free_stainfo() alone, which never runs for the AP's station when the
+adapter is unplugged: netdev_close() queues the disassociation, the
+command filter drops it with the device gone, and the station is still
+in the hash when its memory goes. The armed timer then fires in freed
+memory: R36S consoles with 8821cu and 8188eu dongles panicked in IRQ
+context executing data (swapper, empty call trace), and timer lists
+were found poisoned. Cancel both timers with the reordering ones.
+---
+--- a/core/rtw_sta_mgt.c	2026-12-03 16:46:38.670131369 -0300
++++ b/core/rtw_sta_mgt.c	2026-12-03 16:46:38.683936021 -0300
+@@ -466,6 +466,14 @@
+ 					preorder_ctrl = &psta->recvreorder_ctrl[i];
+ 					_cancel_timer_ex(&preorder_ctrl->reordering_ctrl_timer);
+ 				}
++				/* The stations' memory is freed below while the
++				 * adapter may already be gone (USB unplug): the
++				 * disassociation that would cancel these never ran,
++				 * and a timer left armed fires in freed memory. */
++				_cancel_timer_ex(&psta->addba_retry_timer);
++#ifdef CONFIG_IEEE80211W
++				_cancel_timer_ex(&psta->dot11w_expire_timer);
++#endif
+ 			}
+ 		}
+ 		_exit_critical_bh(&pstapriv->sta_hash_lock, &irqL);

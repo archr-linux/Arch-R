@@ -1,0 +1,64 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] wifi: stop the throughput LED timer before freeing it; none on rt2x00
+
+An R36S clone with an rt2800usb dongle panicked in tpt_trig_timer ->
+led_trigger_blink -> led_blink_set_nosleep on a freed LED list
+(ffffffffffffff10) after the dongle dropped off the bus.
+
+- mac80211: ieee80211_led_exit() freed the throughput trigger trusting
+  ieee80211_stop_device() to have stopped its timer, through a "running"
+  flag with no lock. Shut the timer down for good first.
+- rt2x00: do not create the throughput trigger at all. Its timer runs
+  every second with the radio on, for a LED these sticks do not have.
+---
+diff --color -ru a/drivers/net/wireless/ralink/rt2x00/rt2x00dev.c b/drivers/net/wireless/ralink/rt2x00/rt2x00dev.c
+--- a/drivers/net/wireless/ralink/rt2x00/rt2x00dev.c	2026-12-03 16:47:34.898752368 -0300
++++ b/drivers/net/wireless/ralink/rt2x00/rt2x00dev.c	2026-12-03 16:47:49.193493160 -0300
+@@ -1095,18 +1095,9 @@
+ 	kfree(rt2x00dev->chan_survey);
+ }
+ 
+-static const struct ieee80211_tpt_blink rt2x00_tpt_blink[] = {
+-	{ .throughput = 0 * 1024, .blink_time = 334 },
+-	{ .throughput = 1 * 1024, .blink_time = 260 },
+-	{ .throughput = 2 * 1024, .blink_time = 220 },
+-	{ .throughput = 5 * 1024, .blink_time = 190 },
+-	{ .throughput = 10 * 1024, .blink_time = 170 },
+-	{ .throughput = 25 * 1024, .blink_time = 150 },
+-	{ .throughput = 54 * 1024, .blink_time = 130 },
+-	{ .throughput = 120 * 1024, .blink_time = 110 },
+-	{ .throughput = 265 * 1024, .blink_time = 80 },
+-	{ .throughput = 586 * 1024, .blink_time = 50 },
+-};
++/* No throughput LED trigger: its 1 s timer outlived an unplugged dongle and
++ * fired into freed memory (R36S clone with an rt2800usb stick); these USB
++ * sticks have no LED worth blinking with traffic. */
+ 
+ static int rt2x00lib_probe_hw(struct rt2x00_dev *rt2x00dev)
+ {
+@@ -1189,10 +1180,6 @@
+ 
+ #undef RT2X00_TASKLET_INIT
+ 
+-	ieee80211_create_tpt_led_trigger(rt2x00dev->hw,
+-					 IEEE80211_TPT_LEDTRIG_FL_RADIO,
+-					 rt2x00_tpt_blink,
+-					 ARRAY_SIZE(rt2x00_tpt_blink));
+ 
+ 	/*
+ 	 * Register HW.
+diff --color -ru a/net/mac80211/led.c b/net/mac80211/led.c
+--- a/net/mac80211/led.c	2026-12-03 16:47:34.894759302 -0300
++++ b/net/mac80211/led.c	2026-12-03 16:47:34.912496800 -0300
+@@ -206,6 +206,11 @@
+ 		led_trigger_unregister(&local->rx_led);
+ 
+ 	if (local->tpt_led_trigger) {
++		/* Stop the throughput timer for good before its trigger and
++		 * the LEDs it walks go away: an unplugged USB dongle left it
++		 * firing into freed memory. */
++		local->tpt_led_trigger->running = false;
++		timer_shutdown_sync(&local->tpt_led_trigger->timer);
+ 		led_trigger_unregister(&local->tpt_led);
+ 		kfree(local->tpt_led_trigger);
+ 	}
