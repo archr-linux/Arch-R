@@ -1,0 +1,21 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] libretro: a frame skip renders on the emulation thread
+
+With flycast_frame_skipping set and the threaded renderer on, frames
+reach RetroArch out of step and the picture stutters below 30 fps.
+---
+--- a/shell/libretro/libretro.cpp	2026-12-03 20:34:30.037993044 -0300
++++ b/shell/libretro/libretro.cpp	2026-12-03 20:34:30.052306258 -0300
+@@ -749,6 +749,12 @@
+ 	config::Settings::instance().setRetroEnvironment(environ_cb);
+ 	config::Settings::instance().setOptionDefinitions(option_defs_us);
+ 	config::Settings::instance().load(false);
++	// A fixed frame skip on the threaded renderer hands RetroArch its frames
++	// out of step: on an RK3326 (Soulcalibur, skip 1) only 39% came 33 ms
++	// apart, the rest at 16, 50 and 66 ms. On the emulation thread the same
++	// skip is regular (89% at 33 ms), so a skip turns the render thread off.
++	if (config::SkipFrame > 0)
++		config::ThreadedRendering = false;
+ 
+ 	retro_variable var;
+ 
