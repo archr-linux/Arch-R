@@ -56,7 +56,15 @@ static inline void kfree(const void *p) { free((void *)p); }
 #define dev_err(dev, ...)  klog("err", __VA_ARGS__)
 #define dev_dbg(dev, ...)  do { (void)(dev); } while (0)
 
-static inline void msleep(unsigned int ms) { rec("sleep %u", ms); }
+/* ---- time: a fake clock that only msleep() and the tests move -------- */
+typedef int64_t s64;
+typedef s64 ktime_t;
+static s64 stub_now_ms;
+static inline ktime_t ktime_get(void) { return stub_now_ms * 1000000; }
+static inline s64 ktime_ms_delta(ktime_t later, ktime_t earlier) { return (later - earlier) / 1000000; }
+#define clamp(v, lo, hi) ((v) < (lo) ? (lo) : (v) > (hi) ? (hi) : (v))
+
+static inline void msleep(unsigned int ms) { stub_now_ms += ms; rec("sleep %u", ms); }
 
 /* ---- lib/string.c, lib/string_helpers.c ----------------------------- */
 static inline char *skip_spaces(const char *str)

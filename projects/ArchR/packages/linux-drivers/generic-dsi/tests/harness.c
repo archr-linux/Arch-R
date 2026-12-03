@@ -487,6 +487,71 @@ static int load_file(const char *path)
 	return ret < 0;
 }
 
+/*
+ * Issue #76: the panel must stay off for the unprepare time before it is
+ * powered again, counted from probe (which switches off what U-Boot left
+ * on) and from every power-off. The disable time comes after sleep-in.
+ */
+static void test_power_down_delays(void)
+{
+	const char *lines[] = { "G size=71,71 delays=100,50,20,200,20,50,250 format=rgb888 lanes=4 flags=0xe03",
+		M_LINE, "I seq=11 wait=0x96", "I seq=29 wait=0x32" };
+	struct generic_panel *ctx;
+	char ev[2048];
+
+	CHECK(probe(lines, N(lines), &ctx) == 0, "probe failed: %s", logbuf);
+	if (!ctx)
+		return;
+	CHECK(ctx->delays.disable == 50 && ctx->delays.unprepare == 250,
+	      "disable %d unprepare %d", ctx->delays.disable, ctx->delays.unprepare);
+
+	/* First prepare right after probe: waits the whole 250 ms first. */
+	nevents = 0;
+	ctx->panel.funcs->prepare(&ctx->panel);
+	events_string(ev, sizeof(ev));
+	CHECK(strcmp(events[0], "sleep 250") == 0, "first event %s, want sleep 250: %s", events[0], ev);
+
+	/* unprepare: 28, 10, then 50 ms, then the power goes off. */
+	nevents = 0;
+	ctx->panel.funcs->unprepare(&ctx->panel);
+	events_string(ev, sizeof(ev));
+	CHECK(followed_by("W 10", "sleep 50"), "no 50 ms after sleep-in: %s", ev);
+	CHECK(index_of("sleep 50") < index_of("gpio enable 0"), "power off before the wait: %s", ev);
+
+	/* Powered again 100 ms later: waits the 150 ms left. */
+	stub_now_ms += 100;
+	nevents = 0;
+	ctx->panel.funcs->prepare(&ctx->panel);
+	events_string(ev, sizeof(ev));
+	CHECK(strcmp(events[0], "sleep 150") == 0, "first event %s, want sleep 150: %s", events[0], ev);
+
+	/* Off for longer than that: no wait at all. */
+	ctx->panel.funcs->unprepare(&ctx->panel);
+	stub_now_ms += 1000;
+	nevents = 0;
+	ctx->panel.funcs->prepare(&ctx->panel);
+	CHECK(strncmp(events[0], "sleep", 5) != 0, "waited after a long off time: %s", events[0]);
+}
+
+/* Five delays (every description before issue #76): no power-down wait. */
+static void test_five_delays_keep_the_old_power_down(void)
+{
+	const char *lines[] = { G_LINE, M_LINE, "I seq=11 wait=0x96", "I seq=29 wait=0x32" };
+	struct generic_panel *ctx;
+
+	CHECK(probe(lines, N(lines), &ctx) == 0, "probe failed: %s", logbuf);
+	if (!ctx)
+		return;
+	CHECK(ctx->delays.disable == 0 && ctx->delays.unprepare == 0,
+	      "disable %d unprepare %d", ctx->delays.disable, ctx->delays.unprepare);
+	nevents = 0;
+	ctx->panel.funcs->prepare(&ctx->panel);
+	CHECK(strncmp(events[0], "sleep", 5) != 0, "prepare starts with %s", events[0]);
+	nevents = 0;
+	ctx->panel.funcs->unprepare(&ctx->panel);
+	CHECK(followed_by("W 10", "gpio enable 0"), "unprepare waits before power off");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 3 && strcmp(argv[1], "lines") == 0)
@@ -507,6 +572,8 @@ int main(int argc, char **argv)
 	RUN(test_probe_fails_only_with_nothing_usable);
 	RUN(test_unknown_keys_and_comments_are_tolerated);
 	RUN(test_sync_polarity);
+	RUN(test_power_down_delays);
+	RUN(test_five_delays_keep_the_old_power_down);
 	printf("%d check(s) failed\n", failures);
 	return failures ? 1 : 0;
 }
