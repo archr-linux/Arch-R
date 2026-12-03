@@ -1,0 +1,28 @@
+Subject: [PATCH] gpu: try Vulkan on Wayland before EGL
+
+--- a/video/out/gpu/context.c	2026-12-03 10:19:10.610164720 -0300
++++ b/video/out/gpu/context.c	2026-12-03 10:19:10.623334625 -0300
+@@ -62,6 +62,13 @@
+     &ra_ctx_d3d11,
+ #endif
+ 
++// Vulkan on Wayland first: with libmali (Mali-G31 and G52) it costs
++// less CPU than EGL for the same picture (R36S 63 vs 67%, RG43V PRO 44 vs
++// 48%). --gpu-context=wayland still picks EGL.
++#if HAVE_VULKAN && HAVE_WAYLAND
++    &ra_ctx_vulkan_wayland,
++#endif
++
+ // OpenGL contexts:
+ #if HAVE_EGL_ANDROID
+     &ra_ctx_android,
+@@ -97,9 +104,6 @@
+ #if HAVE_WIN32_DESKTOP
+     &ra_ctx_vulkan_win,
+ #endif
+-#if HAVE_WAYLAND
+-    &ra_ctx_vulkan_wayland,
+-#endif
+ #if HAVE_X11
+     &ra_ctx_vulkan_xlib,
+ #endif
