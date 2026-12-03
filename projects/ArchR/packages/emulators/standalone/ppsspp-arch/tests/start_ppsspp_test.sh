@@ -36,6 +36,8 @@ sed -e "s#^\. /etc/profile#. ${TMP}/profile#" \
     -e "s#/storage/roms/savestates#${TMP}/states#g" \
     -e "s#^/usr/bin/cheevos_ppsspp.sh#:#" \
     -e "s#/sys/module/panfrost#${TMP}/panfrost#g" \
+    -e "s#/sys/module/mali_kbase#${TMP}/mali_kbase#g" \
+    -e "s#/usr/share/vulkan/#${TMP}/vulkan/#g" \
     -e "s#/usr/lib/libSDL2-2.0.so.0#${TMP}/libSDL2.so#g" \
     "${PKG}/scripts/start_ppsspp.sh" >"${TMP}/start.sh"
 bash -n "${TMP}/start.sh" || fail "start_ppsspp.sh syntax"
@@ -151,6 +153,18 @@ printf 'stuff VK_KHR_wayland_surface stuff' >"${TMP}/libSDL2.so"
 rmdir "${TMP}/panfrost"
 run
 expect "player vulkan without panfrost" "0 (OPENGL)" "$(key GraphicsBackend "${INI}")"
+# libmali-next: mali_kbase with the mali ICD and the WSI layer has Vulkan;
+# an old libmali (no ICD) or a missing layer does not.
+mkdir -p "${TMP}/mali_kbase" "${TMP}/vulkan/icd.d" "${TMP}/vulkan/implicit_layer.d"
+run "psp.graphics_backend=vulkan"
+expect "vulkan on mali without its ICD" "0 (OPENGL)" "$(key GraphicsBackend "${INI}")"
+printf '{}' >"${TMP}/vulkan/icd.d/mali.json"
+run "psp.graphics_backend=vulkan"
+expect "vulkan on mali without the layer" "0 (OPENGL)" "$(key GraphicsBackend "${INI}")"
+printf '{}' >"${TMP}/vulkan/implicit_layer.d/VkLayer_window_system_integration.json"
+run "psp.graphics_backend=vulkan"
+expect "vulkan on libmali-next" "3 (VULKAN)" "$(key GraphicsBackend "${INI}")"
+rm -rf "${TMP}/mali_kbase" "${TMP}/vulkan"
 
 # God of War skips buffer effects unless a setting says otherwise: 7-8 fps
 # with them on the R36S, 17-19 without (its cutscenes go black).

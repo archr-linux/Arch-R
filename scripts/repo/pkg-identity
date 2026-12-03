@@ -148,6 +148,12 @@ pkg_identity() {
     case "${version}" in
         *'$('* | *'${'* ) version="" ;;
     esac
+    # A per-device PKG_VERSION (inside a "case ${DEVICE}") is not the first
+    # PKG_VERSION line: a dirname ending in a 40-char git hash is the
+    # revision the build actually used (libmali-next on the RK3326).
+    if echo "${dirname}" | grep -qE -- '-[0-9a-f]{40}$'; then
+        version="${dirname##*-}"
+    fi
     # Fallback: pull the suffix back out of the dirname.
     if [ -z "${version}" ]; then
         version="${dirname#${name}-}"

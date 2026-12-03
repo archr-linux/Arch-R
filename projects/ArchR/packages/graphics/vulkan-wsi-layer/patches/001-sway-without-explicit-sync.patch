@@ -1,0 +1,120 @@
+Arch R: make the layer work with sway 1.11 and the Mali-G31 g29p1 blob
+
+- sway 1.11 (wlroots 0.19) has wp_linux_drm_syncobj_v1 but no
+  zwp_linux_explicit_synchronization_v1. That protocol becomes optional:
+  without it the swapchain waits on the present fence (poll on the
+  sync_fd) before attaching the buffer, i.e. implicit sync.
+- VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR is offered: vkmark and PPSSPP ask for
+  it and refuse the surface otherwise.
+- Formats the compositor takes only with an implicit modifier
+  (DRM_FORMAT_MOD_INVALID) are not offered: the swapchain imports explicit
+  modifiers only. sway offers ARGB8888 that way, PPSSPP picked
+  B8G8R8A8_UNORM and every swapchain failed ("Export/Import not
+  supported"); with this, RGBA (linear or AFBC) is the format.
+
+diff --git a/wsi/wayland/surface.cpp b/wsi/wayland/surface.cpp
+index e47d675..ba1a263 100644
+--- a/wsi/wayland/surface.cpp
++++ b/wsi/wayland/surface.cpp
+@@ -262,22 +262,18 @@ bool surface::init()
+       return false;
+    }
+ 
+-   if (explicit_sync_interface.get() == nullptr)
++   if (explicit_sync_interface.get() != nullptr)
+    {
+-      WSI_LOG_ERROR("Failed to obtain zwp_linux_explicit_synchronization_v1 interface.");
+-      return false;
+-   }
+-
+-   auto surface_sync_obj =
+-      zwp_linux_explicit_synchronization_v1_get_synchronization(explicit_sync_interface.get(), wayland_surface);
+-   if (surface_sync_obj == nullptr)
+-   {
+-      WSI_LOG_ERROR("Failed to retrieve surface synchronization interface");
+-      return false;
++      auto surface_sync_obj =
++         zwp_linux_explicit_synchronization_v1_get_synchronization(explicit_sync_interface.get(), wayland_surface);
++      if (surface_sync_obj == nullptr)
++      {
++         WSI_LOG_ERROR("Failed to retrieve surface synchronization interface");
++         return false;
++      }
++      surface_sync_interface.reset(surface_sync_obj);
+    }
+ 
+-   surface_sync_interface.reset(surface_sync_obj);
+-
+    VkResult vk_res = VK_SUCCESS;
+    if (presentation_time_interface.get() != nullptr)
+    {
+diff --git a/wsi/wayland/swapchain.cpp b/wsi/wayland/swapchain.cpp
+index 0e0e8ed..c994b1e 100644
+--- a/wsi/wayland/swapchain.cpp
++++ b/wsi/wayland/swapchain.cpp
+@@ -1,3 +1,5 @@
++#include <poll.h>
++#include <cerrno>
+ /*
+  * Copyright (c) 2017-2026 Arm Limited.
+  *
+@@ -418,8 +420,19 @@ void swapchain::present_image(const pending_present_request &pending_present)
+    }
+    else if (present_sync_fd->is_valid())
+    {
+-      zwp_linux_surface_synchronization_v1_set_acquire_fence(m_wsi_surface->get_surface_sync_interface(),
+-                                                             present_sync_fd->get());
++      if (m_wsi_surface->get_surface_sync_interface() != nullptr)
++      {
++         zwp_linux_surface_synchronization_v1_set_acquire_fence(m_wsi_surface->get_surface_sync_interface(),
++                                                                present_sync_fd->get());
++      }
++      else
++      {
++         /* Arch R: no explicit sync protocol; wait for the GPU here. */
++         struct pollfd pfd = { present_sync_fd->get(), POLLIN, 0 };
++         while (poll(&pfd, 1, -1) < 0 && errno == EINTR)
++         {
++         }
++      }
+    }
+ 
+    /* TODO: work out damage */
+diff --git a/wsi/wayland/surface_properties.cpp b/wsi/wayland/surface_properties.cpp
+index 366e262..4939717 100644
+--- a/wsi/wayland/surface_properties.cpp
++++ b/wsi/wayland/surface_properties.cpp
+@@ -91,7 +91,7 @@ VkResult surface_properties::get_surface_capabilities(VkPhysicalDevice physical_
+ 
+    /* Composite alpha */
+    pSurfaceCapabilities->supportedCompositeAlpha = static_cast<VkCompositeAlphaFlagsKHR>(
+-      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR | VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR);
++      VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR | VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR);
+    return VK_SUCCESS;
+ }
+ 
+@@ -195,6 +195,13 @@ static VkResult surface_format_properties_map_init(VkPhysicalDevice phys_dev, su
+ {
+    for (const auto &drm_format : drm_format_list)
+    {
++      /* Arch R: an implicit modifier (DRM_FORMAT_MOD_INVALID) is no format the
++       * swapchain can hand over: it only imports explicit ones. Offering it made
++       * sway's ARGB8888 (implicit only) the first choice and swapchains failed. */
++      if (drm_format.modifier == 0x00ffffffffffffffULL)
++      {
++         continue;
++      }
+       const VkFormat vk_format = util::drm::drm_to_vk_format(drm_format.fourcc);
+       if (vk_format != VK_FORMAT_UNDEFINED && format_map.find(vk_format) == format_map.end())
+       {
+@@ -376,7 +383,9 @@ static bool check_wl_protocols(struct wl_display *display)
+       return false;
+    }
+ 
+-   return (supported.dmabuf && supported.explicit_sync);
++   /* Arch R: sway 1.11 has no zwp_linux_explicit_synchronization_v1; the
++    * swapchain waits on the fence itself then (implicit sync). */
++   return supported.dmabuf;
+ }
+ 
+ VWL_VKAPI_CALL(VkBool32)

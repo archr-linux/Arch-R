@@ -1,0 +1,164 @@
+Scale the SCMI GPU clock and keep the other GPU clocks on
+
+The RK3562 GPU node lists the SCMI clock "clk_mali" and the CRU clocks
+clk_gpu, clk_gpu_brg and aclk_gpu. The firmware sets the GPU rate through
+SCMI (it owns the GPU PLL); the CRU clk_gpu is only a gate of a divider
+that tops out at 594 MHz, so scaling it left the GPU at 594 MHz whatever
+devfreq asked for. Scale the clock named "clk_mali" when the node has one
+(one clock per regulator otherwise) and keep every other listed clock
+prepared and enabled while the driver is bound, or clk_disable_unused
+gates the GPU bus. Same change as the r52p0 7.3/002 patch.
+
+diff --git a/product/kernel/drivers/gpu/arm/midgard/mali_kbase_core_linux.c b/product/kernel/drivers/gpu/arm/midgard/mali_kbase_core_linux.c
+index c45cf9c..65c3156 100644
+--- a/product/kernel/drivers/gpu/arm/midgard/mali_kbase_core_linux.c
++++ b/product/kernel/drivers/gpu/arm/midgard/mali_kbase_core_linux.c
+@@ -4651,6 +4651,63 @@ void kbase_device_backend_term(struct kbase_device *kbdev)
+ #endif
+ }
+ 
++static void kbase_extra_clocks_term(struct kbase_device *kbdev)
++{
++	while (kbdev->nr_extra_clocks > 0) {
++		struct clk *clk = kbdev->extra_clocks[--kbdev->nr_extra_clocks];
++
++		clk_disable_unprepare(clk);
++		clk_put(clk);
++		kbdev->extra_clocks[kbdev->nr_extra_clocks] = NULL;
++	}
++}
++
++#ifdef CONFIG_OF
++/* The device tree can list more clocks than kbase scales: on the RK3562
++ * the GPU node has the SCMI "clk_mali" clock, whose rate the firmware
++ * sets (it owns the GPU PLL), plus the CRU core, bridge and AXI gates.
++ * Those gates are not frequency-scaled; keep them prepared and enabled
++ * while the driver is bound, or clk_disable_unused gates the GPU bus.
++ * Clocks @first..@first + @count - 1 are the scaled ones and skipped.
++ */
++static int kbase_extra_clocks_init(struct kbase_device *kbdev, unsigned int first,
++				   unsigned int count)
++{
++	unsigned int i;
++	int err;
++
++	kbdev->nr_extra_clocks = 0;
++	for (i = 0; kbdev->nr_extra_clocks < ARRAY_SIZE(kbdev->extra_clocks); i++) {
++		struct clk *clk;
++
++		if (i >= first && i < first + count)
++			continue;
++
++		clk = of_clk_get(kbdev->dev->of_node, (int)i);
++
++		if (IS_ERR(clk)) {
++			err = PTR_ERR(clk);
++			if (err == -EPROBE_DEFER)
++				goto fail;
++			return 0;
++		}
++
++		err = clk_prepare_enable(clk);
++		if (err) {
++			dev_err(kbdev->dev, "Failed to enable extra clock %u (%d)\n", i, err);
++			clk_put(clk);
++			goto fail;
++		}
++		kbdev->extra_clocks[kbdev->nr_extra_clocks++] = clk;
++	}
++	return 0;
++
++fail:
++	kbase_extra_clocks_term(kbdev);
++	return err;
++}
++#endif
++
+ int power_control_init(struct kbase_device *kbdev)
+ {
+ #ifndef CONFIG_OF
+@@ -4666,6 +4723,9 @@ int power_control_init(struct kbase_device *kbdev)
+ 	struct platform_device *pdev;
+ 	int err = 0;
+ 	unsigned int i, k;
++	unsigned int first_clock = 0;
++	unsigned int nr_scaled;
++	int mali_clock;
+ #if defined(CONFIG_REGULATOR)
+ 	/* Regulator array must be terminated with a NULL pointer, because of how the
+ 	 * Linux kernel iterates through them.
+@@ -4726,8 +4786,24 @@ int power_control_init(struct kbase_device *kbdev)
+ 	 * Any other error is ignored and the driver will continue
+ 	 * operating with a partial initialization of clocks.
+ 	 */
+-	for (i = 0; i < BASE_MAX_NR_CLOCKS_REGULATORS; i++) {
+-		kbdev->clocks[i] = of_clk_get(kbdev->dev->of_node, (int)i);
++	/* Only clocks paired with a regulator are scaled (at least one);
++	 * the rest are bus clocks, see kbase_extra_clocks_init(). A clock
++	 * named "clk_mali" (Rockchip: the SCMI GPU clock) is the one that
++	 * sets the GPU rate, wherever it sits in the list.
++	 */
++#if defined(CONFIG_REGULATOR)
++	nr_scaled = max_t(unsigned int, 1, kbdev->nr_regulators);
++#else
++	nr_scaled = 1;
++#endif
++	nr_scaled = min_t(unsigned int, nr_scaled, BASE_MAX_NR_CLOCKS_REGULATORS);
++	mali_clock = of_property_match_string(kbdev->dev->of_node, "clock-names", "clk_mali");
++	if (mali_clock >= 0) {
++		first_clock = (unsigned int)mali_clock;
++		nr_scaled = 1;
++	}
++	for (i = 0; i < nr_scaled; i++) {
++		kbdev->clocks[i] = of_clk_get(kbdev->dev->of_node, (int)(first_clock + i));
+ 		if (IS_ERR(kbdev->clocks[i])) {
+ 			err = PTR_ERR(kbdev->clocks[i]);
+ 			kbdev->clocks[i] = NULL;
+@@ -4753,6 +4829,16 @@ int power_control_init(struct kbase_device *kbdev)
+ 	kbdev->nr_clocks = i;
+ 	dev_dbg(&pdev->dev, "Clocks probed: %u\n", kbdev->nr_clocks);
+ 
++	if (kbase_extra_clocks_init(kbdev, first_clock, kbdev->nr_clocks) == -EPROBE_DEFER) {
++		while (i > 0) {
++			clk_disable_unprepare(kbdev->clocks[--i]);
++			clk_put(kbdev->clocks[i]);
++			kbdev->clocks[i] = NULL;
++		}
++		err = -EPROBE_DEFER;
++		goto clocks_probe_defer;
++	}
++
+ 	/* Any error in parsing the OPP table from the device file
+ 	 * shall be ignored. The fact that the table may be absent or wrong
+ 	 * on the device tree of the platform shouldn't prevent the driver
+@@ -4789,6 +4875,7 @@ int power_control_init(struct kbase_device *kbdev)
+ #if defined(CONFIG_PM_OPP) && \
+ 	((KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE) && defined(CONFIG_REGULATOR))
+ regulators_probe_defer:
++	kbase_extra_clocks_term(kbdev);
+ 	for (i = 0; i < BASE_MAX_NR_CLOCKS_REGULATORS; i++) {
+ 		if (kbdev->clocks[i]) {
+ 			if (__clk_is_enabled(kbdev->clocks[i]))
+@@ -4826,6 +4913,8 @@ void power_control_term(struct kbase_device *kbdev)
+ #endif /* CONFIG_REGULATOR */
+ #endif /* CONFIG_PM_OPP */
+ 
++	kbase_extra_clocks_term(kbdev);
++
+ 	for (i = 0; i < BASE_MAX_NR_CLOCKS_REGULATORS; i++) {
+ 		if (kbdev->clocks[i]) {
+ 			if (__clk_is_enabled(kbdev->clocks[i]))
+diff --git a/product/kernel/drivers/gpu/arm/midgard/mali_kbase_defs.h b/product/kernel/drivers/gpu/arm/midgard/mali_kbase_defs.h
+index a189378..126db9d 100644
+--- a/product/kernel/drivers/gpu/arm/midgard/mali_kbase_defs.h
++++ b/product/kernel/drivers/gpu/arm/midgard/mali_kbase_defs.h
+@@ -1105,6 +1105,9 @@ struct kbase_device {
+ 
+ 	struct clk *clocks[BASE_MAX_NR_CLOCKS_REGULATORS];
+ 	unsigned int nr_clocks;
++	/* Clocks past the scaled ones (bus/AXI gates), kept on while bound. */
++	struct clk *extra_clocks[4];
++	unsigned int nr_extra_clocks;
+ #if IS_ENABLED(CONFIG_REGULATOR)
+ 	struct regulator *regulators[BASE_MAX_NR_CLOCKS_REGULATORS];
+ 	unsigned int nr_regulators;

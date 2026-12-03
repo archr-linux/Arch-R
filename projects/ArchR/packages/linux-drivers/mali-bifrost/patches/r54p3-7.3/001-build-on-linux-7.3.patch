@@ -1,0 +1,52 @@
+Build mali_kbase r54p3 on Linux 7.3
+
+- mm_get_unmapped_area() lost its mm argument (6.17).
+- dma_fence_signal() returns void (6.17).
+- del_timer()/del_timer_sync() are timer_delete()/timer_delete_sync() (6.15).
+
+diff --git a/product/kernel/drivers/gpu/arm/midgard/mali_kbase_fence.h b/product/kernel/drivers/gpu/arm/midgard/mali_kbase_fence.h
+index d45a0fe..921d093 100644
+--- a/product/kernel/drivers/gpu/arm/midgard/mali_kbase_fence.h
++++ b/product/kernel/drivers/gpu/arm/midgard/mali_kbase_fence.h
+@@ -176,7 +176,12 @@ static inline int kbase_fence_out_signal(struct kbase_jd_atom *katom, int status
+ {
+ 	if (status)
+ 		dma_fence_set_error_helper(katom->dma_fence.fence, status);
++#if (KERNEL_VERSION(6, 17, 0) <= LINUX_VERSION_CODE)
++	dma_fence_signal(katom->dma_fence.fence);
++	return 0;
++#else
+ 	return dma_fence_signal(katom->dma_fence.fence);
++#endif
+ }
+ 
+ #if IS_ENABLED(CONFIG_SYNC_FILE)
+diff --git a/product/kernel/include/linux/version_compat_defs.h b/product/kernel/include/linux/version_compat_defs.h
+index c4f8352..fa4c844 100644
+--- a/product/kernel/include/linux/version_compat_defs.h
++++ b/product/kernel/include/linux/version_compat_defs.h
+@@ -418,11 +418,23 @@ static inline unsigned long
+ kbase_mm_get_unmapped_area_helper(struct mm_struct *mm, struct file *filp, unsigned long addr,
+ 				  unsigned long len, unsigned long pgoff, unsigned long flags)
+ {
+-#if (KERNEL_VERSION(6, 10, 0) <= LINUX_VERSION_CODE)
++#if (KERNEL_VERSION(6, 17, 0) <= LINUX_VERSION_CODE)
++	(void)mm;
++	return mm_get_unmapped_area(filp, addr, len, pgoff, flags);
++#elif (KERNEL_VERSION(6, 10, 0) <= LINUX_VERSION_CODE)
+ 	return mm_get_unmapped_area(mm, filp, addr, len, pgoff, flags);
+ #else
+ 	return mm->get_unmapped_area(filp, addr, len, pgoff, flags);
+ #endif
+ }
+ 
++#if (KERNEL_VERSION(6, 15, 0) <= LINUX_VERSION_CODE)
++#ifndef del_timer
++#define del_timer(t) timer_delete(t)
++#endif
++#ifndef del_timer_sync
++#define del_timer_sync(t) timer_delete_sync(t)
++#endif
++#endif
++
+ #endif /* _VERSION_COMPAT_DEFS_H_ */

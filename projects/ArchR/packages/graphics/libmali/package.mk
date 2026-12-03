@@ -25,7 +25,26 @@ case "${DEVICE}" in
   RK3588)
     DRIVER_VERSION="g13p0"
   ;;
-  *) # RK3326 and RK3566
+  RK3326|RK3562)
+    if [ "${ARCH}" = "aarch64" ]; then
+      # Mali-G31 (RK3326) and G52 (RK3562) on libmali-next (JeffyCN mirrors): g29p1 user blob, the
+      # hook made for it (EGL display fallback for every platform) and the
+      # libMaliVulkan wrapper, with our vulkan-wsi-layer for Wayland. Pairs
+      # with the r54p3 Bifrost kernel driver (mali-bifrost), which still
+      # serves the 32-bit g24p0 below.
+      LIBMALI_NEXT="yes"
+      DRIVER_VERSION="g29p1"
+      PKG_SITE="https://github.com/JeffyCN/mirrors"
+      PKG_VERSION="bf621d15f009509557d6b28f81427651695cac20"
+      PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.zip"
+      PKG_DEPENDS_TARGET+=" vulkan-wsi-layer"
+    else
+      # 32-bit stays on g24p0 (lib32 bundles it): the 32-bit g29p1 faults in
+      # its GLSL linker (retroarch32 died on the stock shader).
+      DRIVER_VERSION="g24p0"
+    fi
+  ;;
+  *) # RK3566
     DRIVER_VERSION="g24p0"
   ;;
 esac
@@ -43,8 +62,16 @@ case "${DISPLAYSERVER}" in
     ;;
 esac
 
-PKG_MESON_OPTS_TARGET+=" -Darch=${ARCH} -Dgpu=${MALI_FAMILY} -Dversion=${DRIVER_VERSION} -Dplatform=${PLATFORM} \
-                       -Dkhr-header=false -Dvendor-package=true -Dwrappers=enabled -Dhooks=true"
+if [ "${LIBMALI_NEXT}" = "yes" ]; then
+  # libmali-next: wrappers is a boolean; the g29p1 blob has no wl_egl_*, so
+  # wayland's own libwayland-egl stays (no wrapper over it).
+  PLATFORM=""
+  PKG_MESON_OPTS_TARGET+=" -Darch=${ARCH} -Dgpu=${MALI_FAMILY} -Dversion=${DRIVER_VERSION} -Dplatform= \
+                         -Dkhr-header=false -Dvendor-package=true -Dwrappers=true -Dhooks=true -Dwayland-egl=false"
+else
+  PKG_MESON_OPTS_TARGET+=" -Darch=${ARCH} -Dgpu=${MALI_FAMILY} -Dversion=${DRIVER_VERSION} -Dplatform=${PLATFORM} \
+                         -Dkhr-header=false -Dvendor-package=true -Dwrappers=enabled -Dhooks=true"
+fi
 
 
 unpack() {
@@ -52,14 +79,27 @@ unpack() {
   cd "${PKG_BUILD}"
   pwd
   # Extract only what is needed
-  LIBNAME="libmali-${MALI_FAMILY}-${DRIVER_VERSION}-${PLATFORM}.so"
+  LIBNAME="libmali-${MALI_FAMILY}-${DRIVER_VERSION}${PLATFORM:+-${PLATFORM}}.so"
   unzip -q "${SOURCES}/${PKG_NAME}/${PKG_SOURCE_NAME}" "*/hook/*" "*/include/*" "*/scripts/*" "*/meson*" "*/data/*" "*/${LIBNAME}"
-  mv libmali*/* .
-  rmdir libmali-*
+  TOPDIR=$(ls -d */ | grep -v '^optimize_3/$' | head -1)
+  mv "${TOPDIR}"* .
+  rmdir "${TOPDIR}"
   if [ "${MALI_FAMILY}" = "meson" ]; then
     mv data/vulkan/mali_meson.json.in data/vulkan/mali.json.in
   fi
   ln -s lib optimize_3
+}
+
+pre_configure_target() {
+  if [ "${LIBMALI_NEXT}" = "yes" ]; then
+    # meson links the wrappers with the hook and the hook with libmali, but
+    # the toolchain's --as-needed drops both (they are reached by dlsym);
+    # linking them for real replaces the patchelf below, whose relocated
+    # .dynamic ldconfig reads as "truncated". g29p1 has no wl_egl_*, which
+    # retroarch and GTK took from the old libmali: the wrappers bring
+    # wayland's libwayland-egl along instead.
+    TARGET_LDFLAGS+=" -Wl,--no-as-needed -lwayland-egl"
+  fi
 }
 
 post_makeinstall_target() {
@@ -67,14 +107,27 @@ post_makeinstall_target() {
   rm -rf "${INSTALL}/etc/ld.so.conf.d" "${SYSROOT_PREFIX}/etc/ld.so.conf.d"  # upstream installs ld.so config and we don't need it
 
   # IDK how libs in ubuntu package get these dependencies. Need to specify them manually here.
-  for lib in "${INSTALL}"/usr/lib*/mali/lib*.so.*; do
-    patchelf --add-needed libmali-hook.so.1 "${lib}"
-  done
-  patchelf --add-needed libmali.so.1 "${INSTALL}"/usr/lib*/libmali-hook.so.1
+  if [ "${LIBMALI_NEXT}" != "yes" ]; then
+    for lib in "${INSTALL}"/usr/lib*/mali/lib*.so.*; do
+      patchelf --add-needed libmali-hook.so.1 "${lib}"
+    done
+    patchelf --add-needed libmali.so.1 "${INSTALL}"/usr/lib*/libmali-hook.so.1
+  fi
 
   # x11 lib needed for some applications on the RK3588
   if [ ${DEVICE} = "RK3588" ] && [ ${TARGET_ARCH} = "aarch64" ]; then
       curl -Lo ${INSTALL}/usr/lib/libmali-${MALI_FAMILY}-${DRIVER_VERSION}-x11-gbm.so ${PKG_SITE}/raw/master/lib/aarch64-linux-gnu/libmali-${MALI_FAMILY}-${DRIVER_VERSION}-x11-gbm.so
+  fi
+  if [ "${LIBMALI_NEXT}" = "yes" ]; then
+    # Our vulkan-wsi-layer package (patched for sway) replaces the prebuilt
+    # one libmali-next ships, which lacks opaque composite alpha.
+    rm -f "${INSTALL}"/usr/lib/libVkLayer_window_system_integration.so
+    rm -rf "${INSTALL}"/usr/share/vulkan/implicit_layer.d
+    # libMaliVulkan.so.1 lives in /usr/lib/mali, out of the loader's path.
+    if [ -f "${INSTALL}"/usr/share/vulkan/icd.d/mali.json ]; then
+      sed -i 's#"library_path" *: *"libMaliVulkan.so.1"#"library_path" : "/usr/lib/mali/libMaliVulkan.so.1"#' \
+        "${INSTALL}"/usr/share/vulkan/icd.d/mali.json
+    fi
   fi
   # S922X - mali vulkan libs need moving
   if [ "${DEVICE}" = "S922X" ] && [ "${ARCH}" = "aarch64" ]; then

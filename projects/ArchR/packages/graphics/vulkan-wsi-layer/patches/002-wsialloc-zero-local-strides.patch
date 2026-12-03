@@ -1,0 +1,16 @@
+Arch R: GCC 14 sees local_strides as maybe uninitialized and the layer
+builds with -Werror. Start it zeroed.
+
+diff --git a/util/wsialloc/wsialloc_helpers.c b/util/wsialloc/wsialloc_helpers.c
+index a87c5aa..0aefbf2 100644
+--- a/util/wsialloc/wsialloc_helpers.c
++++ b/util/wsialloc/wsialloc_helpers.c
+@@ -137,7 +137,7 @@ wsialloc_error wsiallocp_alloc(wsialloc_allocator *allocator, wsiallocp_alloc_ca
+       return WSIALLOC_ERROR_INVALID;
+    }
+ 
+-   int local_strides[WSIALLOC_MAX_PLANES];
++   int local_strides[WSIALLOC_MAX_PLANES] = { 0 };
+    uint32_t local_offsets[WSIALLOC_MAX_PLANES];
+    wsialloc_error err = WSIALLOC_ERROR_NONE;
+    wsialloc_format_descriptor selected_format_desc = {};
