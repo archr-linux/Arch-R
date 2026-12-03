@@ -4,7 +4,7 @@
 
 PKG_NAME="retroarch"
 PKG_VERSION="bdba046fa6766380bc2457532f38e589df769aaf" # v1.22.2 + fixes
-PKG_REV="2"
+PKG_REV="3"
 PKG_SITE="https://github.com/libretro/RetroArch"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"
 PKG_LICENSE="GPLv3"
@@ -158,6 +158,13 @@ makeinstall_target() {
   mkdir -p ${INSTALL}/usr/config/retroarch/
   if [ -d "${PKG_DIR}/sources/${DEVICE}" ]; then
     cp -rf ${PKG_DIR}/sources/${DEVICE}/* ${INSTALL}/usr/config/retroarch/
+    # RK3562 shares the RK3326 files (link). Flycast's render thread costs
+    # CPU there for nothing: Crazy Taxi and Soulcalibur stay at 60 fps
+    # without it, with about 4% less CPU (RG43V PRO, 84->80, 79->76).
+    if [ "${DEVICE}" = "RK3562" ]; then
+      sed -i 's/^flycast_threaded_rendering = .*/flycast_threaded_rendering = "disabled"/' \
+        ${INSTALL}/usr/config/retroarch/retroarch-core-options.cfg
+    fi
   else
     echo "Configure retroarch for ${DEVICE}"
     exit 1
