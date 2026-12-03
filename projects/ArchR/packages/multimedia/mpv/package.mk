@@ -4,6 +4,7 @@
 
 PKG_NAME="mpv"
 PKG_VERSION="02254b92dd237f03aa0a151c2a68778c4ea848f9" # 0.38.0
+PKG_REV="2"
 PKG_LICENSE="GPLv2+"
 PKG_SITE="https://github.com/mpv-player/mpv"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"
@@ -17,7 +18,11 @@ fi
 
 if [ "${OPENGL_SUPPORT}" = "yes" ]; then
   PKG_DEPENDS_TARGET+=" ${OPENGL} glu libglvnd"
-  PKG_MESON_OPTS_TARGET+=" -Dgl=enabled -Degl=disabled"
+  PKG_MESON_OPTS_TARGET+=" -Dgl=enabled"
+  # EGL is the only GL context on Wayland: with both GL and GLES (RK3326)
+  # a later -Degl=disabled left mpv with no GPU context at all, so ports
+  # that ask for --gpu-context=wayland failed ("could not be parsed").
+  [ "${OPENGLES_SUPPORT}" = yes ] || PKG_MESON_OPTS_TARGET+=" -Degl=disabled"
 fi
 
 if [ "${DISPLAYSERVER}" = "wl" ]; then
