@@ -1,0 +1,28 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] 88x2bu: count the autopm reference only when it was taken
+
+The driver does not declare supports_autosuspend, so
+usb_autopm_get_interface() fails at probe; autopm_cnt was set to 1
+anyway and the put at removal printed "Runtime PM usage count
+underflow!" on every unplug.
+---
+--- a/os_dep/linux/usb_intf.c	2026-12-03 18:43:57.149197715 -0300
++++ b/os_dep/linux/usb_intf.c	2026-12-03 18:43:57.163420854 -0300
+@@ -1180,11 +1180,15 @@
+ #endif
+ 	/* 2012-07-11 Move here to prevent the 8723AS-VAU BT auto suspend influence */
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 33))
++	/* Count the reference only when it was taken: the driver does not
++	 * declare supports_autosuspend, the get fails, and the put at
++	 * removal then underflowed the usage count on every unplug. */
+ 	if (usb_autopm_get_interface(pusb_intf) < 0)
+ 		RTW_INFO("can't get autopm:\n");
+-#endif
+ #ifdef CONFIG_BT_COEXIST
+-	dvobj_to_pwrctl(dvobj)->autopm_cnt = 1;
++	else
++		dvobj_to_pwrctl(dvobj)->autopm_cnt = 1;
++#endif
+ #endif
+ 
+ 	/* set mac addr */
