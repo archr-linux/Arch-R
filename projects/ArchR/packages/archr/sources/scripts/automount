@@ -289,13 +289,19 @@ game_dirs_key() {
 
 create_game_dirs() {
   ### We don't want systemd to manage this or the directories could be created in the wrong location.
-  local conf=/usr/config/system-dirs.conf key
+  local conf="${AUTOMOUNT_DIRS_CONF:-/usr/config/system-dirs.conf}" key
   [ -e "${conf}" ] || return 0
   key=$(game_dirs_key "${conf}")
   [ "$(cat "${GAME_DIRS_MARK}" 2>/dev/null)" = "${key}" ] && return 0
   log $0 "Creating game directories."
-  systemd-tmpfiles --create "${conf}" >/dev/null 2>&1 &&
-    mkdir -p "${GAME_DIRS_MARK%/*}" && echo "${key}" >"${GAME_DIRS_MARK}"
+  # A folder that cannot be made (a file where it goes, a card that went
+  # read-only) fails only that line: tmpfiles makes the rest and exits 73.
+  # That is no reason to fail the whole mount service, as it did since the
+  # mark came in (archr 68), nor to walk the list again every boot.
+  systemd-tmpfiles --create "${conf}" >/dev/null 2>&1 ||
+    log $0 "Some game folders could not be created (systemd-tmpfiles $?)."
+  mkdir -p "${GAME_DIRS_MARK%/*}" && echo "${key}" >"${GAME_DIRS_MARK}"
+  return 0
 }
 
 mount_card() {

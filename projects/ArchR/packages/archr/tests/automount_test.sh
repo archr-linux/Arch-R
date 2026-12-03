@@ -114,6 +114,22 @@ check "no second card: nothing mounted" '! [ -e "${TMP}/calls" ] && ! [ -e "${LI
 check "no second card: /storage/roms untouched" '! mounted "${STORAGE}/roms" && [ -f "${STORAGE}/roms/snes/Internal.sfc" ]'
 check "no second card: no roms/ made in games-external" '! [ -e "${EXT}/roms" ]'
 
+# A game folder that cannot be made (systemd-tmpfiles exits 73, as on a
+# Soysauce whose card had a file where a folder goes) is logged; the
+# service still succeeds and the list is not walked again every boot.
+setup
+export AUTOMOUNT_DIRS_CONF="${TMP}/system-dirs.conf"
+echo 'd /storage/roms/snes 0755 root root - -' >"${AUTOMOUNT_DIRS_CONF}"
+tool systemd-tmpfiles 'echo "tmpfiles $*" >>"$T/calls"; exit 73'
+run
+rc=$?
+check "game folders failing: automount still exits 0" '[ "${rc}" = 0 ]'
+check "game folders failing: the failure is logged" 'grep -q "Some game folders could not be created" "${TMP}/log"'
+run
+check "game folders failing: not retried on the next boot" '[ "$(grep -c "^tmpfiles" "${TMP}/calls")" = 1 ]'
+tool systemd-tmpfiles ':'
+unset AUTOMOUNT_DIRS_CONF
+
 # dArkOS layout: exFAT, systems at the card root.
 setup exfat 62000000 "snes/Mario (Ü).sfc" "gb/Tetris.gb"
 run

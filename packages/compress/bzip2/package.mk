@@ -4,6 +4,7 @@
 
 PKG_NAME="bzip2"
 PKG_VERSION="1.0.8"
+PKG_REV="2"
 PKG_SHA256="ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269"
 PKG_LICENSE="GPL"
 PKG_SITE="https://sourceware.org/bzip2/"
@@ -53,4 +54,8 @@ makeinstall_target() {
 
   mkdir -p ${INSTALL}/usr/lib
     cp -P libbz2.so* ${INSTALL}/usr/lib
+    # Arch, Debian and ROCKNIX all ship libbz2.so.1 too: ports built there
+    # link to it (Ship of Harkinian: "libbz2.so.1: cannot open shared
+    # object file").
+    ln -snf libbz2.so.1.0 ${INSTALL}/usr/lib/libbz2.so.1
 }
