@@ -1,9 +1,24 @@
 Build mali_kbase r54p3 on Linux 7.3
 
+- EXTRA_CFLAGS is gone from Kbuild: pass the CONFIG_MALI_* defines
+  through KCFLAGS as well.
 - mm_get_unmapped_area() lost its mm argument (6.17).
 - dma_fence_signal() returns void (6.17).
 - del_timer()/del_timer_sync() are timer_delete()/timer_delete_sync() (6.15).
 
+diff --git a/product/kernel/drivers/gpu/arm/midgard/Makefile b/product/kernel/drivers/gpu/arm/midgard/Makefile
+index 123dbad..ff89c08 100644
+--- a/product/kernel/drivers/gpu/arm/midgard/Makefile
++++ b/product/kernel/drivers/gpu/arm/midgard/Makefile
+@@ -296,7 +296,7 @@ ifeq ($(CONFIG_MALI_KCOV),y)
+ endif
+ 
+ all:
+-	$(MAKE) -C $(KDIR) M=$(M) $(MAKE_ARGS) EXTRA_CFLAGS="$(EXTRA_CFLAGS)" KBUILD_EXTRA_SYMBOLS="$(EXTRA_SYMBOLS)" modules
++	$(MAKE) -C $(KDIR) M=$(M) $(MAKE_ARGS) EXTRA_CFLAGS="$(EXTRA_CFLAGS)" KCFLAGS="$(EXTRA_CFLAGS)" KBUILD_EXTRA_SYMBOLS="$(EXTRA_SYMBOLS)" modules
+ 
+ modules_install:
+ 	$(MAKE) -C $(KDIR) M=$(M) $(MAKE_ARGS) modules_install
 diff --git a/product/kernel/drivers/gpu/arm/midgard/mali_kbase_fence.h b/product/kernel/drivers/gpu/arm/midgard/mali_kbase_fence.h
 index d45a0fe..921d093 100644
 --- a/product/kernel/drivers/gpu/arm/midgard/mali_kbase_fence.h
