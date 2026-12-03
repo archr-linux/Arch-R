@@ -1,0 +1,122 @@
+From 1781df296fc29e1de36a6fe6b4a0f656ffc97b53 Mon Sep 17 00:00:00 2001
+From: Xianzhong Li <xianzhong.li@nxp.com>
+Date: Mon, 28 Sep 2026 14:29:38 +0800
+Subject: [PATCH] panfrost: Keep CPU mapping alive for the cached BOs until
+ free
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+In panfrost_bo_unreference(), the munmap call happened before attempting
+to cache the BO. This created a performance problem: every BO entering
+the cache was unmapped, and when panfrost_bo_create() later retrieved
+that BO from the cache, it had to call mmap again to restore the CPU
+mapping—even though the underlying memory was still valid.
+
+This unmap/remap cycle showed up clearly in profiling. On Mali-G310
+(IMX95) running the glmark2 texture scene, approximately 8.5% of total
+CPU time was spent in panfrost_bo_mmap(), almost entirely due to
+re-mapping the 64 KB pool-backing BOs that are allocated and freed
+every frame.
+
+This patch fixes the issue by moving panfrost_bo_munmap() from the
+unreference path to panfrost_bo_free(). The new flow in
+panfrost_bo_unreference() attempts to cache the BO first; only if
+caching fails (shared BOs, PAN_DBG_NO_CACHE, cache full) does it
+proceed to munmap and free. Cached BOs now keep their ptr.cpu mapping
+alive while sitting in the cache. Since panfrost_bo_mmap() is a no-op
+when ptr.cpu is already set, cache hits avoid the syscall entirely.
+
+A forward declaration of panfrost_bo_munmap() is added to allow
+panfrost_bo_free() to call it, since the function is defined later
+in the file.
+
+Improve glmark2 from 1224 to 1470 in window mode on i.MX952
+
+Signed-off-by: Xianzhong Li <xianzhong.li@nxp.com>
+---
+ src/gallium/drivers/panfrost/pan_bo.c | 41 ++++++++++++++-------------
+ 1 file changed, 22 insertions(+), 19 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index 995224a7924f..d128bf468701 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -1,5 +1,6 @@
+ /*
+  * Copyright 2019 Collabora, Ltd.
++ * Copyright 2026 NXP
+  * SPDX-License-Identifier: MIT
+  */
+ 
+@@ -120,6 +121,22 @@ err_alloc:
+    return NULL;
+ }
+ 
++static void
++panfrost_bo_munmap(struct panfrost_bo *bo)
++{
++   PAN_TRACE_FUNC(PAN_TRACE_GL_BO);
++
++   if (!bo->ptr.cpu)
++      return;
++
++   if (os_munmap((void *)(uintptr_t)bo->ptr.cpu, panfrost_bo_size(bo))) {
++      mesa_loge("munmap failed: %s", strerror(errno));
++      abort();
++   }
++
++   bo->ptr.cpu = NULL;
++}
++
+ static void
+ panfrost_bo_free(struct panfrost_bo *bo)
+ {
+@@ -129,6 +146,11 @@ panfrost_bo_free(struct panfrost_bo *bo)
+    struct pan_kmod_vm *vm = bo->dev->kmod.vm;
+    uint64_t gpu_va = bo->ptr.gpu;
+ 
++   /* Release the CPU mapping when freeing the BO. The cached BOs may
++    * still have ptr.cpu set (we keep the mapping alive while in the cache
++    * to avoid re-mmap on the next cache hit). */
++   panfrost_bo_munmap(bo);
++
+    /* reset_bo_slot() will undo the poisoning done in simple_mtx_destroy(), but
+     * we need it for the valgrind annotation.
+     */
+@@ -322,22 +344,6 @@ panfrost_bo_mmap(struct panfrost_bo *bo)
+    return 0;
+ }
+ 
+-static void
+-panfrost_bo_munmap(struct panfrost_bo *bo)
+-{
+-   PAN_TRACE_FUNC(PAN_TRACE_GL_BO);
+-
+-   if (!bo->ptr.cpu)
+-      return;
+-
+-   if (os_munmap((void *)(uintptr_t)bo->ptr.cpu, panfrost_bo_size(bo))) {
+-      mesa_loge("munmap failed: %s", strerror(errno));
+-      abort();
+-   }
+-
+-   bo->ptr.cpu = NULL;
+-}
+-
+ struct panfrost_bo *
+ panfrost_bo_create(struct panfrost_device *dev, size_t size, uint32_t flags,
+                    const char *label)
+@@ -444,9 +450,6 @@ panfrost_bo_unreference(struct panfrost_bo *bo)
+     * the slot has been returned already.
+     */
+    if (bo->dev && p_atomic_read(&bo->refcnt) == 0) {
+-      /* When the reference count goes to zero, we need to cleanup */
+-      panfrost_bo_munmap(bo);
+-
+       if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))
+          pandecode_inject_free(dev->decode_ctx, bo->ptr.gpu,
+                                panfrost_bo_size(bo));
+-- 
+GitLab
+

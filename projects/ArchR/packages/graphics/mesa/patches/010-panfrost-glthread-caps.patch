@@ -1,0 +1,26 @@
+From: Arch R
+Subject: panfrost: claim the caps glthread needs
+
+Mesa only enables glthread on drivers whose unsynchronized buffer maps are
+thread safe; panfrost did not claim it, so glthread never ran on it. The
+next patch makes those maps safe (idea from the Zenith R36 Mesa patches
+004/005). PAN_NO_GLTHREAD=1 turns both off.
+
+Measured on the R36S (RK3326, four Cortex-A35): Flycast 2021 in RetroArch
+34 -> 57 fps, PPSSPP OpenGL +5%.
+
+--- a/src/gallium/drivers/panfrost/pan_screen.c
++++ b/src/gallium/drivers/panfrost/pan_screen.c
+@@ -924,6 +924,12 @@
+    /* We hard-code this value as it is dictated by driver uAPI */
+    caps->max_label_length = 4096;
+ 
++   /* Lets Mesa run glthread; the maps it needs are made safe in pan_resource.c */
++   if (!getenv("PAN_NO_GLTHREAD")) {
++      caps->map_unsynchronized_thread_safe = true;
++      caps->allow_mapped_buffers_during_execution = true;
++   }
++
+    /* Avoid emulating non-perspective interpolation when not needed */
+    caps->prefer_persp = true;
+ }

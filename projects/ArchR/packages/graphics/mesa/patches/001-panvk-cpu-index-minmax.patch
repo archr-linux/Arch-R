@@ -1,6 +1,7 @@
-diff --color -ruN a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
---- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c	2026-11-23 12:37:50.301450579 -0300
-+++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c	2026-11-23 12:38:30.420647290 -0300
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 7df80b3..11cab20 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
 @@ -43,6 +43,10 @@
  
  struct panvk_draw_data {
@@ -12,7 +13,7 @@ diff --color -ruN a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vu
     unsigned vertex_range;
     unsigned padded_vertex_count;
     struct mali_invocation_packed invocation;
-@@ -87,7 +91,7 @@
+@@ -86,7 +90,7 @@ static bool
  is_indirect_draw(const struct panvk_draw_data *draw)
  {
     return draw->info.indirect.buffer_dev_addr != 0 ||
@@ -21,7 +22,7 @@ diff --color -ruN a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vu
  }
  
  static bool
-@@ -941,6 +945,12 @@
+@@ -920,6 +924,12 @@ panvk_emit_tiler_primitive(struct panvk_cmd_buffer *cmdbuf,
        /* In case of indirect draw, the descriptor will be patched at runtime */
        cfg.index_count = is_indirect_draw(draw) ? 1 : draw->info.vertex.count;
  
@@ -34,7 +35,7 @@ diff --color -ruN a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vu
        cfg.low_depth_cull = cfg.high_depth_cull =
           vk_rasterization_state_depth_clip_enable(rs);
  
-@@ -1426,6 +1436,24 @@
+@@ -1405,6 +1415,24 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
     return VK_SUCCESS;
  }
  
@@ -59,7 +60,7 @@ diff --color -ruN a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vu
  static void
  panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
  {
-@@ -1797,6 +1825,91 @@
+@@ -1782,6 +1810,91 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
      * firstInstnace. */
     assert(firstInstance < INT32_MAX);
  
@@ -151,10 +152,11 @@ diff --color -ruN a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vu
     struct pan_ptr indirect_index_alloc = panvk_cmd_alloc_dev_mem(
        cmdbuf, desc, sizeof(struct VkDrawIndexedIndirectCommand), 8);
  
-diff --color -ruN a/src/panfrost/vulkan/panvk_buffer.c b/src/panfrost/vulkan/panvk_buffer.c
---- a/src/panfrost/vulkan/panvk_buffer.c	2026-11-23 12:37:50.292708003 -0300
-+++ b/src/panfrost/vulkan/panvk_buffer.c	2026-11-23 12:38:30.419483448 -0300
-@@ -89,6 +89,8 @@
+diff --git a/src/panfrost/vulkan/panvk_buffer.c b/src/panfrost/vulkan/panvk_buffer.c
+index 9301fc7..69970c1 100644
+--- a/src/panfrost/vulkan/panvk_buffer.c
++++ b/src/panfrost/vulkan/panvk_buffer.c
+@@ -89,6 +89,8 @@ panvk_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
           *bind_status->pResult = VK_SUCCESS;
  
        buffer->vk.device_address = mem->addr.dev + pBindInfos[i].memoryOffset;
@@ -163,9 +165,10 @@ diff --color -ruN a/src/panfrost/vulkan/panvk_buffer.c b/src/panfrost/vulkan/pan
  
        panvk_address_binding_report(device, &buffer->vk.base,
                                     buffer->vk.device_address, buffer->vk.size,
-diff --color -ruN a/src/panfrost/vulkan/panvk_buffer.h b/src/panfrost/vulkan/panvk_buffer.h
---- a/src/panfrost/vulkan/panvk_buffer.h	2026-11-23 12:37:50.290294787 -0300
-+++ b/src/panfrost/vulkan/panvk_buffer.h	2026-11-23 12:38:30.419427627 -0300
+diff --git a/src/panfrost/vulkan/panvk_buffer.h b/src/panfrost/vulkan/panvk_buffer.h
+index 5b3b47f..c811ea9 100644
+--- a/src/panfrost/vulkan/panvk_buffer.h
++++ b/src/panfrost/vulkan/panvk_buffer.h
 @@ -12,8 +12,15 @@
  
  struct panvk_priv_bo;
@@ -182,10 +185,11 @@ diff --color -ruN a/src/panfrost/vulkan/panvk_buffer.h b/src/panfrost/vulkan/pan
  };
  
  VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_buffer, vk.base, VkBuffer,
-diff --color -ruN a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
---- a/src/panfrost/vulkan/panvk_cmd_draw.h	2026-11-23 12:37:50.296486535 -0300
-+++ b/src/panfrost/vulkan/panvk_cmd_draw.h	2026-11-23 12:38:30.419573649 -0300
-@@ -217,6 +217,9 @@
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index 735d1e7..3ffb1e3 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -217,6 +217,9 @@ struct panvk_cmd_graphics_state {
        uint64_t dev_addr;
        uint64_t size;
        uint8_t index_size;
@@ -195,10 +199,11 @@ diff --color -ruN a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/p
     } ib;
  
     struct {
-diff --color -ruN a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
---- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c	2026-11-23 12:37:50.298714888 -0300
-+++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c	2026-11-23 12:38:30.419688690 -0300
-@@ -1017,6 +1017,11 @@
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 596ada0..0acc490 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -1062,6 +1062,11 @@ panvk_per_arch(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
     VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
     VK_FROM_HANDLE(panvk_buffer, buf, buffer);
  

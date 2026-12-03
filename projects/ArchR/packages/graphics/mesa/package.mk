@@ -12,7 +12,7 @@ PKG_DEPENDS_TARGET="toolchain expat libdrm Mako:host pyyaml:host"
 PKG_LONGDESC="Mesa is a 3-D graphics library with an API."
 PKG_TOOLCHAIN="meson"
 PKG_PATCH_DIRS+=" ${DEVICE}"
-PKG_VERSION="26.2.7"
+PKG_VERSION="26.3.1"
 PKG_REV="2"
 PKG_URL="https://gitlab.freedesktop.org/mesa/mesa/-/archive/mesa-${PKG_VERSION}/mesa-mesa-${PKG_VERSION}.tar.gz"
 
@@ -102,6 +102,10 @@ else
 fi
 
 post_makeinstall_target() {
+  # glthread for every OpenGL program on panfrost (patches 010/011 make it
+  # safe; Mesa would keep it off below five big cores).
+  mkdir -p ${INSTALL}/usr/share/drirc.d
+  cp ${PKG_DIR}/config/01-archr-panfrost-glthread.conf ${INSTALL}/usr/share/drirc.d/
   # While this likely breaks panfrost vulkan, it does fix vulkaninfo on libmali-vulkan
   if [ "${DEVICE}" = "S922X" ]; then
     rm -f ${INSTALL}/usr/lib/libvulkan_panfrost.so ${INSTALL}/usr/share/vulkan/icd.d/panfrost_icd.*.json

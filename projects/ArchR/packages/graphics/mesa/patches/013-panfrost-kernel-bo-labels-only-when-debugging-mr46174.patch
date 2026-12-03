@@ -1,0 +1,30 @@
+From 72494f346828a43c7a9c02afd4f585262d6c22a2 Mon Sep 17 00:00:00 2001
+From: Xianzhong Li <xianzhong.li@nxp.com>
+Date: Mon, 9 Nov 2026 13:10:38 +0800
+Subject: [PATCH] Panfrost: Limit kernel label setup for debug only
+
+Do not send BO name to kernel in normal running
+
+glmark2 improvement on NXP i.MX95: +3.23%
+
+Signed-off-by: Xianzhong Li <xianzhong.li@nxp.com>
+---
+ src/gallium/drivers/panfrost/pan_bo.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index 7ec9c54635b4..13fa3ae52aef 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -578,7 +578,7 @@ panfrost_bo_replace_label(struct panfrost_bo *bo, const char *label,
+ 
+    bo->label = label;
+ 
+-   if (set_kernel_label)
++   if (set_kernel_label && (bo->dev->debug & (PAN_DBG_TRACE | PAN_DBG_DUMP | PAN_DBG_SYNC)))
+       pan_kmod_set_bo_label(bo->dev->kmod.dev, bo->kmod_bo, label);
+ 
+    return old_label;
+-- 
+GitLab
+
