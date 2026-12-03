@@ -71,7 +71,7 @@
 	 * DT, which lights its panel on 7.2.
 	 */
 	panel_description =
-		"G size=87,65 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xa03",
+		"G size=87,65 delays=20,20,20,120,20,20,20 format=rgb888 lanes=4 flags=0xa03",
 		"M clock=61000 horizontal=1024,90,80,80 vertical=768,16,8,8 default=1",
 			"I seq=ee01",
 			"I seq=ea07",

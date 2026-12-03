@@ -145,7 +145,7 @@
 	 * Native portrait: rotation is left to userspace for now.
 	 */
 	panel_description =
-		"G size=68,121 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xa03",
+		"G size=68,121 delays=20,20,20,120,20,20,20 format=rgb888 lanes=4 flags=0xa03",
 		"M clock=76800 horizontal=720,100,33,100 vertical=1280,20,2,30 default=1",
 			"I seq=e0abba",
 			"I seq=e1baab",

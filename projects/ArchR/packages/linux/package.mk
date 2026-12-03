@@ -3,7 +3,7 @@
 # Copyright (C) 2017-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="linux"
-PKG_REV="25"
+PKG_REV="26"
 PKG_LICENSE="GPL"
 PKG_SITE="http://www.kernel.org"
 PKG_DEPENDS_HOST="ccache:host openssl:host"
@@ -46,8 +46,8 @@ case ${DEVICE} in
         # the Arch R rk817/joypad/panel patches, all in devices/RK3562.
         # The project-wide mainline/ and 6.12-LTS/ patch sets target 6.12
         # and are left out on purpose.
-        PKG_VERSION="7.3.6"
-        PKG_SHA256="8183d475a76a0faffa92d6cd500af421f589dfd0300a0f1060bb875e11d45723"
+        PKG_VERSION="7.3.7"
+        PKG_SHA256="c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d"
         PKG_URL="https://www.kernel.org/pub/linux/kernel/v${PKG_VERSION/.*/}.x/${PKG_NAME}-${PKG_VERSION}.tar.xz"
         PKG_PATCH_DIRS="${LINUX} ${DEVICE} default"
         ;;

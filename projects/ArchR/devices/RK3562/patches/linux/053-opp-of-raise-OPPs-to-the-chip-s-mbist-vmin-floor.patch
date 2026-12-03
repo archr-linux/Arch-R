@@ -1,0 +1,82 @@
+From: Douglas Teles <dga.teles@gmail.com>
+Subject: [PATCH] opp: of: raise OPPs to the chip's mbist-vmin floor
+
+Rockchip chips carry a minimum-voltage index in OTP. The vendor kernel
+raises every OPP of the CPU and GPU to the matching "mbist-vmin" entry;
+mainline does not, so an RK3562 with index 1 ran its GPU at 825 mV from
+300 to 600 MHz, under the 900 mV it was tested for. Apply the floor when
+the OPP table is parsed. Only voltages change; frequencies stay.
+---
+diff --git a/drivers/opp/of.c b/drivers/opp/of.c
+--- a/drivers/opp/of.c
++++ b/drivers/opp/of.c
+@@ -18,6 +18,7 @@
+ #include <linux/slab.h>
+ #include <linux/export.h>
+ #include <linux/energy_model.h>
++#include <linux/nvmem-consumer.h>
+ 
+ #include "opp.h"
+ 
+@@ -644,13 +645,48 @@
+ 	return microvolt;
+ }
+ 
++/*
++ * Rockchip chips carry a minimum-voltage index in their OTP ("mbist-vmin",
++ * 2 bits): 0 lets the OPP table's own voltages stand, 1 and 2 raise every
++ * OPP to the matching entry of the device's "mbist-vmin" property (the
++ * vendor kernel's rockchip_adjust_opp_by_mbist_vmin()). An RK3562 with
++ * index 1 runs its GPU at 825 mV from 300 to 600 MHz, under the 900 mV the
++ * chip was tested for. Only voltages move; no OPP is dropped.
++ */
++static int _of_mbist_vmin(struct device *dev, u32 *floor)
++{
++	u32 vmin[4];
++	int count, ret;
++	u8 index;
++
++	*floor = 0;
++	if (!dev->of_node)
++		return 0;
++	count = of_property_count_u32_elems(dev->of_node, "mbist-vmin");
++	if (count <= 0 || count > ARRAY_SIZE(vmin))
++		return 0;
++	ret = nvmem_cell_read_u8(dev, "mbist-vmin", &index);
++	if (ret == -EPROBE_DEFER)
++		return ret;
++	if (ret || !index || index >= count)
++		return 0;
++	if (of_property_read_u32_array(dev->of_node, "mbist-vmin", vmin, count))
++		return 0;
++	*floor = vmin[index];
++	return 0;
++}
++
+ static int opp_parse_supplies(struct dev_pm_opp *opp, struct device *dev,
+ 			      struct opp_table *opp_table)
+ {
+-	u32 *microvolt, *microamp, *microwatt;
++	u32 *microvolt, *microamp, *microwatt, floor;
+ 	int ret = 0, i, j;
+ 	bool triplet;
+ 
++	ret = _of_mbist_vmin(dev, &floor);
++	if (ret)
++		return ret;
++
+ 	microvolt = opp_parse_microvolt(opp, dev, opp_table, &triplet);
+ 	if (IS_ERR(microvolt))
+ 		return PTR_ERR(microvolt);
+@@ -687,6 +723,11 @@
+ 				opp->supplies[i].u_volt_min = opp->supplies[i].u_volt;
+ 				opp->supplies[i].u_volt_max = opp->supplies[i].u_volt;
+ 			}
++			if (i == 0 && floor && opp->supplies[0].u_volt < floor) {
++				opp->supplies[0].u_volt = floor;
++				opp->supplies[0].u_volt_min = max_t(unsigned long, opp->supplies[0].u_volt_min, floor);
++				opp->supplies[0].u_volt_max = max_t(unsigned long, opp->supplies[0].u_volt_max, floor);
++			}
+ 		}
+ 
+ 		if (microamp)

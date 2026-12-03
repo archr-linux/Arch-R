@@ -564,6 +564,46 @@
 	status = "okay";
 };
 
+/*
+ * The GPU goes to its lowest step before the system sleeps, as the
+ * Rockchip kernel always does (rockchip_opp_suspend, 200 MHz on its
+ * tables): devfreq_suspend() sets the opp-suspend rate first. Powering it
+ * down from 900 MHz restarted RG52 boards in their sleep (dArkOS rg52mini).
+ * Only the sleep transition; the running speed is untouched.
+ */
+&gpu_opp_table {
+	opp-300000000 {
+		opp-suspend;
+	};
+};
+
+/*
+ * The chip's minimum-voltage index (OTP byte 0x09, bits 0-1) and the
+ * factory floors for it (fab cpu0 and gpu: mbist-vmin = 825/900/975 mV).
+ * Patch 053 raises every OPP under the floor when the table is parsed:
+ * an RG43V with index 1 ran the GPU at 825 mV from 300 to 600 MHz.
+ */
+&otp {
+	nvmem-layout {
+		mbist_vmin: mbist-vmin@9 {
+			reg = <0x09 0x1>;
+			bits = <0 2>;
+		};
+	};
+};
+
+&cpu0 {
+	mbist-vmin = <825000 900000 975000>;
+	nvmem-cells = <&mbist_vmin>;
+	nvmem-cell-names = "mbist-vmin";
+};
+
+&gpu {
+	mbist-vmin = <825000 900000 975000>;
+	nvmem-cells = <&mbist_vmin>;
+	nvmem-cell-names = "mbist-vmin";
+};
+
 &i2c0 {
 	status = "okay";
 

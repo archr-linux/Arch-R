@@ -15,7 +15,7 @@
 # 5449:0145 8801), so udev loads it on a v14 board and never on a v10 (rk915,
 # 0296:5347/5348). aic8800_bsp comes in as its symbol dependency.
 PKG_NAME="AIC8800-SDIO"
-PKG_REV="1"
+PKG_REV="2"
 PKG_VERSION="5562c254b0231be34588dc608ec28c4f1d613285"
 PKG_SHA256="a5d1dc573c07b23fa50fba653ae51da11e2d74e2ecfdd6d0a1cf6afa9a06be74"
 PKG_LICENSE="GPL"

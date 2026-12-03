@@ -2,7 +2,7 @@
 # Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
 
 PKG_NAME="rknpu"
-PKG_REV="1"
+PKG_REV="2"
 # Rockchip's RKNPU driver (BSP 0.9.x) ported to the mainline kernel out of
 # tree by simonswine/rknpu-mainline: the DRM render node and ioctls that
 # Rockchip's librknnrt speaks. Mainline's accel/rocket covers only the

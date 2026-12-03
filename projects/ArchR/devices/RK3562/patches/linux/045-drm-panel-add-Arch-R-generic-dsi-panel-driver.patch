@@ -53,10 +53,9 @@ index 3b523cf37..8eb6ea969 100644
  obj-$(CONFIG_DRM_PANEL_HIMAX_HX83102) += panel-himax-hx83102.o
 diff --git a/drivers/gpu/drm/panel/panel-generic-dsi.c b/drivers/gpu/drm/panel/panel-generic-dsi.c
 new file mode 100644
-index 000000000..5be6bf718
 --- /dev/null
 +++ b/drivers/gpu/drm/panel/panel-generic-dsi.c
-@@ -0,0 +1,939 @@
+@@ -0,0 +1,979 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Generic MIPI-DSI panel driver
@@ -71,6 +70,7 @@ index 000000000..5be6bf718
 +#include <linux/delay.h>
 +#include <linux/version.h>
 +#include <linux/gpio/consumer.h>
++#include <linux/ktime.h>
 +#include <linux/media-bus-format.h>
 +#include <linux/module.h>
 +#include <linux/firmware.h>
@@ -107,6 +107,14 @@ index 000000000..5be6bf718
 +    int init;
 +    int enable;
 +    int ready;
++    /*
++     * Power-down side, both 0 unless the description sets them:
++     * disable   = wait after sleep-in, before the power goes off;
++     * unprepare = shortest time the panel stays off before it is powered
++     *             again (vendor unprepare-delay-ms).
++     */
++    int disable;
++    int unprepare;
 +};
 +
 +struct generic_panel_size {
@@ -167,6 +175,8 @@ index 000000000..5be6bf718
 +
 +    enum drm_panel_orientation orientation;
 +    bool prepared;
++    /* When the panel last went off (probe leaves it off too). */
++    ktime_t off_since;
 +};
 +
 +
@@ -185,13 +195,16 @@ index 000000000..5be6bf718
 +        data = next_arg(data, &param, &val);
 +        if (!val) continue;
 +        if (strcmp(param, "delays") == 0) {
-+            int delays[] = {0, 5, 1, 25, 120, 50};
-+            get_options(val, 6, delays);
++            /* prepare,reset,init,enable,ready[,disable,unprepare] */
++            int delays[] = {0, 5, 1, 25, 120, 50, 0, 0};
++            get_options(val, 8, delays);
 +            ctx->delays.prepare     = delays[1];
 +            ctx->delays.reset       = delays[2];
 +            ctx->delays.init        = delays[3];
 +            ctx->delays.enable      = delays[4];
 +            ctx->delays.ready       = delays[5];
++            ctx->delays.disable     = clamp(delays[6], 0, GENERIC_PANEL_MAX_WAIT_MS);
++            ctx->delays.unprepare   = clamp(delays[7], 0, GENERIC_PANEL_MAX_WAIT_MS);
 +        } else if (strcmp(param, "size") == 0) {
 +            int size[] = {0, -1, -1};
 +            get_options(val, 3, size);
@@ -616,6 +629,22 @@ index 000000000..5be6bf718
 +
 +    regulator_disable(ctx->iovcc);
 +    regulator_disable(ctx->vdd);
++    ctx->off_since = ktime_get();
++}
++
++/*
++ * Some panels (Y3506 V05 2551, ST7703: the vendor kernel needs
++ * unprepare-delay-ms = 250) do not come back if they are powered again
++ * right after going off: the boot hands over from U-Boot with the panel
++ * on, probe turns it off and the first modeset turns it on a few ms later,
++ * and a mode change does the same. Wait out what is left of the off time.
++ */
++static void generic_panel_wait_off_time(struct generic_panel *ctx)
++{
++    s64 left = ctx->delays.unprepare - ktime_ms_delta(ktime_get(), ctx->off_since);
++
++    if (left > 0)
++        msleep(left);
 +}
 +
 +static int generic_panel_unprepare(struct drm_panel *panel)
@@ -645,6 +674,9 @@ index 000000000..5be6bf718
 +    if (ret < 0)
 +        dev_err(ctx->dev, "failed to enter sleep mode: %d\n", ret);
 +
++    if (ctx->delays.disable)
++        msleep(ctx->delays.disable);
++
 +    generic_panel_power_off(ctx);
 +
 +    ctx->prepared = false;
@@ -661,6 +693,8 @@ index 000000000..5be6bf718
 +    if (ctx->prepared) {
 +        return 0;
 +    }
++
++    generic_panel_wait_off_time(ctx);
 +
 +    ret = regulator_enable(ctx->vdd);
 +    if (ret < 0) {
@@ -862,6 +896,8 @@ index 000000000..5be6bf718
 +        dev_err(dev, "cannot get reset gpio\n");
 +        return PTR_ERR(ctx->reset_gpio);
 +    }
++    /* Taking the enable line just switched off a panel U-Boot left on. */
++    ctx->off_since = ktime_get();
 +
 +    ctx->vdd = devm_regulator_get(dev, "vdd");
 +    if (IS_ERR(ctx->vdd)) {
@@ -925,6 +961,9 @@ index 000000000..5be6bf718
 +    mipi_dsi_set_drvdata(dsi, ctx);
 +
 +    dev_info(dev, "lanes %d, format %d, mode %lx\n", dsi->lanes, dsi->format, dsi->mode_flags);
++    if (ctx->delays.disable || ctx->delays.unprepare)
++        dev_info(dev, "power down: %d ms after sleep-in, off for at least %d ms\n",
++                 ctx->delays.disable, ctx->delays.unprepare);
 +
 +#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 2, 0)
 +    drm_panel_init(&ctx->panel, &dsi->dev, &generic_panel_funcs,

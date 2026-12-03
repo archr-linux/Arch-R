@@ -35,7 +35,7 @@
 	 * the 1024x768 panel's porches at 60 Hz); there is no init sequence.
 	 */
 	panel_description =
-		"G size=95,54 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xa03",
+		"G size=95,54 delays=20,20,20,120,20,20,20 format=rgb888 lanes=4 flags=0xa03",
 		"M clock=51000 horizontal=1024,90,80,80 vertical=600,16,8,8 default=1";
 	status = "disabled";
 };
