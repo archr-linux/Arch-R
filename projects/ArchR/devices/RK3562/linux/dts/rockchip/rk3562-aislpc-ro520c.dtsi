@@ -1083,24 +1083,62 @@
  * passive and 115 C critical trips come from rk3562.dtsi.
  */
 &soc_thermal {
+	/*
+	 * As the factory DT: power_allocator (set by udev, 72-thermal-policy)
+	 * switches on at 75 C and holds the CPU and GPU within a 685 mW budget
+	 * aimed at 85 C, polling every 20 ms. step_wise only adds a step while
+	 * the temperature rises: under a steady load it stopped at 3 of 8 CPU
+	 * steps and let the SoC reach 100 C (RG43V, glmark2 + two busy cores).
+	 */
+	polling-delay-passive = <20>;
+	sustainable-power = <685>;
+
+	/*
+	 * power_allocator switches on at the first passive trip and aims at
+	 * the last one, in the order the trips are listed: the mainline
+	 * soc-hot comes first, so it becomes the 75 C switch-on and the trip
+	 * added here, listed after it, the 85 C target the CPU and GPU are
+	 * bound to. The other way round the switch-on sat above the target,
+	 * the PID gains came out zero and nothing was throttled.
+	 */
 	trips {
-		soc_warm: soc-warm {
+		soc-hot {
 			temperature = <75000>;
+		};
+
+		soc_target: soc-target {
+			temperature = <85000>;
 			hysteresis = <2000>;
 			type = "passive";
 		};
 	};
 
 	cooling-maps {
-		map2 {
-			trip = <&soc_warm>;
-			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		map0 {
+			trip = <&soc_target>;
+			contribution = <1024>;
 		};
 
-		map3 {
-			trip = <&soc_warm>;
-			cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		map1 {
+			trip = <&soc_target>;
+			contribution = <1024>;
 		};
+	};
+};
+
+/*
+ * kbase finds its power model by this compatible; without it the GPU is
+ * no power actor and power_allocator leaves it unthrottled. Dynamic
+ * coefficient as the factory and mainline GPU node (820 pW/(Hz V^2));
+ * static part and temperature scaling as Rockchip's G52 2EE (RK3568).
+ */
+&gpu {
+	power_model {
+		compatible = "arm,mali-simple-power-model";
+		static-coefficient = <411000>;
+		dynamic-coefficient = <820>;
+		ts = <32000 4700 (-80) 2>;
+		thermal-zone = "soc-thermal";
 	};
 };
 
