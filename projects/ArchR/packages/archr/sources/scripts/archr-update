@@ -428,6 +428,15 @@ system_release() {
 }
 
 # pacman's last error line in an output file, else its last line.
+# The link went away mid-way (DNS lost, no route, a stalled server): pacman
+# fails, but the console's network is the cause, not the update. Three R36S
+# on 03/12 lost DNS between the download and the install ("Could not resolve
+# host: github.com") and reported "install failed" as an error.
+NET_LOST_RE="Could not resolve host|Couldn't resolve host|Could not connect to server|Couldn't connect to server|Failed to connect to|Connection timed out|Operation too slow|Network is unreachable"
+net_lost() {
+    grep -qE "${NET_LOST_RE}" "$1" 2>/dev/null
+}
+
 last_error() {
     local line
     line="$(grep '^error:' "$1" 2>/dev/null | tail -n 1)"
@@ -488,8 +497,11 @@ sync_repo() {
     seed_local_db >>"${UPDATE_LOG}" 2>&1 ||
         fail seed "No package database for this image; reflash to update."
     ensure_key
-    logged "${WORK}/sync" pacman -Sy --noconfirm --color never ||
+    if ! logged "${WORK}/sync" pacman -Sy --noconfirm --color never; then
+        net_lost "${WORK}/sync" &&
+            fail network "Network connection lost." "$(last_error "${WORK}/sync")"
         fail sync "Failed to sync repo metadata." "$(last_error "${WORK}/sync")"
+    fi
 }
 
 # Every package the upgrade brings, one per line: "name old new size file",
@@ -620,8 +632,11 @@ run_download() {
         [ -n "${CANCELLED}" ] && fail cancelled "Download cancelled."
         after="$(cached_bytes)"
         [ "${after%% *}" -gt "${before%% *}" ] && try=0
-        [ "${try}" -ge "${DOWNLOAD_TRIES}" ] &&
+        if [ "${try}" -ge "${DOWNLOAD_TRIES}" ]; then
+            net_lost "${WORK}/download" &&
+                fail network "Network connection lost." "$(last_error "${WORK}/download")"
             fail download "Download failed." "$(last_error "${WORK}/download")"
+        fi
         logf "download failed (${try} of ${DOWNLOAD_TRIES} without progress): $(last_error "${WORK}/download"); trying again"
         try=$((try + 1))
         # A pause in ticks, so a cancel is seen at once.
@@ -809,8 +824,9 @@ run_install() {
     case "${line}" in
         *"too full"*|*"not enough free disk space"*)
             fail space "Not enough free space to install." "${line}" ;;
-        *"failed retrieving file"*)
-            [ -n "${OFFLINE}" ] && fail offline-incomplete "${INCOMPLETE_MESSAGE}" "${line}" ;;
+        *"failed retrieving file"*|*"invalid url for server"*)
+            [ -n "${OFFLINE}" ] && fail offline-incomplete "${INCOMPLETE_MESSAGE}" "${line}"
+            net_lost "${WORK}/install" && fail network "Network connection lost." "${line}" ;;
         *"conflicting files"*)
             if [ "${TX_CHANGED}" = false ] && [ -z "${MOVED_ONCE:-}" ] && move_unowned "${WORK}/install"; then
                 MOVED_ONCE=1

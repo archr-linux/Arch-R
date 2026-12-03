@@ -75,6 +75,9 @@ case "$1" in
   -Sy)
     echo ":: Synchronizing package databases..."
     [ -n "${FAKE_SYNC_FAIL:-}" ] && { echo "error: failed to synchronize all databases (unexpected error)"; exit 1; }
+    [ -n "${FAKE_SYNC_NET:-}" ] && {
+      echo "error: failed retrieving file 'archr.db' from github.com : Could not resolve host: github.com"
+      echo "error: failed to synchronize all databases (invalid url for server)"; exit 1; }
     exit 0 ;;
   -Sup)
     while read -r n v s; do
@@ -144,6 +147,9 @@ case "$1" in
       [ -n "${CACHE}" ] && [ ! -f "${CACHE}/$n-$v-aarch64.pkg.tar.zst" ] &&
         { echo "error: failed retrieving file '$n-$v-aarch64.pkg.tar.zst' from file:///x : Couldn't open file"; exit 1; }
       grep -qx "$n" "${FAKE}/done-S" 2>/dev/null && continue
+      [ -n "${FAKE_INSTALL_NET:-}" ] && {
+        echo "error: failed retrieving file '$n-$v-aarch64.pkg.tar.zst' from github.com : Could not resolve host: github.com"
+        echo "error: failed to commit transaction (invalid url for server)"; exit 1; }
       echo "upgrading $n..."
       [ -n "${FAKE_INSTALL_FAIL:-}" ] && { echo "error: failed to commit transaction (conflicting files)"; exit 1; }
       sleep "${FAKE_STEP:-0.3}"
@@ -284,6 +290,9 @@ check "no network: reason" "$(field error <<<"${OUT}")" network
 OUT=$(FAKE_SYNC_FAIL=1 run)
 check "sync failure: a fault, exit 1" "$?" 1
 check "sync failure: reason" "$(field error <<<"${OUT}")" sync
+OUT=$(FAKE_SYNC_NET=1 run)
+check "sync without DNS: a refusal, exit 75" "$?" 75
+check "sync without DNS: reason" "$(field error <<<"${OUT}")" network
 exec 8>>"${TMP}/run/archr-update.lock"
 flock -n 8
 OUT=$(run)
@@ -348,9 +357,10 @@ mv "${TMP}/offered.keep" "${TMP}/offered"
 
 reset
 OUT=$(FAKE_DOWNLOAD_FAIL=retroarch run)
-check "download failure: exit 1" "$?" 1
-check "download failure: reason and pacman line" "$(field reason <<<"${OUT}")|$(field line <<<"${OUT}")|$(field changed <<<"${OUT}")" \
-  "download|error: failed retrieving file 'retroarch-1.22.0-1-aarch64.pkg.tar.zst' from example.invalid : Could not resolve host|false"
+# The link lost DNS: the network, a refusal (75, no error report).
+check "download without DNS: exit 75" "$?" 75
+check "download without DNS: reason and pacman line" "$(field reason <<<"${OUT}")|$(field line <<<"${OUT}")|$(field changed <<<"${OUT}")" \
+  "network|error: failed retrieving file 'retroarch-1.22.0-1-aarch64.pkg.tar.zst' from example.invalid : Could not resolve host|false"
 check "download failure installs nothing" "$(grep -c 'pacman -Su ' "${TMP}/calls")" 0
 check "an interrupted download stays for the next run" "$(find "${TMP}/storage-cache" -name '*.pkg.tar*' | wc -l | tr -d ' ')" 1
 # linux came on the first try, which does not count: three more without a byte.
@@ -363,6 +373,10 @@ check "a link that drops five times while it works installs" "$?|$(grep -c 'pacm
 reset
 OUT=$(FAKE_DOWNLOAD_FAIL_ONCE=retroarch run)
 check "a dropped download is tried again and installs" "$?|$(grep -c 'pacman -Suw' "${TMP}/calls")|$(field phase <<<"$(tail -n 1 <<<"${OUT}")")" "0|2|done"
+
+reset
+OUT=$(FAKE_INSTALL_NET=1 run)
+check "install without DNS: exit 75, reason network" "$?|$(field reason <<<"${OUT}")" "75|network"
 
 reset
 OUT=$(FAKE_INSTALL_FAIL=1 run)
