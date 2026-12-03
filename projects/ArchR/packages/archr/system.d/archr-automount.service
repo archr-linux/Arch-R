@@ -7,6 +7,11 @@ Description=ArchR storage automount service
 Before=archr-autostart.service
 After=systemd-tmpfiles-setup.service
 RequiresMountsFor=/storage
+# Those udev restarts (one per partition, see SuccessExitStatus) can come
+# five or more within 10 s at boot: systemd's default start limit then
+# stopped the unit ("start-limit-hit") and the card setup did not run.
+# They are finite, one per partition added: no limit.
+StartLimitIntervalSec=0
 
 [Service]
 # On the way to the UI, beside the services that start with it.
