@@ -56,8 +56,17 @@ ASKIP=$(get_setting auto_frame_skip "${PLATFORM}" "${GAME}")
 FPS=$(get_setting show_fps "${PLATFORM}" "${GAME}")
 IRES=$(get_setting internal_resolution "${PLATFORM}" "${GAME}")
 GRENDERER=$(get_setting graphics_backend "${PLATFORM}" "${GAME}")
-# Vulkan exists only while panfrost drives the GPU; on libmali, stay on GL.
-[ "${GRENDERER}" = "vulkan" ] && [ ! -d /sys/module/panfrost ] && GRENDERER="opengl"
+# Vulkan needs a Vulkan driver for the GPU in use: PanVK while panfrost
+# drives it, or the LibMali Next ICD (with its WSI layer) while mali_kbase
+# does. An older libmali has none: stay on GL there. (On the RG43V PRO,
+# Crazy Taxi and Soulcalibur run at 60 fps both ways, Vulkan with ~5% less
+# CPU and the GPU clocked higher; GL stays the default.)
+gpu_vulkan() {
+  [ -d /sys/module/panfrost ] && return 0
+  [ -d /sys/module/mali_kbase ] && [ -s /usr/share/vulkan/icd.d/mali.json ] && \
+    [ -s /usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration.json ]
+}
+[ "${GRENDERER}" = "vulkan" ] && ! gpu_vulkan && GRENDERER="opengl"
 VSYNC=$(get_setting vsync "${PLATFORM}" "${GAME}")
 
 #Set the cores to use
