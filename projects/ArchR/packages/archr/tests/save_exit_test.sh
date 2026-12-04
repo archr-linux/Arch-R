@@ -562,4 +562,45 @@ check "both off: nothing" "$(cat "${TMP}/osd" "${TMP}/power")" ""
 guard "power.battery.critical=2"
 check "under its own level only" "$(cat "${TMP}/power")" ""
 
+# --can-save: what a power off would keep of the running game.
+"${SAVE_EXIT}" --can-save
+check "can-save, no game: 1" "$?" "1"
+autosave true
+emulator fakegame ":"
+game "${ROM}" snes retroarch snes9x
+"${SAVE_EXIT}" --can-save
+check "can-save, RetroArch with states: 0" "$?" "0"
+game "${ROM}" scummvm retroarch scummvm
+"${SAVE_EXIT}" --can-save
+check "can-save, a core without states: 3" "$?" "3"
+game "/roms/ports/Stardew Valley.sh" ports portmaster ""
+"${SAVE_EXIT}" --can-save
+check "can-save, a port: 3" "$?" "3"
+game "/roms/music/a.mp3" music gmu ""
+"${SAVE_EXIT}" --can-save
+check "can-save, the music player: 0" "$?" "0"
+
+# A game that saves no state (issue 73): its own warning at the low level
+# and again at half of it; one that saves gets the plain one.
+# The stand-in answers --can-save with CAN_SAVE.
+printf '#!/bin/sh\n[ "$1" = --can-save ] && exit "${CAN_SAVE:-0}"\necho "save $*" >>"%s/power"\n' "${TMP}" >"${TMP}/bin/save"
+game "/roms/ports/Stardew Valley.sh" ports portmaster ""
+volts 3600000
+battery 9 Discharging
+CAN_SAVE=3 guard
+check "no-save game at 9%: its warning" "$(cat "${TMP}/osd")" "send battery-low 9 nosave"
+seq - - "capacity 5" -
+CAN_SAVE=3 guard
+check "no-save game, 9% then 5%: warned twice" "$(tr '\n' '|' <"${TMP}/osd")" "send battery-low 9 nosave|send battery-low 5 nosave|"
+battery 4 Discharging
+seq - - "capacity 4" -
+CAN_SAVE=3 guard
+check "no-save game already at 4%: once" "$(cat "${TMP}/osd")" "send battery-low 4 nosave"
+battery 9 Discharging
+CAN_SAVE=0 guard
+check "a game that saves: the plain warning" "$(cat "${TMP}/osd")" "send battery-low 9"
+stop
+CAN_SAVE=3 guard
+check "no game: the plain warning" "$(cat "${TMP}/osd")" "send battery-low 9"
+
 exit ${FAILED}

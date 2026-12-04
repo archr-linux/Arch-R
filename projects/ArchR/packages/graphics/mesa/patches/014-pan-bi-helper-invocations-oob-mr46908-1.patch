@@ -1,0 +1,68 @@
+From 763ae2afa327bf41fcea95cd080ba29870902229 Mon Sep 17 00:00:00 2001
+From: Boris Brezillon <boris.brezillon@collabora.com>
+Date: Mon, 30 Nov 2026 11:17:20 +0100
+Subject: [PATCH] pan/bi: Prevent OOBs on the deps bitset in
+ bi_helper_invocations.c
+
+Everything in bi_helper_invocations.c assumes that the source/dest being
+tested are SSAs. This was already enforced with bi_foreach_ssa_src() in
+some places, but other places were missing this non-SSA exclusion. Fix
+that now by adding a bunch of bi_is_ssa() in bi_add_branch_compare_values()
+and using bi_foreach_ssa_dest() instead of bi_foreach_dest().
+
+Closes: https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16631
+Reviewed-by: Lorenzo Rossi <lorenzo.rossi@collabora.com>
+Reviewed-by: Erik Faye-Lund <erik.faye-lund@arm.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46908>
+---
+ .../compiler/bifrost/bi_helper_invocations.c        | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/src/panfrost/compiler/bifrost/bi_helper_invocations.c b/src/panfrost/compiler/bifrost/bi_helper_invocations.c
+index fc310f84f3f4..ba791145f1bc 100644
+--- a/src/panfrost/compiler/bifrost/bi_helper_invocations.c
++++ b/src/panfrost/compiler/bifrost/bi_helper_invocations.c
+@@ -104,7 +104,8 @@ bi_add_branch_compare_values(const bi_instr *I, BITSET_WORD *deps)
+    case BI_OPCODE_BRANCHZI:
+    case BI_OPCODE_BRANCHC_I16:
+    case BI_OPCODE_BRANCHC_I32:
+-      BITSET_SET(deps, I->src[0].value);
++      if (bi_is_ssa(I->src[0]))
++         BITSET_SET(deps, I->src[0].value);
+       break;
+    case BI_OPCODE_BRANCH_F16:
+    case BI_OPCODE_BRANCH_F32:
+@@ -122,8 +123,10 @@ bi_add_branch_compare_values(const bi_instr *I, BITSET_WORD *deps)
+    case BI_OPCODE_BRANCHZ_S32:
+    case BI_OPCODE_BRANCHZ_U16:
+    case BI_OPCODE_BRANCHZ_U32:
+-      BITSET_SET(deps, I->src[0].value);
+-      BITSET_SET(deps, I->src[1].value);
++      if (bi_is_ssa(I->src[0]))
++         BITSET_SET(deps, I->src[0].value);
++      if (bi_is_ssa(I->src[1]))
++         BITSET_SET(deps, I->src[1].value);
+       break;
+    default:
+       break;
+@@ -221,7 +224,7 @@ bi_helper_block_update(BITSET_WORD *deps, bi_block *block)
+ 
+    bi_foreach_instr_in_block_rev(block, I) {
+       /* If a destination is required by helper invocation... */
+-      bi_foreach_dest(I, d) {
++      bi_foreach_ssa_dest(I, d) {
+          if (!BITSET_TEST(deps, I->dest[d].value))
+             continue;
+ 
+@@ -278,7 +281,7 @@ bi_analyze_helper_requirements(bi_context *ctx)
+ 
+       bool exec = false;
+ 
+-      bi_foreach_dest(I, d)
++      bi_foreach_ssa_dest(I, d)
+          exec |= BITSET_TEST(deps, I->dest[d].value);
+ 
+       I->skip = !exec;
+-- 
+GitLab
+

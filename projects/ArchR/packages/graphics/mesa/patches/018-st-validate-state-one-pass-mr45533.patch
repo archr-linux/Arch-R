@@ -1,0 +1,67 @@
+From 74e6960a7d8143ec0e664e66b5a07e49e37e61cf Mon Sep 17 00:00:00 2001
+From: Mike Blumenkrantz <michael.blumenkrantz@gmail.com>
+Date: Sat, 3 Oct 2026 12:26:55 -0400
+Subject: [PATCH] st/mesa: compute the dirty state set in one pass in
+ st_validate_state
+
+st_validate_state made several whole-bitset passes per draw to build,
+test, and clear the dirty set. build the dirty set in one pass over the
+words, and skip clearing and calling update functions when nothing is
+dirty, which is the common case for a draw without state changes
+
+Generated-by: LLM
+
+Reviewed-by: Timothy Arceri <tarceri@itsqueeze.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45533>
+---
+ src/mesa/state_tracker/st_util.h | 22 ++++++++++++++--------
+ 1 file changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/src/mesa/state_tracker/st_util.h b/src/mesa/state_tracker/st_util.h
+index 9958ea8eab46..16d2e3b43c5b 100644
+--- a/src/mesa/state_tracker/st_util.h
++++ b/src/mesa/state_tracker/st_util.h
+@@ -37,6 +37,8 @@
+ 
+ #include "state_tracker/st_context.h"
+ #include "main/context.h"
++#include "util/bitscan.h"
++#include "util/bitset.h"
+ 
+ 
+ #ifdef __cplusplus
+@@ -122,19 +124,23 @@ st_validate_state(struct st_context *st, const st_state_bitset pipeline_state_ma
+ 
+    /* Inactive states are shader states not used by shaders at the moment. */
+    st_state_bitset dirty;
+-   BITSET_COPY(dirty, pipeline_state_mask);
+-   BITSET_AND(dirty, dirty, ctx->NewDriverState);
+-   BITSET_AND(dirty, dirty, st->active_states);
++   bool any = false;
+ 
+-   if (!BITSET_IS_EMPTY(dirty)) {
+-      BITSET_ANDNOT(ctx->NewDriverState, ctx->NewDriverState, dirty);
++   for (unsigned w = 0; w < BITSET_WORDS(ST_NUM_ATOMS); w++) {
++      dirty[w] = pipeline_state_mask[w] & ctx->NewDriverState[w] &
++                 st->active_states[w];
++      any |= dirty[w] != 0;
++   }
+ 
++   if (any) {
+       /* Execute functions that set states that have been changed since
+        * the last draw.
+        */
+-      unsigned i;
+-      BITSET_FOREACH_SET(i, dirty, ST_NUM_ATOMS)
+-         st->update_functions[i](st);
++      for (unsigned w = 0; w < BITSET_WORDS(ST_NUM_ATOMS); w++) {
++         ctx->NewDriverState[w] &= ~dirty[w];
++         u_foreach_bit(b, dirty[w])
++            st->update_functions[w * BITSET_WORDBITS + b](st);
++      }
+    }
+ }
+ 
+-- 
+GitLab
+

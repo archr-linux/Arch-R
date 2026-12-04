@@ -49,6 +49,17 @@ exit 0
 EOF
 chmod +x "${TMP}/bin/pacman-key"
 
+# umount: a path in ${FAKE}/mountinfo (field 5) is a bind mount, as
+# gpudriver's /dev/null over the Vulkan WSI layer on panfrost.
+cat >"${TMP}/bin/umount" <<'EOF'
+#!/bin/bash
+p="${!#}"
+echo "umount $*" >>"${FAKE}/calls"
+awk -v p="$p" '$5 != p' "${FAKE}/mountinfo" >"${FAKE}/mountinfo.new"
+mv "${FAKE}/mountinfo.new" "${FAKE}/mountinfo"
+EOF
+chmod +x "${TMP}/bin/umount"
+
 cat >"${TMP}/bin/pacman" <<'EOF'
 #!/bin/bash
 # Fake pacman: just enough of -Q, -Sy, -Sup, -Suw and -Su for archr-update.
@@ -60,6 +71,7 @@ for ((i = 1; i < $#; i++)); do
 done
 [ -n "${CONF}" ] && cp "${CONF}" "${FAKE}/conf-used"
 case "$1" in
+  -Qlq) cat "${FAKE}/files-$2" 2>/dev/null ;;
   -Q) cat "${FAKE}/installed" ;;
   -Syy)
     echo ":: Synchronizing package databases..."
@@ -270,6 +282,15 @@ printf 'archr-launcher 1.5.0-1 500\n' >"${TMP}/offered"
 OUT=$(run)
 check "no changelog: empty notes" "$(field new_version <<<"${OUT}")$(field news <<<"${OUT}")" ""
 check "launcher needs a reboot" "$(field reboot_reason <<<"${OUT}")" launcher
+# A kernel module package (mali-bifrost): the old module stays loaded.
+printf 'archr-launcher 1.4.2-1\nmali-bifrost-r54p3 02eac0-3\n' >"${TMP}/installed"
+printf 'mali-bifrost-r54p3 02eac0-4 500\n' >"${TMP}/offered"
+printf '/usr/lib/modules/6.12.114/mali-bifrost/mali_kbase.ko\n' >"${TMP}/files-mali-bifrost-r54p3"
+OUT=$(run)
+check "kernel module package needs a reboot" "$(field reboot_reason <<<"${OUT}")" kernel
+rm -f "${TMP}/files-mali-bifrost-r54p3"
+printf 'archr-launcher 1.4.2-1\n' >"${TMP}/installed"
+printf 'archr-launcher 1.5.0-1 500\n' >"${TMP}/offered"
 : >"${TMP}/offered"
 OUT=$(run)
 check "nothing pending: exit 0" "$?" 0
@@ -385,6 +406,19 @@ check "unowned files in the way: kept aside" \
   "$(cat "${TMP}"/moved/*"${TMP}/root/usr/sbin/ldconfig")|$(readlink "${TMP}"/moved/*"${TMP}/root/usr/lib/aarch64-linux-gnu")|$([ -e "${TMP}/root/usr/sbin/ldconfig" ] && echo left || echo gone)" \
   "port|/usr/lib|gone"
 check "unowned files in the way: logged" "$(grep -c 'no package owns it' "${TMP}/log/archr-update.log")" 2
+# A factory reset left the image's db over a newer system: one of the
+# files in the way is under gpudriver's bind mount. It is unmounted, moved,
+# and the install runs again (report 17d69213fcdc stayed on archr 88).
+reset
+mkdir -p "${TMP}/root/usr/sbin" "${TMP}/root/usr/lib"
+echo port >"${TMP}/root/usr/sbin/ldconfig"
+ln -s /usr/lib "${TMP}/root/usr/lib/aarch64-linux-gnu"
+echo "36 25 0:5 /null ${TMP}/root/usr/sbin/ldconfig rw,nosuid - devtmpfs devtmpfs rw" >"${TMP}/mountinfo"
+OUT=$(FAKE_CONFLICT=1 run MOVED_DIR="${TMP}/moved3" MOUNTINFO="${TMP}/mountinfo")
+check "a bind-mounted file in the way: unmounted, moved, installed" \
+  "$(field phase <<<"${OUT}")|$(grep -c "^umount ${TMP}/root/usr/sbin/ldconfig$" "${TMP}/calls")|$(cat "${TMP}"/moved3/*"${TMP}/root/usr/sbin/ldconfig")|$(grep -c 'unmounted ' "${TMP}/log/archr-update.log")" \
+  "done|1|port|1"
+: >"${TMP}/mountinfo"
 reset
 OUT=$(FAKE_CONFLICT_OWNED=1 run MOVED_DIR="${TMP}/moved2")
 # The kernel went first, alone: the failed long transaction leaves it changed.
@@ -543,7 +577,7 @@ check "update --from: [archr] served from the work dir" "$(sed -n '/^\[archr\]/,
 Server = file://${TMP}/storage/.archr-update-offline"
 check "update --from: cache in the work dir, SigLevel untouched" \
   "$(grep -c "^CacheDir = ${TMP}/storage/.archr-update-offline/\$" "${TMP}/conf-used") $(grep -c '^CacheDir' "${TMP}/conf-used") $(grep '^SigLevel' "${TMP}/conf-used")" \
-  "1 1 SigLevel    = PackageOptional DatabaseRequired"
+  "1 1 SigLevel    = PackageNever DatabaseRequired"
 check "update --from: the tar is deleted" "$(count "${CARD}")" 0
 check "update --from: the work dir is removed" "$(count "${TMP}/storage")" 0
 check "update --from: id recorded" "$(cat "${TMP}/state/update-id") $(cat "${TMP}/state/version")" "20261113.4 20261113.4"

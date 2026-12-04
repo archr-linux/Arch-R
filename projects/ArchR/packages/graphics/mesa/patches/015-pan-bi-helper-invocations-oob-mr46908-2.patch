@@ -1,0 +1,32 @@
+From 4be8828efdbe5c80356193c306fe601382088161 Mon Sep 17 00:00:00 2001
+From: Boris Brezillon <boris.brezillon@collabora.com>
+Date: Mon, 30 Nov 2026 11:18:26 +0100
+Subject: [PATCH] pan/bi: Don't over-provision for the deps bitset
+ bi_analyze_helper_requirements()
+
+We need one bit per SSA not one word per SSA.
+
+Reviewed-by: Lorenzo Rossi <lorenzo.rossi@collabora.com>
+Reviewed-by: Erik Faye-Lund <erik.faye-lund@arm.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46908>
+---
+ src/panfrost/compiler/bifrost/bi_helper_invocations.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/compiler/bifrost/bi_helper_invocations.c b/src/panfrost/compiler/bifrost/bi_helper_invocations.c
+index ba791145f1bc..903b2087778c 100644
+--- a/src/panfrost/compiler/bifrost/bi_helper_invocations.c
++++ b/src/panfrost/compiler/bifrost/bi_helper_invocations.c
+@@ -251,7 +251,8 @@ bi_is_tls_store(const bi_instr *I)
+ void
+ bi_analyze_helper_requirements(bi_context *ctx)
+ {
+-   BITSET_WORD *deps = calloc(sizeof(BITSET_WORD), ctx->ssa_alloc);
++   BITSET_WORD *deps =
++      calloc(sizeof(BITSET_WORD), BITSET_WORDS(ctx->ssa_alloc));
+ 
+    /* Initialize with the sources of instructions consuming
+     * derivatives and the sources of conditional branch instructions */
+-- 
+GitLab
+

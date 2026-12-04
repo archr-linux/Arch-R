@@ -1,0 +1,223 @@
+From 554f62745b1a588c788ebfddb14693f17e480382 Mon Sep 17 00:00:00 2001
+From: Yang Siyuan <hsyysy@163.com>
+Date: Thu, 26 Nov 2026 18:23:08 +0800
+Subject: [PATCH] pan/bi: don't encode two writes in the last tuple
+
+On Bifrost, the destination registers of the last tuple in a clause are
+encoded in the first instruction's register word. That word can only
+encode a single destination. We currently allow two writes in the last
+tuple as long as only one of them is live, because bi_write_count() uses
+liveness for write elision. But liveness changes across scheduling:
+expanded instructions can read registers that were not live before, and
+post-scheduling DCE keeps the writes that feed those reads.
+
+For example, ATOM_RETURN.i32.aor counts only r0 as a staging input before
+scheduling. After the scheduler expands it to ATOM_CX, the read mask
+covers r0:r1; post-scheduling DCE then keeps r1, and both writes end up
+in the packer. The packer does not elide either write, and the GPU
+raises INSTR_INVALID_ENC (0x51).
+
+This was hit by paraLLEl-RDP's tile_binning_combined shader on a Mali-G52
+(v7), which generated a last tuple with an FMA write to r1.h0 and an ADD
+write to r0.h0. The dead r0 write was still encoded, and the clause
+faulted deterministically every frame.
+
+Count the destinations that are actually encoded in the register word,
+regardless of liveness, and reject a second one. Staging writes are not
+encoded there, but ATEST still gets a regular write slot from the packer,
+and SEG_ADD.i64 is lowered to two instructions writing two different
+registers; account for both.
+
+The "must not be last" predicate used when inserting an empty tuple also
+has to use this count. It only looked at nr_dests >= 2, so a lone
+SEG_ADD.i64 was rejected by bi_can_schedule() but could still be dropped:
+release builds silently lost the instruction, debug builds failed to
+schedule it. Add a host test that schedules a SEG_ADD.i64 with a live-out
+destination and checks that it survives as *SEG_ADD/+SEG_ADD.  The test
+uses BI_SEG_WLS and a 64-bit store so both destination registers stay
+live, and packs the result, which asserts on illegal Bifrost encodings
+in debug builds.
+
+Tested with gopher64 + paraLLEl-RDP on Mali-G52 r1: PARALLEL_RDP_SUBGROUP=0
+now renders with zero js faults (previously INSTR_INVALID_ENC every
+frame).
+
+Signed-off-by: Yang Siyuan <hsyysy@163.com>
+---
+ .../compiler/bifrost/bifrost/bi_schedule.c    | 57 +++++++++++++---
+ .../compiler/bifrost/test/meson.build         |  1 +
+ .../compiler/bifrost/test/test-scheduler.cpp  | 66 +++++++++++++++++++
+ 3 files changed, 116 insertions(+), 8 deletions(-)
+ create mode 100644 src/panfrost/compiler/bifrost/test/test-scheduler.cpp
+
+diff --git a/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c b/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
+index 070179d8617c..6593d10a3fe4 100644
+--- a/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
++++ b/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
+@@ -604,20 +604,50 @@ bi_can_add(bi_instr *ins)
+    return bi_get_opcode_props(ins)->add;
+ }
+ 
++/* Number of normal register-file writes an instruction encodes in the first
++ * instruction's register word. Staging writes use the message mechanism
++ * instead and are not encoded there, with two exceptions:
++ *
++ * - ATEST is a staging write, but the packer also assigns it a regular
++ *   register write slot because it may not generate a message.
++ *
++ * - SEG_ADD.i64 is one MIR instruction with one destination, but the
++ *   scheduler lowers it to *SEG_ADD and +SEG_ADD, writing two registers.
++ */
++static unsigned
++bi_encoded_write_count(bi_instr *instr)
++{
++   if (!instr || !instr->nr_dests || bi_is_null(instr->dest[0]))
++      return 0;
++
++   if (instr->op == BI_OPCODE_SEG_ADD_I64)
++      return 2;
++
++   if (instr->op == BI_OPCODE_ATEST)
++      return 1;
++
++   return bi_get_opcode_props(instr)->sr_write ? 0 : 1;
++}
++
+ /* Architecturally, no single instruction has a "not last" constraint. However,
+  * pseudoinstructions writing multiple destinations (expanding to multiple
+  * paired instructions) can run afoul of the "no two writes on the last clause"
+- * constraint, so we check for that here.
++ * constraint, so we check for that here.  This must stay in sync with the
++ * count used by bi_can_schedule(): if an instruction cannot be scheduled in the
++ * last tuple, we need to insert an empty tuple so it is not dropped.
+  *
+- * Exception to the exception: TEXC_DUAL, which writes to multiple sets of
+- * staging registers. Staging registers bypass the usual register write
+- * mechanism so this restriction does not apply.
++ * Exception: TEXC_DUAL writes to multiple sets of staging registers. Staging
++ * registers bypass the usual register write mechanism so this restriction
++ * does not apply.
+  */
+ 
+ static bool
+ bi_must_not_last(bi_instr *ins)
+ {
+-   return (ins->nr_dests >= 2) && (ins->op != BI_OPCODE_TEXC_DUAL);
++   if (ins->op == BI_OPCODE_TEXC_DUAL)
++      return false;
++
++   return ins->nr_dests >= 2 || bi_encoded_write_count(ins) > 1;
+ }
+ 
+ /* Check for a message-passing instruction. +DISCARD.f32 is special-cased; we
+@@ -1172,9 +1202,20 @@ bi_instr_schedulable(bi_context *ctx, bi_instr *instr,
+    unsigned total_writes = tuple->reg.nr_writes;
+    total_writes += bi_write_count(instr, live_after_temp);
+ 
+-   /* Last tuple in a clause can only write a single value */
+-   if (tuple->last && total_writes > 1)
+-      return false;
++   /* Last tuple in a clause can only write a single value. The writes of the
++    * last tuple are encoded in the first instruction's register word, which
++    * cannot encode two different destinations. Liveness-based write elision
++    * (bi_write_count) is not applied by the packer, so also count encoded
++    * destinations here: a write that is dead after the clause is still
++    * encoded and still trips INSTR_INVALID_ENC on Bifrost.
++    */
++   if (tuple->last) {
++      unsigned encoded_writes = bi_encoded_write_count(tuple->add);
++      encoded_writes += bi_encoded_write_count(instr);
++
++      if (encoded_writes > 1 || total_writes > 1)
++         return false;
++   }
+ 
+    /* Register file reads are limited, so count unique */
+ 
+diff --git a/src/panfrost/compiler/bifrost/test/meson.build b/src/panfrost/compiler/bifrost/test/meson.build
+index b29936a9c7de..59d1e1a3ddd6 100644
+--- a/src/panfrost/compiler/bifrost/test/meson.build
++++ b/src/panfrost/compiler/bifrost/test/meson.build
+@@ -14,6 +14,7 @@ test(
+       'test-pack-formats.cpp',
+       'test-packing.cpp',
+       'test-scheduler-predicates.cpp',
++      'test-scheduler.cpp',
+     ),
+     cpp_args : [cpp_msvc_compat_args],
+     gnu_symbol_visibility : 'hidden',
+diff --git a/src/panfrost/compiler/bifrost/test/test-scheduler.cpp b/src/panfrost/compiler/bifrost/test/test-scheduler.cpp
+new file mode 100644
+index 000000000000..ada351497040
+--- /dev/null
++++ b/src/panfrost/compiler/bifrost/test/test-scheduler.cpp
+@@ -0,0 +1,66 @@
++/*
++ * Copyright (C) 2026 Yang Siyuan
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "bi_builder.h"
++#include "bi_test.h"
++#include "compiler.h"
++
++#include <gtest/gtest.h>
++
++class Scheduler : public testing::Test {
++ protected:
++   Scheduler()
++   {
++      mem_ctx = ralloc_context(NULL);
++      b = bit_builder(mem_ctx);
++   }
++
++   ~Scheduler()
++   {
++      ralloc_free(mem_ctx);
++   }
++
++   void *mem_ctx;
++   bi_builder *b;
++};
++
++/* SEG_ADD.i64 writes two registers, so it cannot be in the last tuple of a
++ * clause.  If it is the only instruction left to schedule, the scheduler must
++ * insert an empty tuple and put it in the preceding tuple instead of dropping
++ * it.
++ */
++TEST_F(Scheduler, SegAddI64AloneInLastTuple)
++{
++   bi_context *ctx = b->shader;
++   bi_block *head = bi_entry_block(ctx);
++   bi_block *tail = bit_block(ctx);
++
++   _mesa_pointer_set_init(&tail->dom_frontier, ctx);
++   bi_block_add_successor(head, tail);
++
++   /* Keep r4:r5 live across the edge so DCE cannot remove the SEG_ADD. */
++   bi_builder tb = bi_init_builder(ctx, bi_after_block(tail));
++   bi_store(&tb, 64, bi_register(4), bi_imm_u32(0), bi_zero(), BI_SEG_WLS, 0);
++
++   bi_seg_add_i64_to(b, bi_register(4), bi_register(0), bi_register(1), false,
++                     BI_SEG_WLS);
++
++   bi_schedule(ctx);
++
++   struct util_dynarray emission = UTIL_DYNARRAY_INIT;
++   EXPECT_GT(bi_pack(ctx, &emission), 0);
++   util_dynarray_fini(&emission);
++
++   unsigned seg_add = 0, stores = 0;
++
++   bi_foreach_instr_in_block(head, I)
++      seg_add += I->op == BI_OPCODE_SEG_ADD;
++
++   bi_foreach_instr_in_block(tail, I)
++      stores += I->op == BI_OPCODE_STORE_I64;
++
++   EXPECT_EQ(seg_add, 2);
++   EXPECT_EQ(stores, 1);
++}
+-- 
+GitLab
+
