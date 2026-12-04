@@ -49,6 +49,17 @@ exit 0
 EOF
 chmod +x "${TMP}/bin/pacman-key"
 
+# umount: a path in ${FAKE}/mountinfo (field 5) is a bind mount, as
+# gpudriver's /dev/null over the Vulkan WSI layer on panfrost.
+cat >"${TMP}/bin/umount" <<'EOF'
+#!/bin/bash
+p="${!#}"
+echo "umount $*" >>"${FAKE}/calls"
+awk -v p="$p" '$5 != p' "${FAKE}/mountinfo" >"${FAKE}/mountinfo.new"
+mv "${FAKE}/mountinfo.new" "${FAKE}/mountinfo"
+EOF
+chmod +x "${TMP}/bin/umount"
+
 cat >"${TMP}/bin/pacman" <<'EOF'
 #!/bin/bash
 # Fake pacman: just enough of -Q, -Sy, -Sup, -Suw and -Su for archr-update.
@@ -395,6 +406,19 @@ check "unowned files in the way: kept aside" \
   "$(cat "${TMP}"/moved/*"${TMP}/root/usr/sbin/ldconfig")|$(readlink "${TMP}"/moved/*"${TMP}/root/usr/lib/aarch64-linux-gnu")|$([ -e "${TMP}/root/usr/sbin/ldconfig" ] && echo left || echo gone)" \
   "port|/usr/lib|gone"
 check "unowned files in the way: logged" "$(grep -c 'no package owns it' "${TMP}/log/archr-update.log")" 2
+# A factory reset left the image's db over a newer system: one of the
+# files in the way is under gpudriver's bind mount. It is unmounted, moved,
+# and the install runs again (report 17d69213fcdc stayed on archr 88).
+reset
+mkdir -p "${TMP}/root/usr/sbin" "${TMP}/root/usr/lib"
+echo port >"${TMP}/root/usr/sbin/ldconfig"
+ln -s /usr/lib "${TMP}/root/usr/lib/aarch64-linux-gnu"
+echo "36 25 0:5 /null ${TMP}/root/usr/sbin/ldconfig rw,nosuid - devtmpfs devtmpfs rw" >"${TMP}/mountinfo"
+OUT=$(FAKE_CONFLICT=1 run MOVED_DIR="${TMP}/moved3" MOUNTINFO="${TMP}/mountinfo")
+check "a bind-mounted file in the way: unmounted, moved, installed" \
+  "$(field phase <<<"${OUT}")|$(grep -c "^umount ${TMP}/root/usr/sbin/ldconfig$" "${TMP}/calls")|$(cat "${TMP}"/moved3/*"${TMP}/root/usr/sbin/ldconfig")|$(grep -c 'unmounted ' "${TMP}/log/archr-update.log")" \
+  "done|1|port|1"
+: >"${TMP}/mountinfo"
 reset
 OUT=$(FAKE_CONFLICT_OWNED=1 run MOVED_DIR="${TMP}/moved2")
 # The kernel went first, alone: the failed long transaction leaves it changed.

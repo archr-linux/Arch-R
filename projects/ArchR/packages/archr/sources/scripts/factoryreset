@@ -81,7 +81,11 @@ case "${1}" in
     # /storage/.update is the backing path that the pre-boot bootloader
     # scripts know about; preserve it by the real path (the FHS bridge
     # /var/cache/archr/update points at the same dir).
-    find /storage -mindepth 1 \( ! -regex '^/storage/.update.*' -a ! -regex '^/storage/roms.*' -a ! -regex '^/storage/games-.*' \) -delete 2>/dev/null
+    # /storage/.pacman/db records what the system partition holds, and a
+    # reset leaves that partition as it is: without the db, the next update
+    # seeds the image's old list and every package it installed since then
+    # stops the update as "exists in filesystem" (report 17d69213fcdc).
+    find /storage -mindepth 1 \( ! -regex '^/storage/.update.*' -a ! -regex '^/storage/roms.*' -a ! -regex '^/storage/games-.*' -a ! -regex '^/storage/.pacman/db.*' \) -delete 2>/dev/null
     mkdir /storage/.config/
     sync 2>/dev/null
     systemctl reboot

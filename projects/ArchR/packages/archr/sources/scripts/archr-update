@@ -734,6 +734,13 @@ move_unowned() {
     dest="${MOVED_DIR}/$(date '+%Y%m%d-%H%M%S')"
     while IFS= read -r path; do
         [ -e "${path}" ] || [ -L "${path}" ] || continue
+        # A bind mount on the path (gpudriver masks the Vulkan WSI layer
+        # with /dev/null on panfrost) makes mv fail with "Device or resource
+        # busy": the file under it is what moves. The next boot binds again.
+        while awk -v p="${path}" '$5 == p { f = 1 } END { exit !f }' "${MOUNTINFO:-/proc/self/mountinfo}" 2>/dev/null; do
+            umount "${path}" 2>/dev/null || umount -l "${path}" 2>/dev/null || return 1
+            logf "unmounted ${path} to move it"
+        done
         mkdir -p "${dest}${path%/*}" && mv -f -- "${path}" "${dest}${path}" || return 1
         logf "moved ${path} (no package owns it) to ${dest}${path}"
         moved=0
