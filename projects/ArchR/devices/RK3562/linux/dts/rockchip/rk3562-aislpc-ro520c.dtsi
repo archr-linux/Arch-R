@@ -1129,8 +1129,13 @@
 /*
  * kbase finds its power model by this compatible; without it the GPU is
  * no power actor and power_allocator leaves it unthrottled. Dynamic
- * coefficient as the factory and mainline GPU node (820 pW/(Hz V^2));
- * static part and temperature scaling as Rockchip's G52 2EE (RK3568).
+ * coefficient as the factory and mainline GPU node (820 pW/(Hz V^2)).
+ * The static part and its temperature scaling are the ones Rockchip's BSP
+ * gives the RK3399 (Mali-T860), not the RK3568: the RK3562 factory kernel
+ * has no static term at all. Kept on purpose: on the RG43V Pro (2026-12-04,
+ * 2 x 10 min of glmark2 per value) a static coefficient of 0 gave the same
+ * fps and GPU clock (900 MHz, never cut) but power_allocator then cut the
+ * CPU more (3.2/4.2 against 2.5/3.7) and ran 0.5 C hotter.
  */
 &gpu {
 	power_model {
