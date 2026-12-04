@@ -1,0 +1,92 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# archr-output-scale: Settings › Games › Output resolution (full / half).
+# Half sets the output's scale to 2 for the game: a fullscreen game then
+# draws at half the screen's width and height (a quarter of the pixels) and
+# the display controller enlarges its buffer to the panel (on the RK3562 the
+# VOP2 plane scales it: no GPU work). On the RG43V Pro God of War kept
+# 59.8 fps with the GPU at 530 MHz instead of 900 and 6 °C cooler
+# (2026-12-04). Only screens whose shorter side is 768 or more offer it:
+# half of that still holds a whole PSP frame's height (272) with room, while
+# half of 640x480 or 720x720 would shrink games below their own size.
+#
+#   archr-output-scale systems             the systems whose default is half, one a line;
+#                                          exit 1 (nothing printed) where the screen does not offer it
+#   archr-output-scale apply PLATFORM ROM  the game's setting (output_scale: full, half; per game,
+#                                          then per system, then the default above)
+#   archr-output-scale restore             the output back to scale 1 after the game
+
+. "${OUTPUT_SCALE_PROFILE:-/etc/profile.d/001-functions}"
+
+# Paths and the sway client: the host test points them at stand-ins.
+STATE=${OUTPUT_SCALE_STATE:-/run/archr-output-scale}
+DRM=${OUTPUT_SCALE_DRM:-/sys/class/drm}
+SWAYMSG=${SWAYMSG:-swaymsg}
+HALF_SYSTEMS="psp pspminis"
+
+# The connected panel's shorter side, in pixels (0 without one).
+short_side() {
+  for m in "${DRM}"/card*-*/modes; do
+    [ "$(cat "${m%/modes}/status" 2>/dev/null)" = connected ] || continue
+    head -n1 "${m}" | awk -Fx '{w = $1 + 0; h = $2 + 0; print (w < h ? w : h)}'
+    return
+  done
+  echo 0
+}
+
+supported() {
+  command -v "${SWAYMSG}" >/dev/null 2>&1 || return 1
+  [ "$(short_side)" -ge 768 ]
+}
+
+sway_env() {
+  if [ -z "${SWAYSOCK}" ] || [ ! -S "${SWAYSOCK}" ]; then
+    SWAYSOCK=$(ls "${XDG_RUNTIME_DIR}"/sway-ipc.*.sock 2>/dev/null | head -n1)
+    export SWAYSOCK
+  fi
+  [ -S "${SWAYSOCK}" ]
+}
+
+output_name() {
+  "${SWAYMSG}" -t get_outputs -r 2>/dev/null | grep -m1 '"name"' | cut -d'"' -f4
+}
+
+is_half_default() {
+  for s in ${HALF_SYSTEMS}; do [ "${s}" = "$1" ] && return 0; done
+  return 1
+}
+
+case "$1" in
+  systems)
+    supported || exit 1
+    for s in ${HALF_SYSTEMS}; do echo "${s}"; done
+    ;;
+  apply)
+    supported || exit 0
+    value=$(get_setting output_scale "$2" "$3")
+    if [ -z "${value}" ]; then
+      is_half_default "$2" && value=half || value=full
+    fi
+    [ "${value}" = half ] || exit 0
+    sway_env || exit 0
+    out=$(output_name)
+    [ -n "${out}" ] || exit 0
+    "${SWAYMSG}" output "${out}" scale 2 >/dev/null 2>&1 || exit 0
+    echo "${out}" >"${STATE}"
+    echo "Output resolution: half (${out} scale 2)"
+    ;;
+  restore)
+    [ -f "${STATE}" ] || exit 0
+    out=$(cat "${STATE}")
+    rm -f "${STATE}"
+    sway_env || exit 0
+    "${SWAYMSG}" output "${out}" scale 1 >/dev/null 2>&1
+    ;;
+  *)
+    echo "usage: $0 systems | apply PLATFORM ROM | restore" >&2
+    exit 2
+    ;;
+esac
+exit 0
