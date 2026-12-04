@@ -318,6 +318,8 @@ function quit() {
         restore_ksm
         set_kill set "archr-launcher"
         rm -f "${CURRENT_GAME}"
+        # The launcher comes back at the screen's full size.
+        archr-output-scale restore
         clear_screen
         # Restore CPU governor to user pref (or ondemand fallback). Gameplay
         # switches to the performance governor, so without the fallback the
@@ -1222,6 +1224,16 @@ if [ "${DEVICE_MANGOHUD_SUPPORT}" == "true" ]; then
     fi
     ${VERBOSE} && log $0 "Enabling MangoHud"
   fi
+fi
+
+### Settings › Games › Output resolution: half draws the game at half the
+### screen's size and the display controller enlarges it (archr-output-scale,
+### screens 720 lines or more; quit puts it back). Not with the NPU upscale,
+### which enlarges to the full screen itself (start_ppsspp.sh decides it for
+### the PSP and puts the scale back there).
+archr-output-scale restore
+if [ -z "${NPU_SPEC}" ]; then
+  archr-output-scale apply "${PLATFORM}" "${ROMNAME##*/}" &>>${OUTPUT_LOG}
 fi
 
 ### Where this run's output starts in exec.log and when it started, for an

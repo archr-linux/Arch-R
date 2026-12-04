@@ -2,8 +2,23 @@
 # SPDX-License-Identifier: GPL-2.0
 # Copyright (C) 2023 JELOS (https://github.com/JustEnoughLinuxOS)
 
-PICO_DIR="/storage/roms/pico-8"
-if [ -d "${PICO_DIR}" ] && [ ! -f "${PICO_DIR}/.disable_splore" ]
+# Splore (PICO-8's own cart browser) is a list entry only where the official
+# PICO-8 is installed: start_pico8.sh runs it with -splore, and nothing else
+# can (fake-08 and the others answered "Could not read content file" for the
+# empty entry, and without the binary the entry did nothing). The empty entry
+# made here goes away again when the binary is gone or splore is disabled.
+PICO_DIR="${PICO_DIR:-/storage/roms/pico-8}"
+[ -d "${PICO_DIR}" ] || exit 0
+ENTRY="${PICO_DIR}/Splore.png"
+case "${HW_ARCH:-$(uname -m)}" in
+  aarch64) BIN=pico8_64 ;;
+  *) BIN=pico8_dyn ;;
+esac
+if [ ! -f "${PICO_DIR}/.disable_splore" ] &&
+   { [ -f "${PICO_DIR}/${BIN}" ] || [ -f "${PICO_DIR}/${HW_ARCH:-$(uname -m)}/${BIN}" ]; }
 then
-  touch "${PICO_DIR}/Splore.png"
+  [ -e "${ENTRY}" ] || touch "${ENTRY}"
+elif [ -f "${ENTRY}" ] && [ ! -s "${ENTRY}" ]; then
+  # Only the empty entry made above; a real cart with this name stays.
+  rm -f "${ENTRY}"
 fi

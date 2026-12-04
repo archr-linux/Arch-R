@@ -306,6 +306,9 @@ if command -v npu-upscale >/dev/null 2>&1 && npu-upscale supported; then
 fi
 
 if [ -n "${NPU_SPEC}" ]; then
+	#The NPU enlarges to the full screen: no half output resolution
+	#(archr-output-scale, set by runemu.sh) under it.
+	archr-output-scale restore 2>/dev/null
 	${EMUPERF} npu-upscale exec "${NPU_SPEC}" -- ppsspp --pause-menu-exit "${ARG}"
 	npu-upscale ppsspp-ini restore "${INI}"
 	npu-upscale down
