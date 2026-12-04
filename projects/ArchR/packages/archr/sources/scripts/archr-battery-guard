@@ -4,7 +4,9 @@
 #
 # Watches the battery (Configurações › Sistema › Energia):
 #   power.battery.low=10       percent: a warning on screen (archr-osd), once
-#                              per discharge; 0 turns it off
+#                              per discharge; with a game that saves no
+#                              state, its own warning here and at half
+#                              of it; 0 turns them off
 #   power.battery.critical=3   percent: a countdown on screen, then the game
 #                              is saved and closed (archr-game-save-exit
 #                              battery) and the device powers off; 0 off
@@ -179,7 +181,7 @@ power_off() {
   return 1
 }
 
-WARNED=0
+WARNED=0 NOSAVE_WARNED=0
 BELOW=0 LOWREADS=""
 CUT=0 READS=""
 ROUND=0
@@ -187,7 +189,7 @@ while :; do
   LEVEL=$(level)
   if charging; then
     # The next discharge warns again.
-    WARNED=0
+    WARNED=0 NOSAVE_WARNED=0
     BELOW=0 LOWREADS=""
     CUT=0 READS=""
   else
@@ -197,11 +199,25 @@ while :; do
     # The warning, with the voltage low too; at the critical level the
     # countdown says it all (and the game's picture, taken before it, must
     # not hold this warning).
+    # A game that saves no state (a port, a core without states) loses
+    # what was not saved in-game at the power off: its own warning, at the
+    # low level and again at half of it (issue 73), even after the plain
+    # one was shown in the menu.
     if [ -n "${VOLT}" ] && [ "${VOLT}" -lt $(($(design_min) + SOFT_MARGIN)) ] &&
        [[ "${LEVEL}" =~ ^[0-9]+$ ]] && [ "${LOW}" -gt 0 ] && [ "${LEVEL}" -le "${LOW}" ] &&
-       [ "${WARNED}" = 0 ] && { [ "${CRITICAL}" -eq 0 ] || [ "${LEVEL}" -gt "${CRITICAL}" ]; }; then
-      ${OSD} send battery-low "${LEVEL}" 2>/dev/null
-      WARNED=1
+       { [ "${CRITICAL}" -eq 0 ] || [ "${LEVEL}" -gt "${CRITICAL}" ]; }; then
+      if [ "${NOSAVE_WARNED}" -lt 2 ] && game_running && { "${SAVE_EXIT}" --can-save; [ $? = 3 ]; }; then
+        if [ "${NOSAVE_WARNED}" = 0 ] || [ "${LEVEL}" -le $((LOW / 2)) ]; then
+          ${OSD} send battery-low "${LEVEL}" nosave 2>/dev/null
+          NOSAVE_WARNED=$((NOSAVE_WARNED + 1))
+          # Already at half: the second one would only repeat it.
+          [ "${LEVEL}" -le $((LOW / 2)) ] && NOSAVE_WARNED=2
+          WARNED=1
+        fi
+      elif [ "${WARNED}" = 0 ]; then
+        ${OSD} send battery-low "${LEVEL}" 2>/dev/null
+        WARNED=1
+      fi
     fi
     MODE=""
     if [ "${CRITICAL}" -eq 0 ]; then

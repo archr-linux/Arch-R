@@ -17,6 +17,10 @@
 #       work (no temporary file). The switcher's unit (archr-save-exit)
 #       takes 1 and 3 as success: no error report for a tap with no game,
 #       or for an emulator that saves no state.
+#   archr-game-save-exit --can-save
+#       0 when the running game keeps its progress through a power off,
+#       3 when it saves no state (the battery guard warns earlier), 1 when
+#       no game runs.
 #   archr-game-save-exit --forget ROM
 #       runemu.sh, as a game starts: its old record goes (the state no longer
 #       holds the latest progress), and so does the "last game" mark.
@@ -141,7 +145,47 @@ refuse() {
   exit 3
 }
 
+# How the running emulator saves (METHOD: exit, key, close or none), and
+# the state RetroArch writes on the way out (STATE_FILE).
+save_method() {
+  METHOD=none
+  STATE_FILE=""
+  case "${EMULATOR}" in
+    retroarch)
+      if grep -qx 'savestate = "true"' "${CORES_DIR}/${CORE}_libretro.info" 2>/dev/null &&
+         grep -qx 'savestate_auto_save = "true"' "${RETROARCH_RUN_CFG}" 2>/dev/null &&
+         ! grep -qxE 'cheevos_hardcore_mode_enable = "(true|1)"' "${RETROARCH_RUN_CFG}" 2>/dev/null; then
+        METHOD="exit"
+        STATE_FILE="${STATES_DIR}/${PLATFORM}/${STEM}.state.auto"
+      fi
+      ;;
+    mupen64plus) METHOD=key ;;
+    duckstation)
+      grep -qE '^SaveStateOnExit *= *true' "${DUCK_CFG}" 2>/dev/null && METHOD="exit"
+      ;;
+    gmu) [ "${REASON}" = switch ] && METHOD=close ;;
+  esac
+}
+
 case "$1" in
+  --can-save)
+    # The battery guard, before its warning: 0 when the running game would
+    # keep its progress through a power off (a state saved on the way out,
+    # or a music player with nothing to keep), 3 when it would lose what
+    # was not saved in-game, 1 when no game runs.
+    REASON=battery ROM="" PID="" PLATFORM="" EMULATOR="" CORE=""
+    if [ -r "${CURRENT_GAME}" ]; then
+      { IFS= read -r ROM; IFS= read -r PID; IFS= read -r PLATFORM; IFS= read -r EMULATOR; IFS= read -r CORE; } <"${CURRENT_GAME}"
+    fi
+    if [ -z "${ROM}" ] || [[ ! "${PID}" =~ ^[0-9]+$ ]] || ! alive "${PID}"; then
+      exit 1
+    fi
+    STEM="${ROM##*/}"
+    STEM="${STEM%.*}"
+    save_method
+    [ "${METHOD}" != none ] || [ "${EMULATOR}" = gmu ] && exit 0
+    exit 3
+    ;;
   --forget)
     [ -n "$2" ] || exit 2
     forget "$2"
@@ -149,7 +193,7 @@ case "$1" in
     ;;
   switch|battery|suspend) REASON="$1" ;;
   *)
-    echo "usage: archr-game-save-exit switch|battery|suspend | --forget ROM" >&2
+    echo "usage: archr-game-save-exit switch|battery|suspend | --can-save | --forget ROM" >&2
     exit 2
     ;;
 esac
@@ -189,23 +233,7 @@ trap 'rm -f "${SAVING}" "${MARK}"' EXIT
 # How this emulator saves, and whether it can now.
 STEM="${ROM##*/}"
 STEM="${STEM%.*}"
-METHOD=none
-STATE_FILE=""
-case "${EMULATOR}" in
-  retroarch)
-    if grep -qx 'savestate = "true"' "${CORES_DIR}/${CORE}_libretro.info" 2>/dev/null &&
-       grep -qx 'savestate_auto_save = "true"' "${RETROARCH_RUN_CFG}" 2>/dev/null &&
-       ! grep -qxE 'cheevos_hardcore_mode_enable = "(true|1)"' "${RETROARCH_RUN_CFG}" 2>/dev/null; then
-      METHOD="exit"
-      STATE_FILE="${STATES_DIR}/${PLATFORM}/${STEM}.state.auto"
-    fi
-    ;;
-  mupen64plus) METHOD=key ;;
-  duckstation)
-    grep -qE '^SaveStateOnExit *= *true' "${DUCK_CFG}" 2>/dev/null && METHOD="exit"
-    ;;
-  gmu) [ "${REASON}" = switch ] && METHOD=close ;;
-esac
+save_method
 [ "${REASON}" = switch ] && [ "${METHOD}" = none ] && refuse
 
 # The screen as the player left it, for the switcher and the power on;
