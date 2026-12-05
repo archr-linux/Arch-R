@@ -43,6 +43,54 @@ performance
 # the joined command line, so a ROM path, controller string or nickname
 # cannot change another field. Netplay values may also be --flag=value.
 # --nick takes exactly one argument: quote multiword names.
+#
+# Some other frontends put the flags first, with -P/-C/-E values as their own
+# words and the game last: -P nes -C nestopia -E retroarch <rom> (report
+# bf08d4b8). Such a line is put in the order above first; a line that starts
+# with the game is used as it is.
+function legacy_args() { # ARGS... -> NORMARGS (game first)
+  local args=("$@") n=$# i a nx romi=-1 last=-1
+  NORMARGS=()
+  # The game: the first word that is a file or folder, else the last bare
+  # word that is not a flag's value.
+  for ((i = 0; i < n; i++)); do
+    a=${args[i]}
+    nx=${args[i+1]-}
+    case "${a}" in
+      -P|-C|-E|--connect|--port|--nick|--netplaymode|--mitm-session|-state_slot|-autosave|-state_file)
+        if [ $((i + 1)) -lt ${n} ] && [ "${nx#-}" = "${nx}" ] && [ ! -e "${nx}" ]; then
+          i=$((i + 1))
+        fi ;;
+      -*) ;;
+      *)
+        if [ -e "${a}" ] && [ ${romi} -lt 0 ]; then romi=${i}; fi
+        last=${i} ;;
+    esac
+  done
+  [ ${romi} -ge 0 ] || romi=${last}
+  [ ${romi} -ge 0 ] && NORMARGS=("${args[romi]}") || NORMARGS=("")
+  for ((i = 0; i < n; i++)); do
+    [ ${i} -eq ${romi} ] && continue
+    a=${args[i]}
+    nx=${args[i+1]-}
+    case "${a}" in
+      -P|-C|-E)
+        if [ $((i + 1)) -lt ${n} ] && [ $((i + 1)) -ne ${romi} ] && [ "${nx#-}" = "${nx}" ]; then
+          case "${a}" in
+            -P) NORMARGS+=("-P${nx}") ;;
+            -C) NORMARGS+=("--core=${nx}") ;;
+            -E) NORMARGS+=("--emulator=${nx}") ;;
+          esac
+          i=$((i + 1))
+        fi ;;
+      *) NORMARGS+=("${a}") ;;
+    esac
+  done
+}
+if [ "${1#-}" != "${1}" ]; then
+  legacy_args "$@"
+  set -- "${NORMARGS[@]}"
+fi
 ROMNAME="$1"
 PLATFORM=""
 CORE=""
