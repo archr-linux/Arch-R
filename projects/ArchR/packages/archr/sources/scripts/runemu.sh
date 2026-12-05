@@ -874,6 +874,9 @@ bluetooth disable
 # what archr-game-save-exit needs to save it: system, emulator and core.
 mkdir -p "${CURRENT_GAME%/*}" &&
   printf '%s\n%s\n%s\n%s\n%s\n' "${ROMNAME}" "$$" "${PLATFORM}" "${EMULATOR}" "${CORE}" >"${CURRENT_GAME}"
+# The exit shortcut's mark (input_sense) from an earlier run never counts.
+EXIT_SHORTCUT="/run/archr/exit-shortcut"
+rm -f "${EXIT_SHORTCUT}"
 # The game's state from an earlier "save and exit" stops being the latest
 # progress now (a launch from it got its path already).
 /usr/bin/archr-game-save-exit --forget "${ROMNAME}" 2>/dev/null
@@ -1291,6 +1294,14 @@ else
 fi
 
 [ -n "${MEMORY_GUARD}" ] && kill "${MEMORY_GUARD}" 2>/dev/null
+### The exit shortcut (Select + Start, input_sense) closed the game: the
+### player asked for it, so a port's script or an emulator ended by a
+### signal is no error for the launcher ("ended with an error (1)").
+if [ "${ret_error}" != 0 ] && [ "$(cat "${EXIT_SHORTCUT}" 2>/dev/null)" = "$$" ]; then
+  ${VERBOSE} && log $0 "Closed by the exit shortcut (exit ${ret_error})"
+  ret_error=0
+fi
+rm -f "${EXIT_SHORTCUT}"
 [ -n "${NPU_SPEC}" ] && npu-upscale down
 # After the pause (a game that ends at once), and in the background: Wi-Fi
 # coming back must not hold the menu.

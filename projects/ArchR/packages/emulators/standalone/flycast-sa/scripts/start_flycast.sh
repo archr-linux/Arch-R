@@ -99,8 +99,13 @@ fi
                 sed -i '/^pvr.AutoSkipFrame =/c\pvr.AutoSkipFrame = 1' "${CONF_DIR}/${FLYCAST_INI}"
         elif [ "$ASKIP" = "max" ]; then
                 sed -i '/^pvr.AutoSkipFrame =/c\pvr.AutoSkipFrame = 2' "${CONF_DIR}/${FLYCAST_INI}"
-	else
+	elif [ -n "$ASKIP" ]; then
 		sed -i '/^pvr.AutoSkipFrame =/c\pvr.AutoSkipFrame = 0' "${CONF_DIR}/${FLYCAST_INI}"
+	else
+		# Nothing chosen: the device default shipped in /usr/config (2 on the
+		# RK3326: Soulcalibur at 1296 MHz keeps 52+ fps instead of 40).
+		DEFSKIP=$(sed -n 's/^pvr.AutoSkipFrame = //p' "${SOURCE_DIR}/${FLYCAST_INI}")
+		sed -i "/^pvr.AutoSkipFrame =/c\\pvr.AutoSkipFrame = ${DEFSKIP:-0}" "${CONF_DIR}/${FLYCAST_INI}"
         fi
 
   #Internal Resolution

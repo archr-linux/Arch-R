@@ -417,6 +417,9 @@ report_key() {
 execute_kill() {
   if [ -e "/tmp/.process-kill-data" ]; then
     TO_KILL="$(cat /tmp/.process-kill-data)"
+    # Whose run this ends (runemu.sh's PID, the current game's 2nd line):
+    # runemu.sh then counts the exit as the player's, not as an error.
+    sed -n 2p /run/archr/current-game >/run/archr/exit-shortcut 2>/dev/null
     if [ "${TO_KILL}" = "@port" ]; then
       # A port: its script and what it started (runemu.sh marks the run).
       ${DEBUG} && log $0 "Execute: archr-port-stop"

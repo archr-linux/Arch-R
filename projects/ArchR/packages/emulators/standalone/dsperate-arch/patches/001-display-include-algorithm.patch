@@ -1,0 +1,15 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] display.h: include <algorithm> for std::max
+
+GCC 14 no longer brings it in through the other headers.
+---
+--- a/src/frontend/sdl/display.h	2026-12-04 18:24:51.796002268 -0300
++++ b/src/frontend/sdl/display.h	2026-12-04 18:24:51.809442458 -0300
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // DSperate - Nintendo DS emulator. Copyright (C) 2026 DSperate contributors.
+ #pragma once
++#include <algorithm>
+ #include "frontend/sdl/gpu_present.h"
+ #include "frontend/sdl/video/presenter.h"
+ #include "core/gpu/gpu.h"

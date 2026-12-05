@@ -3,12 +3,18 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="7"
+PKG_REV="8"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
 PKG_LONGDESC="Emulation metapackage."
 PKG_TOOLCHAIN="manual"
+
+# A new emulator reaches consoles that update (no image rewrite) only as a
+# dependency of this package.
+case "${DEVICE}" in
+  RK3326|RK3562) PKG_PACMAN_DEPENDS="dsperate-arch" ;;
+esac
 
 PKG_EMUS="amiberry flycast-sa gzdoom-arch hatarisa hypseus-singe moonlight mupen64plus-arch openbor pico-8 ppsspp-arch touchhle-sa vice-sa wine"
 EMUS_32BIT=""
@@ -42,7 +48,7 @@ case "${DEVICE}" in
   RK3326|RK3562)
     [ "${ENABLE_32BIT}" == "true" ] && EMUS_32BIT="box86 desmume-lr gpsp-lr pcsx_rearmed-lr"
     PKG_DEPENDS_TARGET+=" common-shaders glsl-shaders"
-    PKG_EMUS+=" box64 drastic-arch mednafen melonds-sa portmaster scummvmsa yabasanshiro-arch duckstation-sa"
+    PKG_EMUS+=" box64 drastic-arch dsperate-arch mednafen melonds-sa portmaster scummvmsa yabasanshiro-arch duckstation-sa"
     LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr"
     PKG_RETROARCH+=" retropie-shaders"
     ;;
@@ -334,7 +340,14 @@ EOF
 
   ### Sega Dreamcast
   case ${DEVICE} in
-    H700|RK3326|RK3562|RK3399|RK3566|RK3588)
+    RK3326)
+      # flycast-sa keeps full speed where the libretro cores drop to 86-95%
+      # (Soulcalibur at 1296 MHz, 2026-12-04).
+      add_emu_core dreamcast flycast flycast-sa true
+      add_emu_core dreamcast retroarch flycast2021 false
+      add_emu_core dreamcast retroarch flycast false
+      ;;
+    H700|RK3562|RK3399|RK3566|RK3588)
       add_emu_core dreamcast retroarch flycast2021 true
       add_emu_core dreamcast retroarch flycast false
       add_emu_core dreamcast flycast flycast-sa false
@@ -855,7 +868,22 @@ EOF
   ### Nintendo DS
   case ${DEVICE} in
     H700|RK3326|RK3562)
-      add_emu_core nds drastic drastic-arch true
+      # DSperate first on the RK3562 (same speed as DraStic, more features).
+      # On the RK3326 DraStic stays first (NSMB 60 fps vs 51) and DSperate is
+      # a choice per game (Mario Kart DS 59.5 fps vs 44.5).
+      case ${DEVICE} in
+        RK3562)
+          add_emu_core nds dsperate dsperate-arch true
+          add_emu_core nds drastic drastic-arch false
+          ;;
+        RK3326)
+          add_emu_core nds drastic drastic-arch true
+          add_emu_core nds dsperate dsperate-arch false
+          ;;
+        *)
+          add_emu_core nds drastic drastic-arch true
+          ;;
+      esac
       add_emu_core nds melonds melonds-sa false
       add_emu_core nds retroarch melonds false
       add_emu_core nds retroarch melondsds false
