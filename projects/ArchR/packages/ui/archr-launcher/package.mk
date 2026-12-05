@@ -2,8 +2,8 @@
 # Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
 
 PKG_NAME="archr-launcher"
-PKG_VERSION="f898862d8800d4e2310f33ba1c583affd8b61203"
-PKG_SHA256="e7e54470ab0126a287b5fde4779301137ada75357cc0676f968b95a64fd2b812"
+PKG_VERSION="424e272f7b491f1518f94bbbcbac1c5366fc369f"
+PKG_SHA256="269fca2ca54371848dafda175dd53d76e461a6615f451b625356a39272313e71"
 PKG_ARCH="aarch64"
 # Bundled fonts retain their separate OFL licenses.
 PKG_LICENSE="GPL-2.0-or-later"
