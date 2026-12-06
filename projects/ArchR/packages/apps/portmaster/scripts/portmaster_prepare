@@ -58,10 +58,34 @@ if [ -d /storage/roms/ports/PortMaster ]; then
     done
 fi
 
+# PortMaster updates itself when online. One that is older than the
+# bundled release (offline, or never opened since) gets it, unpacked over
+# it as PortMaster's own updater does: the ports, the runtimes (libs) and
+# the settings stay. Releases are named by date ("2026.11.17-0700"), so
+# they compare as text. Before 2026.11.17 a language other than English
+# left ports and the terminal with no locale at all.
+if [ -s /storage/roms/ports/PortMaster/version ]; then
+    BUNDLED="$(unzip -p /usr/config/PortMaster/release/PortMaster.zip PortMaster/version 2>/dev/null | tr -d '\r\n')"
+    INSTALLED="$(tr -d '\r\n\000' </storage/roms/ports/PortMaster/version)"
+    if [ -n "${BUNDLED}" ] && [[ "${INSTALLED}" < "${BUNDLED}" ]]; then
+        unzip -o -q /usr/config/PortMaster/release/PortMaster.zip -d /storage/roms/ports/ 2>/dev/null &&
+            chmod +x /storage/roms/ports/PortMaster/PortMaster.sh
+    fi
+    unset BUNDLED INSTALLED
+fi
+
 # PortMaster knows the AISLPC handhelds only by screen size (the RG43V PRO
 # came out as "trimui-brick", with no analog sticks): name them. Again after
-# every PortMaster update, which replaces its pylibs.
+# every PortMaster update, which replaces its pylibs. (Up to 2026.06; from
+# 2026.11.17 on the device comes from device_info.txt, see the next one.)
 /usr/bin/archr-portmaster-devices >/dev/null 2>&1 || :
+
+# device_info.txt counts the analog sticks on the wrong ADC channels of
+# the RK3562 handhelds: the joypad's own axes correct its answer.
+/usr/bin/archr-portmaster-sticks >/dev/null 2>&1 || :
+
+# PortMaster's language as a locale the system has (see the script).
+/usr/bin/archr-portmaster-locale >/dev/null 2>&1 || :
 
 # Ports source PortMaster's tasksetter (it pins a port to the fastest cores
 # and is a no-op on a single cluster); without it they print "tasksetter:
