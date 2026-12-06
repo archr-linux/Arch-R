@@ -18,6 +18,7 @@
       <file>rk3326-powkiddy-rgb10x</file>
       <file>rk3326-magicx-xu-mini-m</file>
       <file>rk3326-odroid-go2</file>
+      <file>rk3326-batlexp-g350</file>
     </clone>
   </RK3326>
   <RK3562 dtb_prefix="rockchip">
