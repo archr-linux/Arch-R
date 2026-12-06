@@ -3,7 +3,7 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="9"
+PKG_REV="10"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
@@ -777,13 +777,15 @@ EOF
   add_es_system snesmsu1
 
   ### Microsoft MSX
-  add_emu_core msx retroarch bluemsx true
-  add_emu_core msx retroarch fmsx false
+  # fMSX runs on the C-BIOS from archr-bios-livres; blueMSX needs its
+  # Machines/ folder, which the image does not ship (no game started).
+  add_emu_core msx retroarch fmsx true
+  add_emu_core msx retroarch bluemsx false
   add_es_system msx
 
   ### Microsoft MSX 2
-  add_emu_core msx2 retroarch bluemsx true
-  add_emu_core msx2 retroarch fmsx false
+  add_emu_core msx2 retroarch fmsx true
+  add_emu_core msx2 retroarch bluemsx false
   add_es_system msx2
 
   ### Sega Naomi

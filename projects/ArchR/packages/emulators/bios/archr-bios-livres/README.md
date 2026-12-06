@@ -31,9 +31,10 @@ tela do cartão de memória. O pcsx_rearmed não precisa dela (tem HLE própria)
 Roda cartuchos; não tem BASIC nem disco. O fMSX lê `MSX.ROM`, `MSX2.ROM` +
 `MSX2EXT.ROM` e `MSX2P.ROM` + `MSX2PEXT.ROM`; o instalador copia a C-BIOS com
 esses nomes só quando o arquivo não existe, então a BIOS do console, se o
-usuário a copiar depois, substitui a livre. O blueMSX desta imagem procura
-máquinas em `Machines/` e não escolhe a C-BIOS sozinho: a tela orienta usar o
-fMSX.
+usuário a copiar depois, substitui a livre. O fMSX é o núcleo padrão do MSX e
+do MSX2 desde o emulators 10: abre cartuchos mesmo sem BIOS em `roms/bios`.
+O blueMSX (escolha) procura máquinas em `Machines/`, que a imagem não traz, e
+sem elas não abre jogo nenhum.
 
 ## Fora do pacote
 
