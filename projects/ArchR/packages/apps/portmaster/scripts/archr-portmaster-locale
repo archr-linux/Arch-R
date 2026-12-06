@@ -1,0 +1,58 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+
+# PortMaster's language becomes LANG for it and for everything it starts
+# (ports, the terminal). Two ways that broke ("foot: invalid locale,
+# falling back to en_US.UTF-8"):
+#   - PortMaster before 2026.11.17, and some ports, set the bare name
+#     ("pt_BR"), with no codeset: glibc found no such locale. Every
+#     generated UTF-8 locale also answers to its bare name (a link).
+#   - a language the system never generated (Portuguese in PortMaster on
+#     a console in English): it is generated now, in the background (about
+#     45 s on the RK3326), so the next start has it.
+# Run by portmaster_prepare before every start.
+#
+#   archr-portmaster-locale [PortMaster folder]
+
+PM="${1:-/storage/roms/ports/PortMaster}"
+LOCDIR=/storage/.config/locale
+
+link_bare_names() {
+    local dir name
+    for dir in "${LOCDIR}"/*.UTF-8; do
+        [ -e "${dir}/LC_NAME" ] || continue
+        name="${dir##*/}"
+        name="${name%.UTF-8}"
+        [ -e "${LOCDIR}/${name}" ] || [ -L "${LOCDIR}/${name}" ] ||
+            ln -s "${name}.UTF-8" "${LOCDIR}/${name}"
+    done
+}
+
+link_bare_names
+
+# PortMaster's chosen language (config.json "language"), as xx_YY.
+want="$(sed -n 's/.*"language"[[:space:]]*:[[:space:]]*"\([A-Za-z]\{2,3\}_[A-Za-z]\{2\}\)[^"]*".*/\1/p' \
+    "${PM}/config/config.json" 2>/dev/null | head -n1)"
+[ -n "${want}" ] || exit 0
+[ -e "${LOCDIR}/${want}.UTF-8/LC_NAME" ] && exit 0
+[ -f "/usr/share/i18n/locales/${want}" ] || exit 0
+command -v localedef >/dev/null 2>&1 || exit 0
+
+# One generation at a time; into a temporary folder, moved in when whole.
+mkdir -p "${LOCDIR}"
+(
+    exec 9>"${LOCDIR}/.archr-portmaster-locale.lock"
+    flock -n 9 || exit 0
+    tmp="${LOCDIR}/.${want}.UTF-8.tmp"
+    rm -rf "${tmp:?}"
+    if I18NPATH=/usr/share/i18n nice -n 19 localedef -i "${want}" -c -f UTF-8 "${tmp}" >/dev/null 2>&1 &&
+        [ -e "${tmp}/LC_NAME" ]; then
+        rm -rf "${LOCDIR:?}/${want}.UTF-8"
+        mv "${tmp}" "${LOCDIR}/${want}.UTF-8"
+        link_bare_names
+    else
+        rm -rf "${tmp:?}"
+    fi
+) </dev/null >/dev/null 2>&1 &
+exit 0

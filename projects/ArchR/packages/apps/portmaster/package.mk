@@ -2,8 +2,8 @@
 # Copyright (C) 2024-present ArchR (https://github.com/archr-linux/Arch-R)
 
 PKG_NAME="portmaster"
-PKG_VERSION="2026.04.01-1426"
-PKG_REV="18"
+PKG_VERSION="2026.11.17-0700"
+PKG_REV="19"
 PKG_ARCH="arm aarch64"
 PKG_LICENSE="MIT"
 PKG_SITE="https://github.com/PortsMaster/PortMaster-GUI"

@@ -1,0 +1,61 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+
+# Since 2026.11.17 PortMaster takes the device from its device_info.txt,
+# which counts the analog sticks from ADC channels 0 and 1. The RK3562
+# handhelds (RG43V PRO, RG52 MINI) wire their sticks to channels 2, 3, 5
+# and 6, and came out with one stick: ports that need two were hidden.
+# The joypad tells: X/Y are one stick, RX/RY the second. When it has more
+# than PortMaster's cached answer (device_info_*.env, read by PortMaster,
+# harbourmaster and the ports), the cache is corrected. Run by
+# portmaster_prepare before every start; a right answer is left alone.
+#
+#   archr-portmaster-sticks [PortMaster folder]
+
+PM="${1:-/storage/roms/ports/PortMaster}"
+[ -f "${PM}/device_info.txt" ] || exit 0
+
+# The joypad's sticks: real (not virtual) input devices with absolute
+# axes, no touchscreen or pointer (properties 0xb).
+sticks=0
+for input in /sys/class/input/input*; do
+    case "$(readlink -f "${input}/device" 2>/dev/null)" in
+        */devices/virtual/* | "") continue ;;
+    esac
+    abs="$(cat "${input}/capabilities/abs" 2>/dev/null)"
+    case "${abs}" in "" | 0 | *" "*) continue ;; esac
+    props="$(cat "${input}/properties" 2>/dev/null)"
+    [ $((0x${props:-0} & 0xb)) -ne 0 ] && continue
+    axes=$((0x${abs}))
+    found=0
+    [ $((axes & 0x3)) -eq 3 ] && found=1
+    [ $((axes & 0x18)) -eq 24 ] && [ "${found}" = 1 ] && found=2
+    [ "${found}" -gt "${sticks}" ] && sticks="${found}"
+done
+[ "${sticks}" -gt 0 ] || exit 0
+
+# Make the cache when there is none yet (sourcing reads it when it is
+# current, and probes otherwise).
+if ! ls "${PM}"/device_info_*.env >/dev/null 2>&1; then
+    (cd "${PM}" && controlfolder="${PM}" NO_SDL_RESOLUTION=1 bash ./device_info.txt >/dev/null 2>&1)
+fi
+
+for env in "${PM}"/device_info_*.env; do
+    [ -f "${env}" ] || continue
+    cached="$(sed -n 's/^ANALOG_STICKS="\{0,1\}\([0-9]\)"\{0,1\}$/\1/p' "${env}" | head -n1)"
+    [ -n "${cached}" ] || continue
+    [ "${sticks}" -gt "${cached}" ] || continue
+    caps="$(sed -n 's/^DEVICE_CAPABILITIES="\(.*\)"$/\1/p' "${env}" | head -n1)"
+    n=0
+    while [ "${n}" -le "${sticks}" ]; do
+        case " ${caps} " in *" analog_${n} "*) ;; *) caps="${caps} analog_${n}" ;; esac
+        n=$((n + 1))
+    done
+    caps="$(printf '%s\n' ${caps} | sort -u | tr '\n' ' ' | sed 's/ $//')"
+    tmp="${env}.archr-tmp"
+    sed -e "s/^ANALOG_STICKS=.*/ANALOG_STICKS=\"${sticks}\"/" \
+        -e "s/^DEVICE_CAPABILITIES=.*/DEVICE_CAPABILITIES=\"${caps}\"/" "${env}" >"${tmp}" &&
+        mv -f "${tmp}" "${env}"
+done
+exit 0
