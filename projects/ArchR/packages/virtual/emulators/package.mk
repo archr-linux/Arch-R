@@ -3,7 +3,7 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="8"
+PKG_REV="9"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
@@ -13,7 +13,7 @@ PKG_TOOLCHAIN="manual"
 # A new emulator reaches consoles that update (no image rewrite) only as a
 # dependency of this package.
 case "${DEVICE}" in
-  RK3326|RK3562) PKG_PACMAN_DEPENDS="dsperate-arch" ;;
+  RK3326|RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr" ;;
 esac
 
 PKG_EMUS="amiberry flycast-sa gzdoom-arch hatarisa hypseus-singe moonlight mupen64plus-arch openbor pico-8 ppsspp-arch touchhle-sa vice-sa wine"
@@ -21,7 +21,7 @@ EMUS_32BIT=""
 
 PKG_RETROARCH="core-info libretro-database retroarch retroarch-assets retroarch-joypads retroarch-overlays slang-shaders"
 
-LIBRETRO_CORES="81-lr a5200-lr arduous-lr atari800-lr b2-lr beetle-gba-lr beetle-lynx-lr beetle-ngp-lr beetle-pce-lr beetle-pce-fast-lr    \
+LIBRETRO_CORES="81-lr a5200-lr armgba-lr arqgba-lr arduous-lr atari800-lr b2-lr beetle-gba-lr beetle-lynx-lr beetle-ngp-lr beetle-pce-lr beetle-pce-fast-lr    \
                 beetle-pcfx-lr bsnes-mercury-accuracy-lr bsnes-mercury-balanced-lr bsnes-mercury-performance-lr beetle-supafaust-lr  \
                 beetle-supergrafx-lr beetle-vb-lr beetle-wswan-lr bluemsx-lr cap32-lr crocods-lr daphne-lr doublecherrygb-lr         \
                 dosbox-core-lr dosbox-pure-lr easyrpg-lr emuscv-lr fake08-lr fbalpha2012-lr                                          \
@@ -427,6 +427,8 @@ EOF
   add_emu_core gb retroarch gearboy false
   add_emu_core gb retroarch tgbdual false
   add_emu_core gb retroarch mgba false
+  add_emu_core gb retroarch arq_gba false
+  add_emu_core gb retroarch armgba false
   add_emu_core gb retroarch vbam false
   add_emu_core gb retroarch DoubleCherryGB false
   add_emu_core gb retroarch skyemu false
@@ -449,6 +451,8 @@ EOF
   add_emu_core gbh retroarch gearboy false
   add_emu_core gbh retroarch tgbdual false
   add_emu_core gbh retroarch mgba false
+  add_emu_core gbh retroarch arq_gba false
+  add_emu_core gbh retroarch armgba false
   add_emu_core gbh retroarch vbam false
   add_emu_core gbh retroarch DoubleCherryGB false
   add_emu_core gbh retroarch skyemu false
@@ -477,6 +481,8 @@ EOF
       add_emu_core gba retroarch mgba true
       ;;
   esac
+  add_emu_core gba retroarch arq_gba false
+  add_emu_core gba retroarch armgba false
   add_emu_core gba retroarch vbam false
   add_emu_core gba retroarch vba_next false
   add_emu_core gba retroarch beetle_gba false
@@ -507,6 +513,8 @@ EOF
 
   ### Nintendo GameBoy Advance Hacks
   add_emu_core gbah retroarch mgba true
+  add_emu_core gbah retroarch arq_gba false
+  add_emu_core gbah retroarch armgba false
   add_emu_core gbah retroarch vbam false
   add_emu_core gbah retroarch vba_next false
   add_emu_core gbah retroarch beetle_gba false
@@ -555,6 +563,8 @@ EOF
   add_emu_core gbc retroarch gearboy false
   add_emu_core gbc retroarch tgbdual false
   add_emu_core gbc retroarch mgba false
+  add_emu_core gbc retroarch arq_gba false
+  add_emu_core gbc retroarch armgba false
   add_emu_core gbc retroarch vbam false
   add_emu_core gbc retroarch DoubleCherryGB false
   add_emu_core gbc retroarch skyemu false
@@ -576,6 +586,8 @@ EOF
   add_emu_core gbch retroarch gearboy false
   add_emu_core gbch retroarch tgbdual false
   add_emu_core gbch retroarch mgba false
+  add_emu_core gbch retroarch arq_gba false
+  add_emu_core gbch retroarch armgba false
   add_emu_core gbch retroarch vbam false
   add_emu_core gbch retroarch DoubleCherryGB false
   add_emu_core gbch retroarch skyemu false
