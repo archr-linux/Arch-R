@@ -10,6 +10,9 @@
 #   power.battery.critical=3   percent: a countdown on screen, then the game
 #                              is saved and closed (archr-game-save-exit
 #                              battery) and the device powers off; 0 off
+#   power.battery.low_led=0    1: the LED blinks (archr-leds alert) from the
+#                              warning until a charger comes in or the
+#                              level is over power.battery.low again
 # The design minimum is the pack's empty point at rest (3.574 V OCV at 0%
 # on these packs, read as 3.5 V; outside 3.3-3.5 V or missing, 3.4 V), and
 # a pack at 30-50% sags under it under load (Wi-Fi, CPU). So the guard
@@ -46,6 +49,7 @@
 : "${LEARN:=/usr/bin/archr-battery-learn}"
 : "${GRIM:=grim}"
 : "${OSD:=archr-osd}"
+: "${LEDS:=/usr/bin/archr-leds}"
 : "${SOFT_MARGIN:=150000}" # microvolts over the design minimum (warning)
 : "${LOW_DROP:=100000}" # microvolts under the design minimum (percentage)
 : "${CUT_DROP:=150000}" # microvolts under the design minimum (voltage)
@@ -181,6 +185,17 @@ power_off() {
   return 1
 }
 
+# The low battery blink: archr-leds is asked once per change. The unit
+# stops it after the guard (ExecStopPost); the first decision of a new guard
+# still goes through (unknown state), so a blink left over always ends.
+BLINKING=""
+led_alert() {
+  [ "$1" = start ] && [ "${BLINKING}" = 1 ] && return
+  [ "$1" = stop ] && [ "${BLINKING}" = 0 ] && return
+  [ -x "${LEDS}" ] && "${LEDS}" alert "$1" >/dev/null 2>&1
+  if [ "$1" = start ]; then BLINKING=1; else BLINKING=0; fi
+}
+
 WARNED=0 NOSAVE_WARNED=0
 BELOW=0 LOWREADS=""
 CUT=0 READS=""
@@ -192,6 +207,7 @@ while :; do
     WARNED=0 NOSAVE_WARNED=0
     BELOW=0 LOWREADS=""
     CUT=0 READS=""
+    led_alert stop
   else
     LOW=$(percent power.battery.low 10)
     CRITICAL=$(percent power.battery.critical 3)
@@ -217,6 +233,18 @@ while :; do
       elif [ "${WARNED}" = 0 ]; then
         ${OSD} send battery-low "${LEVEL}" 2>/dev/null
         WARNED=1
+      fi
+    fi
+    # The blink starts where the warning would (the voltage low too, so a
+    # gauge that jumps does not light it) and holds down to the power off;
+    # it ends over the low level, with the option off or the warnings off.
+    if [ "$(get_setting power.battery.low_led)" != 1 ] || [ "${LOW}" -eq 0 ]; then
+      led_alert stop
+    elif [[ "${LEVEL}" =~ ^[0-9]+$ ]]; then
+      if [ "${LEVEL}" -gt "${LOW}" ]; then
+        led_alert stop
+      elif [ -n "${VOLT}" ] && [ "${VOLT}" -lt $(($(design_min) + SOFT_MARGIN)) ]; then
+        led_alert start
       fi
     fi
     MODE=""

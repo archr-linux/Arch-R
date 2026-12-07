@@ -2,14 +2,6 @@
 # SPDX-License-Identifier: GPL-2.0
 # Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
 
-# Re-apply the user's POWER LED COLOR choice at boot. ES persists it as
-# option_powerled but nothing replayed it, so the LED reverted to the DTS
-# default on every boot.
-. /etc/profile.d/001-functions
-
-if [ "$(get_setting powerled.disabled)" = "1" ]; then
-  /usr/bin/batocera-gameforce powerLed off &
-else
-  PWRLED=$(get_setting option_powerled)
-  [ -n "${PWRLED}" ] && /usr/bin/batocera-gameforce powerLed "${PWRLED}" &
-fi
+# The power LED as the user left it (Settings › Battery and power):
+# powerled.disabled, or the R36S colour powerled.color (archr-leds).
+/usr/bin/archr-leds restore &

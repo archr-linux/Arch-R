@@ -2,8 +2,8 @@
 # Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
 
 PKG_NAME="archr-launcher"
-PKG_VERSION="692dd313b560c1f7481c1de9362fc30b2853e31a"
-PKG_SHA256="65e9751a51f41f2507c9951ba095bd0c1f9b90245123470d0c2d0a5495b30ec9"
+PKG_VERSION="c47e789c4ab1f398e3145ab6800eaf8f2ac53d2a"
+PKG_SHA256="88a9ef6d6258bf9b597cd24808f4b894a201cf027f28601f9a64959029a9f207"
 PKG_ARCH="aarch64"
 # Bundled fonts retain their separate OFL licenses.
 PKG_LICENSE="GPL-2.0-or-later"
@@ -28,7 +28,7 @@ if [ -n "${ARCHR_LAUNCHER_SOURCE_DIR}" ]; then
   [ -f "${ARCHR_LAUNCHER_SOURCE_DIR}/Cargo.toml" ] || die "Invalid launcher source directory"
   PKG_URL="file://${ARCHR_LAUNCHER_SOURCE_DIR}"
   PKG_SHA256=""
-  PKG_TAR_COPY_OPTS="--exclude=./.git --exclude=./.svn --exclude=./target --exclude=./.superpowers --exclude=./.serena --exclude=./supertool"
+  PKG_TAR_COPY_OPTS="--exclude=./.git --exclude=./.svn --exclude=./target --exclude=./.superpowers --exclude=./.serena --exclude=./supertool --exclude=./.claude --exclude=./.remember"
   PKG_NEED_UNPACK+=" ${ARCHR_LAUNCHER_SOURCE_DIR}/LICENSE ${ARCHR_LAUNCHER_SOURCE_DIR}/Cargo.toml ${ARCHR_LAUNCHER_SOURCE_DIR}/Cargo.lock ${ARCHR_LAUNCHER_SOURCE_DIR}/crates ${ARCHR_LAUNCHER_SOURCE_DIR}/session ${ARCHR_LAUNCHER_SOURCE_DIR}/themes ${ARCHR_LAUNCHER_SOURCE_DIR}/locales"
 elif [ "${0##*/}" = "get" ] && \
      [ ! -f "${SOURCES}/${PKG_NAME}/${PKG_NAME}-${PKG_VERSION}.tar.gz.sha256" ] && \

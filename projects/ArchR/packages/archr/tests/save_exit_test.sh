@@ -271,12 +271,14 @@ sed -i 1d "${TMP}/seq"
 [ "\${file}" = - ] || echo "\${value}" >"${BAT}/\${file}"
 TICK
 chmod +x "${TMP}/bin/"*
+printf '#!/bin/sh\necho "$*" >>"%s/leds"\n' "${TMP}" >"${TMP}/bin/leds"
+chmod +x "${TMP}/bin/leds"
 guard() {
-  rm -f "${TMP}/osd" "${TMP}/power"
-  touch "${TMP}/osd" "${TMP}/power"
+  rm -f "${TMP}/osd" "${TMP}/power" "${TMP}/leds"
+  touch "${TMP}/osd" "${TMP}/power" "${TMP}/leds"
   printf '%s\n' "$@" >"${TMP}/system.cfg"
   BATTERY_GUARD_PROFILE="${TMP}/profile" BATTERY="${BAT}" OSD="${TMP}/bin/osd" \
-    SAVE_EXIT="${TMP}/bin/save" POWEROFF="${TMP}/bin/off" GRIM="${TMP}/bin/grim" \
+    SAVE_EXIT="${TMP}/bin/save" POWEROFF="${TMP}/bin/off" GRIM="${TMP}/bin/grim" LEDS="${TMP}/bin/leds" \
     SLEEP="${TMP}/bin/tick" INTERVAL="${INTERVAL:-10}" \
     COUNTDOWN="${COUNTDOWN:-2}" ROUNDS="${ROUNDS:-6}" \
     bash "${SCRIPTS}/archr-battery-guard" >"${TMP}/log" 2>&1
@@ -602,5 +604,31 @@ check "a game that saves: the plain warning" "$(cat "${TMP}/osd")" "send battery
 stop
 CAN_SAVE=3 guard
 check "no game: the plain warning" "$(cat "${TMP}/osd")" "send battery-low 9"
+
+# The low battery blink (archr-leds alert), only with power.battery.low_led=1.
+check "no blink without the option: the first reading makes sure" "$(tr '\n' '|' <"${TMP}/leds")" "alert stop|"
+guard power.battery.low_led=1
+check "low, option on: the blink starts once" "$(tr '\n' '|' <"${TMP}/leds")" "alert start|"
+seq - "status Charging" -
+guard power.battery.low_led=1
+check "a charger stops the blink" "$(tr '\n' '|' <"${TMP}/leds")" "alert start|alert stop|"
+battery 9 Discharging
+seq - "capacity 15" -
+guard power.battery.low_led=1
+check "over the low level again: the blink stops" "$(tr '\n' '|' <"${TMP}/leds")" "alert start|alert stop|"
+battery 9 Discharging
+guard power.battery.low_led=1 power.battery.low=0
+check "warnings off: no blink" "$(tr '\n' '|' <"${TMP}/leds")" "alert stop|"
+volts 3900000
+guard power.battery.low_led=1
+check "low gauge, voltage high: no blink" "$(tr '\n' '|' <"${TMP}/leds")" ""
+volts 3600000
+battery 50 Discharging
+guard power.battery.low_led=1
+check "plenty of battery: no blink" "$(tr '\n' '|' <"${TMP}/leds")" "alert stop|"
+battery 9 Discharging
+seq - "capacity 3" - -
+guard power.battery.low_led=1 power.battery.critical=0
+check "under the low level it goes on blinking" "$(tr '\n' '|' <"${TMP}/leds")" "alert start|"
 
 exit ${FAILED}
