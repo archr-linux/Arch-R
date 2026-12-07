@@ -3,7 +3,7 @@
 
 PKG_NAME="quirks"
 PKG_VERSION="2.1"
-PKG_REV="13"
+PKG_REV="14"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -21,6 +21,16 @@ makeinstall_target() {
   chmod -R 0755 ${INSTALL}/usr/lib/autostart/quirks
   mkdir -p ${INSTALL}/etc/pacman.d/hooks
   cp ${PKG_DIR}/pacman-hooks/*.hook ${INSTALL}/etc/pacman.d/hooks
+  # RK3562 (AISLPC): HDMI on the RK628 bridge. Picture and sound follow the
+  # cable as on the factory firmware (built-in screen off while it is in).
+  # Packaged, not in devices/RK3562/filesystem, so updates carry it.
+  if [ "${DEVICE}" = "RK3562" ]
+  then
+    cp -PR ${PKG_DIR}/hdmi-rk3562/* ${INSTALL}/
+    chmod 0755 ${INSTALL}/usr/bin/archr-hdmi-switch
+    mkdir -p ${INSTALL}/usr/lib/systemd/system/sway.service.wants
+    ln -sf ../archr-hdmi-switch.service ${INSTALL}/usr/lib/systemd/system/sway.service.wants/archr-hdmi-switch.service
+  fi
 }
 
 post_install() {

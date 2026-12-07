@@ -1,0 +1,10 @@
+[Unit]
+Description=HDMI (RK628): picture and sound follow the cable
+After=sway.service wireplumber.service pipewire-pulse.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/archr-hdmi-switch
+
+[Install]
+WantedBy=sway.service

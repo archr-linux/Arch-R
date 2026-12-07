@@ -1,0 +1,1755 @@
+From: ArchR <https://github.com/archr-linux/Arch-R>
+Subject: [PATCH] drm/bridge: add the Rockchip RK628 RGB to HDMI bridge
+
+The AISLPC RK3562 handhelds (RG43V PRO, RG52 MINI) have no HDMI in the
+SoC: VOP port 0 sends parallel RGB to an RK628 on I2C4, which re-times it
+in its scaler and drives an Inno HDMI transmitter. Mainline has no RK628
+driver. This is the rgb-in / hdmi-out part of the Rockchip BSP 5.10
+misc/rk628 driver (cru, rgb decoder, post process, hdmitx), rewritten as
+a DRM bridge for the bridge connector: detect, EDID over the
+transmitter's DDC engine, hotplug interrupt, HDMI infoframes and I2S
+audio through the HDMI audio helper.
+
+The bridge is registered even when the chip does not answer, so the
+display pipeline (and with it the built-in DSI screen, which shares the
+video port) always binds. Chip bring-up after resume runs from a work
+item, off the resume path; a device link makes the display suspend
+before the chip and resume after it, waiting for that bring-up.
+---
+diff -uNr a/drivers/gpu/drm/bridge/Kconfig b/drivers/gpu/drm/bridge/Kconfig
+--- a/drivers/gpu/drm/bridge/Kconfig
++++ b/drivers/gpu/drm/bridge/Kconfig
+@@ -212,6 +212,19 @@
+ 	help
+ 	  Support for ITE IT66121 HDMI bridge.
+ 
++config DRM_RK628_HDMI
++	tristate "Rockchip RK628 RGB to HDMI bridge"
++	depends on OF && I2C
++	select DRM_BRIDGE_CONNECTOR
++	select DRM_DISPLAY_HDMI_AUDIO_HELPER
++	select DRM_DISPLAY_HDMI_STATE_HELPER
++	select DRM_DISPLAY_HELPER
++	select DRM_KMS_HELPER
++	select REGMAP_I2C
++	help
++	  Support for the RGB input / HDMI output route of the Rockchip RK628
++	  video bridge, as wired on the AISLPC RK3562 handhelds.
++
+ config DRM_LVDS_CODEC
+ 	tristate "Transparent LVDS encoders and decoders support"
+ 	depends on OF
+diff -uNr a/drivers/gpu/drm/bridge/Makefile b/drivers/gpu/drm/bridge/Makefile
+--- a/drivers/gpu/drm/bridge/Makefile
++++ b/drivers/gpu/drm/bridge/Makefile
+@@ -48,6 +48,7 @@
+ obj-$(CONFIG_DRM_WAVESHARE_BRIDGE) += waveshare-dsi.o
+ obj-$(CONFIG_DRM_NWL_MIPI_DSI) += nwl-dsi.o
+ obj-$(CONFIG_DRM_ITE_IT66121) += ite-it66121.o
++obj-$(CONFIG_DRM_RK628_HDMI) += rk628-hdmi.o
+ 
+ obj-y += analogix/
+ obj-y += cadence/
+diff -uNr a/drivers/gpu/drm/bridge/rk628-hdmi.c b/drivers/gpu/drm/bridge/rk628-hdmi.c
+--- a/drivers/gpu/drm/bridge/rk628-hdmi.c
++++ b/drivers/gpu/drm/bridge/rk628-hdmi.c
+@@ -0,0 +1,1432 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Rockchip RK628 RGB to HDMI bridge.
++ *
++ * The RK628 takes the SoC's parallel RGB output, re-times it through its
++ * scaler (post process) and drives an Inno HDMI transmitter. Only the
++ * rgb-in / hdmi-out route is supported, the one the AISLPC RK3562
++ * handhelds (RG43V PRO, RG52 MINI) wire up.
++ *
++ * Ported from the Rockchip BSP 5.10 misc/rk628 driver:
++ *   Copyright (c) 2020 Rockchip Electronics Co., Ltd.
++ *   Wyon Bi <bivvy.bi@rock-chips.com>
++ *   Chen Shunqing <csq@rock-chips.com>
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/gpio/consumer.h>
++#include <linux/hdmi.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/pm.h>
++#include <linux/rational.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_bridge.h>
++#include <drm/drm_edid.h>
++#include <drm/drm_print.h>
++#include <drm/display/drm_hdmi_helper.h>
++#include <drm/display/drm_hdmi_state_helper.h>
++
++#include <sound/hdmi-codec.h>
++
++#include "rk628-hdmi.h"
++
++#define RK628_MAX_PIXEL_CLOCK	148500	/* kHz */
++#define RK628_MIN_PIXEL_CLOCK	25000	/* kHz */
++#define RK628_REFCLK_RATE	24000000UL
++
++struct rk628_mode {
++	int clock;
++	int hdisplay, hsync_start, hsync_end, htotal;
++	int vdisplay, vsync_start, vsync_end, vtotal;
++	unsigned int flags;
++};
++
++struct rk628_hdmi {
++	struct device *dev;
++	struct i2c_client *client;
++	struct regmap *regmap;
++	struct gpio_desc *enable_gpio;
++	struct gpio_desc *reset_gpio;
++	struct clk *soc_24m;
++	struct clk *dclk;	/* the SoC pixel clock, only read */
++
++	struct drm_bridge bridge;
++	struct device_link *link;
++
++	struct i2c_adapter ddc;
++	struct mutex ddc_lock;
++	u8 ddc_addr;
++	u8 segment_addr;
++
++	/* serialises chip (re)initialisation, video and audio setup */
++	struct mutex lock;
++	struct work_struct init_work;
++	bool powered;		/* the chip is out of reset and set up */
++	bool alive;		/* it answered on I2C at least once */
++	bool video_on;
++	bool audio_on;
++	u32 version;
++	unsigned long tmds_rate;
++};
++
++static inline struct rk628_hdmi *bridge_to_rk628(struct drm_bridge *bridge)
++{
++	return container_of(bridge, struct rk628_hdmi, bridge);
++}
++
++/* ------------------------------------------------------------------------
++ * Register access
++ */
++
++static int rk628_write(struct rk628_hdmi *rk, u32 reg, u32 val)
++{
++	int ret = regmap_write(rk->regmap, reg, val);
++
++	if (ret)
++		dev_dbg(rk->dev, "write 0x%05x failed: %d\n", reg, ret);
++	return ret;
++}
++
++static u32 rk628_read(struct rk628_hdmi *rk, u32 reg)
++{
++	u32 val = 0;
++
++	if (regmap_read(rk->regmap, reg, &val))
++		dev_dbg(rk->dev, "read 0x%05x failed\n", reg);
++	return val;
++}
++
++static void rk628_update_bits(struct rk628_hdmi *rk, u32 reg, u32 mask, u32 val)
++{
++	regmap_update_bits(rk->regmap, reg, mask, val);
++}
++
++static inline void hdmi_writeb(struct rk628_hdmi *rk, u32 reg, u32 val)
++{
++	rk628_write(rk, reg, val);
++}
++
++static inline u32 hdmi_readb(struct rk628_hdmi *rk, u32 reg)
++{
++	return rk628_read(rk, reg);
++}
++
++static void hdmi_modb(struct rk628_hdmi *rk, u32 reg, u32 msk, u32 val)
++{
++	u8 tmp = hdmi_readb(rk, reg) & ~msk;
++
++	tmp |= val & msk;
++	hdmi_writeb(rk, reg, tmp);
++}
++
++static const struct regmap_config rk628_regmap_config = {
++	.name = "rk628",
++	.reg_bits = 32,
++	.val_bits = 32,
++	.reg_stride = 4,
++	.max_register = CRU_MAX_REGISTER,
++	.reg_format_endian = REGMAP_ENDIAN_LITTLE,
++	.val_format_endian = REGMAP_ENDIAN_LITTLE,
++};
++
++/* ------------------------------------------------------------------------
++ * Clock unit (rk628_cru.c)
++ */
++
++static unsigned long rk628_cpll_get_rate(struct rk628_hdmi *rk)
++{
++	u32 con0, con1, con2, postdiv1, fbdiv, dsmpd, postdiv2, refdiv, frac;
++	u64 foutvco;
++	u32 mode;
++
++	mode = rk628_read(rk, CRU_MODE_CON00);
++	if (((mode & CLK_CPLL_MODE_MASK) >> CLK_CPLL_MODE_SHIFT) ==
++	    CLK_CPLL_MODE_OSC)
++		return RK628_REFCLK_RATE;
++
++	con0 = rk628_read(rk, CRU_CPLL_CON0);
++	con1 = rk628_read(rk, CRU_CPLL_CON1);
++	con2 = rk628_read(rk, CRU_CPLL_CON2);
++
++	if (con0 & PLL_BYPASS_MASK)
++		return RK628_REFCLK_RATE;
++
++	postdiv1 = (con0 & PLL_POSTDIV1_MASK) >> PLL_POSTDIV1_SHIFT;
++	fbdiv = (con0 & PLL_FBDIV_MASK) >> PLL_FBDIV_SHIFT;
++	dsmpd = (con1 & PLL_DSMPD_MASK) >> PLL_DSMPD_SHIFT;
++	postdiv2 = (con1 & PLL_POSTDIV2_MASK) >> PLL_POSTDIV2_SHIFT;
++	refdiv = (con1 & PLL_REFDIV_MASK) >> PLL_REFDIV_SHIFT;
++	frac = (con2 & PLL_FRAC_MASK) >> PLL_FRAC_SHIFT;
++
++	if (!refdiv || !postdiv1 || !postdiv2)
++		return 0;
++
++	foutvco = (u64)RK628_REFCLK_RATE * fbdiv;
++	do_div(foutvco, refdiv);
++	if (!dsmpd) {
++		u64 frac_rate = (u64)RK628_REFCLK_RATE * frac;
++
++		do_div(frac_rate, refdiv);
++		foutvco += frac_rate >> 24;
++	}
++	do_div(foutvco, postdiv1);
++	do_div(foutvco, postdiv2);
++
++	return foutvco;
++}
++
++/*
++ * sclk_vop and clk_rx_read are fractional dividers. The BSP reads their
++ * parent select with the wrong mask and so always ends up on CPLL; keep
++ * that, it is the parent the vendor tested.
++ */
++static void rk628_frac_set_rate(struct rk628_hdmi *rk, u32 reg,
++				unsigned long rate)
++{
++	unsigned long parent = rk628_cpll_get_rate(rk);
++	unsigned long m, n;
++
++	if (!parent || !rate)
++		return;
++
++	rational_best_approximation(rate, parent, GENMASK(15, 0),
++				    GENMASK(15, 0), &m, &n);
++	rk628_write(rk, reg, m << 16 | n);
++}
++
++static unsigned long rk628_frac_get_rate(struct rk628_hdmi *rk, u32 reg)
++{
++	unsigned long parent = rk628_cpll_get_rate(rk);
++	u32 div = rk628_read(rk, reg);
++	u32 m = div >> 16 & 0xffff, n = div & 0xffff;
++
++	if (!n)
++		return 0;
++
++	return div_u64((u64)parent * m, n);
++}
++
++static void rk628_cru_init(struct rk628_hdmi *rk)
++{
++	bool mcu_mode = !(rk628_read(rk, GRF_SYSTEM_STATUS0) & I2C_ONLY_FLAG);
++
++	if (mcu_mode || rk->version >= RK628F_VERSION) {
++		rk628_write(rk, CRU_MODE_CON00, HIWORD_UPDATE(1, 4, 4));
++	} else {
++		/* clock switch and first set gpll almost 99MHz */
++		rk628_write(rk, CRU_GPLL_CON0, 0xffff701d);
++		mdelay(1);
++		/* set clk_gpll_mux from gpll */
++		rk628_write(rk, CRU_MODE_CON00, 0xffff0004);
++		mdelay(1);
++		rk628_write(rk, CRU_CLKSEL_CON00, 0x00ff0080);
++		/* set pclk use gpll, now div is 4 */
++		rk628_write(rk, CRU_CLKSEL_CON00, 0x00ff0083);
++		/* set cpll almost 400MHz */
++		rk628_write(rk, CRU_CPLL_CON0, 0xffff3063);
++		mdelay(1);
++		/* set clk_cpll_mux from clk_cpll */
++		rk628_write(rk, CRU_MODE_CON00, 0xffff0005);
++		mdelay(1);
++		/* set pclk use cpll, now div is 4 */
++		rk628_write(rk, CRU_CLKSEL_CON00, 0x00ff0003);
++		/* set pclk use cpll, now div is 12 */
++		rk628_write(rk, CRU_CLKSEL_CON00, 0x00ff000b);
++		/* set gpll 983.04MHz */
++		rk628_write(rk, CRU_GPLL_CON0, 0xffff1028);
++		mdelay(1);
++		/* set pclk use gpll, now div is 12 */
++		rk628_write(rk, CRU_CLKSEL_CON00, 0x00ff008b);
++		/* set cpll 1188MHz */
++		rk628_write(rk, CRU_CPLL_CON0, 0xffff1063);
++		mdelay(1);
++		/* set pclk use cpll, now div is 12 */
++		rk628_write(rk, CRU_CLKSEL_CON00, 0x00ff000b);
++		/* final: cpll 1188MHz, gpll 983.04MHz, pclk (use cpll) 99MHz */
++	}
++
++	/*
++	 * sclk_vop defaults to 594 MHz, above what the HDMI TX PHY takes as
++	 * reference: start it at 148.5 MHz.
++	 */
++	rk628_frac_set_rate(rk, CRU_CLKSEL_CON13, 148500000);
++}
++
++/* ------------------------------------------------------------------------
++ * Post process: the scaler re-times the RGB input (rk628_post_process.c)
++ */
++
++static void rk628_calc_dsp_frm_hst_vst(const struct rk628_mode *src,
++				       const struct rk628_mode *dst,
++				       u32 *dsp_frame_hst, u32 *dsp_frame_vst)
++{
++	u32 bp_in, bp_out, v_scale_ratio, src_pixclock, dst_pixclock, rem, x;
++	u64 t_frm_st, t_bp_in, t_bp_out, t_delta, tin;
++
++	src_pixclock = div_u64(1000000000llu, src->clock);
++	dst_pixclock = div_u64(1000000000llu, dst->clock);
++
++	bp_in = (src->vtotal - src->vsync_start) * src->htotal +
++		(src->htotal - src->hsync_start);
++	bp_out = (dst->vtotal - dst->vsync_start) * dst->htotal +
++		 (dst->htotal - dst->hsync_start);
++
++	t_bp_in = (u64)bp_in * src_pixclock;
++	t_bp_out = (u64)bp_out * dst_pixclock;
++	tin = (u64)src->vtotal * src->htotal * src_pixclock;
++
++	v_scale_ratio = src->vdisplay / dst->vdisplay;
++	x = 5;
++retry:
++	if (v_scale_ratio <= 2)
++		t_delta = (u64)x * src->htotal * src_pixclock;
++	else
++		t_delta = (u64)12 * src->htotal * src_pixclock;
++
++	if (t_bp_in + t_delta > t_bp_out)
++		t_frm_st = t_bp_in + t_delta - t_bp_out;
++	else
++		t_frm_st = tin - (t_bp_out - (t_bp_in + t_delta));
++
++	do_div(t_frm_st, src_pixclock);
++	rem = do_div(t_frm_st, src->htotal);
++	if ((t_frm_st < 2 || t_frm_st > 14) && x < 12) {
++		x++;
++		goto retry;
++	}
++	if (t_frm_st < 2 || t_frm_st > 14)
++		t_frm_st = 4;
++
++	*dsp_frame_hst = rem;
++	*dsp_frame_vst = t_frm_st;
++}
++
++static void rk628_scaler_init(struct rk628_hdmi *rk,
++			      const struct rk628_mode *src,
++			      const struct rk628_mode *dst)
++{
++	u32 dsp_frame_hst, dsp_frame_vst;
++	u32 scl_hor_mode, scl_ver_mode, scl_v_factor, scl_h_factor;
++	u32 dsp_htotal, dsp_hs_end, dsp_hact_st, dsp_hact_end;
++	u32 dsp_vtotal, dsp_vs_end, dsp_vact_st, dsp_vact_end;
++	u32 dsp_hbor_end, dsp_hbor_st, dsp_vbor_end, dsp_vbor_st;
++	u32 dst_hsync_len, dst_hback_porch, dst_vsync_len, dst_vback_porch;
++
++	dst_hsync_len = dst->hsync_end - dst->hsync_start;
++	dst_hback_porch = dst->htotal - dst->hsync_end;
++	dst_vsync_len = dst->vsync_end - dst->vsync_start;
++	dst_vback_porch = dst->vtotal - dst->vsync_end;
++
++	dsp_htotal = dst->htotal;
++	dsp_vtotal = dst->vtotal;
++	dsp_hs_end = dst_hsync_len;
++	dsp_vs_end = dst_vsync_len;
++	dsp_hbor_st = dst_hsync_len + dst_hback_porch;
++	dsp_hbor_end = dsp_hbor_st + dst->hdisplay;
++	dsp_vbor_st = dst_vsync_len + dst_vback_porch;
++	dsp_vbor_end = dsp_vbor_st + dst->vdisplay;
++	dsp_hact_st = dsp_hbor_st;
++	dsp_hact_end = dsp_hbor_end;
++	dsp_vact_st = dsp_vbor_st;
++	dsp_vact_end = dsp_vbor_end;
++
++	rk628_calc_dsp_frm_hst_vst(src, dst, &dsp_frame_hst, &dsp_frame_vst);
++
++	if (src->hdisplay > dst->hdisplay) {
++		scl_hor_mode = 2;
++		if ((src->hdisplay - 1) / (dst->hdisplay - 1) > 2)
++			scl_h_factor = ((src->hdisplay - 1) << 14) /
++				       (dst->hdisplay - 1);
++		else
++			scl_h_factor = ((src->hdisplay - 2) << 14) /
++				       (dst->hdisplay - 1);
++	} else if (src->hdisplay == dst->hdisplay) {
++		scl_hor_mode = 0;
++		scl_h_factor = 0;
++	} else {
++		scl_hor_mode = 1;
++		scl_h_factor = ((src->hdisplay - 1) << 16) / (dst->hdisplay - 1);
++	}
++
++	if (src->vdisplay > dst->vdisplay) {
++		scl_ver_mode = 2;
++		if ((src->vdisplay - 1) / (dst->vdisplay - 1) > 2)
++			scl_v_factor = ((src->vdisplay - 1) << 14) /
++				       (dst->vdisplay - 1);
++		else
++			scl_v_factor = ((src->vdisplay - 2) << 14) /
++				       (dst->vdisplay - 1);
++	} else if (src->vdisplay == dst->vdisplay) {
++		scl_ver_mode = 0;
++		scl_v_factor = 0;
++	} else {
++		scl_ver_mode = 1;
++		scl_v_factor = ((src->vdisplay - 1) << 16) / (dst->vdisplay - 1);
++	}
++
++	rk628_update_bits(rk, GRF_RGB_DEC_CON0, SW_HRES_MASK,
++			  SW_HRES(src->hdisplay));
++	rk628_write(rk, GRF_SCALER_CON0, SCL_VER_DOWN_MODE(0) |
++		    SCL_HOR_DOWN_MODE(0) | SCL_VER_MODE(scl_ver_mode) |
++		    SCL_HOR_MODE(scl_hor_mode));
++	rk628_write(rk, GRF_SCALER_CON1, SCL_V_FACTOR(scl_v_factor) |
++		    SCL_H_FACTOR(scl_h_factor));
++	rk628_write(rk, GRF_SCALER_CON2, DSP_FRAME_VST(dsp_frame_vst) |
++		    DSP_FRAME_HST(dsp_frame_hst));
++	rk628_write(rk, GRF_SCALER_CON3, DSP_HS_END(dsp_hs_end) |
++		    DSP_HTOTAL(dsp_htotal));
++	rk628_write(rk, GRF_SCALER_CON4, DSP_HACT_END(dsp_hact_end) |
++		    DSP_HACT_ST(dsp_hact_st));
++	rk628_write(rk, GRF_SCALER_CON5, DSP_VS_END(dsp_vs_end) |
++		    DSP_VTOTAL(dsp_vtotal));
++	rk628_write(rk, GRF_SCALER_CON6, DSP_VACT_END(dsp_vact_end) |
++		    DSP_VACT_ST(dsp_vact_st));
++	rk628_write(rk, GRF_SCALER_CON7, DSP_HBOR_END(dsp_hbor_end) |
++		    DSP_HBOR_ST(dsp_hbor_st));
++	rk628_write(rk, GRF_SCALER_CON8, DSP_VBOR_END(dsp_vbor_end) |
++		    DSP_VBOR_ST(dsp_vbor_st));
++}
++
++static void rk628_post_process_enable(struct rk628_hdmi *rk,
++				      const struct rk628_mode *src,
++				      const struct rk628_mode *dst)
++{
++	u64 dst_rate;
++
++	/* polarity of the RGB input */
++	rk628_update_bits(rk, GRF_SYSTEM_CON0,
++			  SW_VSYNC_POL_MASK | SW_HSYNC_POL_MASK,
++			  SW_VSYNC_POL(!!(src->flags & DRM_MODE_FLAG_PVSYNC)) |
++			  SW_HSYNC_POL(!!(src->flags & DRM_MODE_FLAG_PHSYNC)));
++
++	rk628_scaler_init(rk, src, dst);
++
++	/* rk628_cru_clk_adjust() */
++	dst_rate = (u64)src->clock * 1000 * dst->vtotal * dst->htotal;
++	dst_rate = div_u64(dst_rate, src->vtotal * src->htotal);
++	rk628_frac_set_rate(rk, CRU_CLKSEL_CON14, src->clock * 1000);
++	rk628_frac_set_rate(rk, CRU_CLKSEL_CON13, dst_rate);
++
++	/* RGB in, RGB out: no colour space conversion */
++	rk628_write(rk, GRF_CSC_CTRL_CON, SW_R2Y_EN(0));
++	rk628_write(rk, GRF_CSC_CTRL_CON, SW_Y2R_EN(0));
++	rk628_write(rk, GRF_CSC_CTRL_CON, SW_FROM_CSC_MATRIX_EN(0));
++
++	rk628_write(rk, GRF_SCALER_CON0, SCL_EN(1));
++}
++
++static void rk628_post_process_disable(struct rk628_hdmi *rk)
++{
++	rk628_write(rk, GRF_SCALER_CON0, SCL_EN(0));
++}
++
++/* ------------------------------------------------------------------------
++ * HDMI transmitter (rk628_hdmitx.c, an Inno HDMI)
++ */
++
++static const struct {
++	unsigned long pixelclock;
++	u8 pre_emphasis;
++	u8 vlev_ctr;
++} rk628_hdmi_phy_config[] = {
++	{ 74250000,  0x3f, 0x88 },
++	{ 165000000, 0x3f, 0x88 },
++};
++
++static void rk628_hdmi_i2c_init(struct rk628_hdmi *rk)
++{
++	u32 ddc_bus_freq = (rk->tmds_rate >> 2) / HDMI_SCL_RATE;
++
++	hdmi_writeb(rk, DDC_BUS_FREQ_L, ddc_bus_freq & 0xff);
++	hdmi_writeb(rk, DDC_BUS_FREQ_H, (ddc_bus_freq >> 8) & 0xff);
++
++	/* Clear the EDID interrupt flag and mute the interrupt */
++	hdmi_writeb(rk, HDMI_INTERRUPT_MASK1, 0);
++	hdmi_writeb(rk, HDMI_INTERRUPT_STATUS1, INT_EDID_READY);
++}
++
++static void rk628_hdmi_sys_power(struct rk628_hdmi *rk, bool enable)
++{
++	hdmi_modb(rk, HDMI_SYS_CTRL, POWER_MASK, PWR_OFF(!enable));
++}
++
++static void rk628_hdmi_standby(struct rk628_hdmi *rk)
++{
++	rk628_hdmi_sys_power(rk, false);
++	hdmi_writeb(rk, HDMI_PHY_DRIVER, 0x00);
++	hdmi_writeb(rk, HDMI_PHY_PRE_EMPHASIS, 0x00);
++	hdmi_writeb(rk, HDMI_PHY_CHG_PWR, 0x00);
++	hdmi_writeb(rk, HDMI_PHY_SYS_CTL, 0x15);
++}
++
++static void rk628_hdmi_power_up(struct rk628_hdmi *rk)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(rk628_hdmi_phy_config) - 1; i++)
++		if (rk->tmds_rate <= rk628_hdmi_phy_config[i].pixelclock)
++			break;
++
++	rk628_hdmi_sys_power(rk, false);
++	hdmi_writeb(rk, HDMI_PHY_PRE_EMPHASIS,
++		    rk628_hdmi_phy_config[i].pre_emphasis);
++	hdmi_writeb(rk, HDMI_PHY_DRIVER, rk628_hdmi_phy_config[i].vlev_ctr);
++	hdmi_writeb(rk, HDMI_PHY_SYS_CTL, 0x15);
++	hdmi_writeb(rk, HDMI_PHY_SYS_CTL, 0x14);
++	hdmi_writeb(rk, HDMI_PHY_SYS_CTL, 0x10);
++	hdmi_writeb(rk, HDMI_PHY_CHG_PWR, 0x0f);
++	hdmi_writeb(rk, HDMI_PHY_SYNC, 0x00);
++	hdmi_writeb(rk, HDMI_PHY_SYNC, 0x01);
++	rk628_hdmi_sys_power(rk, true);
++}
++
++static void rk628_hdmi_reset(struct rk628_hdmi *rk)
++{
++	hdmi_modb(rk, HDMI_SYS_CTRL, RST_DIGITAL_MASK, NOT_RST_DIGITAL(1));
++	usleep_range(100, 110);
++	hdmi_modb(rk, HDMI_SYS_CTRL, RST_ANALOG_MASK, NOT_RST_ANALOG(1));
++	usleep_range(100, 110);
++	hdmi_modb(rk, HDMI_SYS_CTRL,
++		  REG_CLK_INV_MASK | REG_CLK_SOURCE_MASK | POWER_MASK |
++		  INT_POL_MASK,
++		  REG_CLK_INV(1) | REG_CLK_SOURCE(1) | PWR_OFF(0) | INT_POL(1));
++}
++
++static void rk628_hdmi_config_video_timing(struct rk628_hdmi *rk,
++					   const struct rk628_mode *mode)
++{
++	u32 value, sync_pol = 0;
++
++	value = EXTERANL_VIDEO(1);
++	value |= mode->flags & DRM_MODE_FLAG_PHSYNC ? HSYNC_POLARITY(1) : 0;
++	value |= mode->flags & DRM_MODE_FLAG_PVSYNC ? VSYNC_POLARITY(1) : 0;
++	hdmi_writeb(rk, HDMI_VIDEO_TIMING_CTL, value);
++
++	sync_pol |= mode->flags & DRM_MODE_FLAG_PVSYNC ? SW_HDMITX_VSYNC_POL : 0;
++	sync_pol |= mode->flags & DRM_MODE_FLAG_PHSYNC ? SW_HDMITX_HSYNC_POL : 0;
++	rk628_update_bits(rk, GRF_POST_PROC_CON,
++			  SW_HDMITX_VSYNC_POL | SW_HDMITX_HSYNC_POL, sync_pol);
++
++	value = mode->htotal;
++	hdmi_writeb(rk, HDMI_VIDEO_EXT_HTOTAL_L, value & 0xff);
++	hdmi_writeb(rk, HDMI_VIDEO_EXT_HTOTAL_H, (value >> 8) & 0xff);
++
++	value = mode->htotal - mode->hdisplay;
++	hdmi_writeb(rk, HDMI_VIDEO_EXT_HBLANK_L, value & 0xff);
++	hdmi_writeb(rk, HDMI_VIDEO_EXT_HBLANK_H, (value >> 8) & 0xff);
++
++	value = mode->htotal - mode->hsync_start;
++	hdmi_writeb(rk, HDMI_VIDEO_EXT_HDELAY_L, value & 0xff);
++	hdmi_writeb(rk, HDMI_VIDEO_EXT_HDELAY_H, (value >> 8) & 0xff);
++
++	value = mode->hsync_end - mode->hsync_start;
++	hdmi_writeb(rk, HDMI_VIDEO_EXT_HDURATION_L, value & 0xff);
++	hdmi_writeb(rk, HDMI_VIDEO_EXT_HDURATION_H, (value >> 8) & 0xff);
++
++	value = mode->vtotal;
++	hdmi_writeb(rk, HDMI_VIDEO_EXT_VTOTAL_L, value & 0xff);
++	hdmi_writeb(rk, HDMI_VIDEO_EXT_VTOTAL_H, (value >> 8) & 0xff);
++
++	value = mode->vtotal - mode->vdisplay;
++	hdmi_writeb(rk, HDMI_VIDEO_EXT_VBLANK, value & 0xff);
++
++	value = mode->vtotal - mode->vsync_start;
++	hdmi_writeb(rk, HDMI_VIDEO_EXT_VDELAY, value & 0xff);
++
++	value = mode->vsync_end - mode->vsync_start;
++	hdmi_writeb(rk, HDMI_VIDEO_EXT_VDURATION, value & 0xff);
++
++	hdmi_writeb(rk, HDMI_PHY_PRE_DIV_RATIO, 0x02);
++	hdmi_writeb(rk, PHY_FEEDBACK_DIV_RATIO_LOW, 0x14);
++	hdmi_writeb(rk, PHY_FEEDBACK_DIV_RATIO_HIGH, 0x00);
++}
++
++static void rk628_hdmi_config_video_csc(struct rk628_hdmi *rk)
++{
++	/* SDR RGB 8 bit in, data enable from the scaler, RGB out */
++	hdmi_writeb(rk, HDMI_VIDEO_CONTROL1, DE_SOURCE(1) |
++		    VIDEO_INPUT_SDR_RGB444);
++	hdmi_writeb(rk, HDMI_VIDEO_CONTROL2, VIDEO_INPUT_8BITS |
++		    VIDEO_OUTPUT_RRGB444 | VIDEO_INPUT_CSP(0));
++	hdmi_writeb(rk, HDMI_VIDEO_CONTROL3, SOF_DISABLE(1) |
++		    COLOR_DEPTH_NOT_INDICATED(1));
++	hdmi_modb(rk, HDMI_VIDEO_CONTROL,
++		  VIDEO_AUTO_CSC_MASK | VIDEO_C0_C2_SWAP_MASK,
++		  VIDEO_AUTO_CSC(AUTO_CSC_DISABLE) |
++		  VIDEO_C0_C2_SWAP(C0_C2_CHANGE_DISABLE));
++}
++
++static void rk628_hdmi_write_packet(struct rk628_hdmi *rk, u32 index,
++				    const u8 *buffer, size_t len)
++{
++	size_t i;
++
++	hdmi_writeb(rk, HDMI_CONTROL_PACKET_BUF_INDEX, index);
++	for (i = 0; i < len && i < HDMI_MAXIMUM_INFO_FRAME_SIZE; i++)
++		hdmi_writeb(rk, HDMI_CONTROL_PACKET_ADDR + i * 4, buffer[i]);
++}
++
++/* ------------------------------------------------------------------------
++ * Chip bring-up (rk628.c)
++ */
++
++static void rk628_power_on(struct rk628_hdmi *rk)
++{
++	gpiod_direction_output(rk->enable_gpio, 1);
++	usleep_range(10000, 11000);
++	gpiod_direction_output(rk->reset_gpio, 0);
++	usleep_range(10000, 11000);
++	gpiod_direction_output(rk->reset_gpio, 1);
++	usleep_range(10000, 11000);
++	gpiod_direction_output(rk->reset_gpio, 0);
++	usleep_range(10000, 11000);
++}
++
++static void rk628_power_off(struct rk628_hdmi *rk)
++{
++	gpiod_direction_output(rk->reset_gpio, 1);
++	gpiod_direction_output(rk->enable_gpio, 0);
++}
++
++/* Bring the chip up for rgb-in / hdmi-out. Called with rk->lock held. */
++static int rk628_hw_init(struct rk628_hdmi *rk)
++{
++	u32 mask, val;
++	int ret;
++
++	rk628_power_on(rk);
++
++	ret = regmap_read(rk->regmap, GRF_SOC_VERSION, &rk->version);
++	if (ret) {
++		dev_warn(rk->dev, "no answer on I2C: %d\n", ret);
++		rk628_power_off(rk);
++		return ret;
++	}
++	if (rk->version != RK628D_VERSION && rk->version != RK628F_VERSION) {
++		dev_warn(rk->dev, "unknown chip version 0x%08x\n", rk->version);
++		rk628_power_off(rk);
++		return -ENODEV;
++	}
++
++	/* rk628_pwr_consumption_init(): interrupt pin, unused pins down */
++	rk628_write(rk, GRF_GPIO3AB_SEL_CON, 0x30002000);
++	rk628_write(rk, GRF_GPIO2AB_SEL_CON, 0xffff0000);
++	rk628_write(rk, GRF_GPIO2C_SEL_CON, 0xffff0000);
++	rk628_write(rk, GRF_GPIO3AB_SEL_CON, 0x10b0000);
++	rk628_write(rk, GRF_GPIO2C_P_CON, 0x3f0015);
++	rk628_write(rk, GRF_GPIO3A_P_CON, 0xcc0044);
++
++	rk628_cru_init(rk);
++
++	/* rk628_rgb_rx_enable() */
++	rk628_update_bits(rk, GRF_SYSTEM_CON0, SW_INPUT_MODE_MASK,
++			  SW_INPUT_MODE(INPUT_MODE_RGB));
++	if (rk->version == RK628F_VERSION) {
++		rk628_update_bits(rk, GRF_RGB_RX_DBG_MEAS0,
++				  RGB_RX_MODET_EN | RGB_RX_DCLK_EN,
++				  RGB_RX_MODET_EN | RGB_RX_DCLK_EN);
++		rk628_update_bits(rk, GRF_RGB_RX_DBG_MEAS3,
++				  RGB_RX_CNT_EN_MASK, RGB_RX_CNT_EN(1));
++		rk628_write(rk, GRF_BT1120_DCLK_DELAY_CON0, 0x10000000);
++		rk628_write(rk, GRF_BT1120_DCLK_DELAY_CON1, 0);
++	}
++	rk628_write(rk, GRF_GPIO2AB_SEL_CON, 0xffffffff);
++	rk628_write(rk, GRF_GPIO2C_SEL_CON, 0xffff5555);
++	rk628_write(rk, GRF_GPIO3AB_SEL_CON, 0x10b010b);
++
++	/* rk628_hdmitx_enable() */
++	rk628_write(rk, GRF_GPIO0AB_SEL_CON, 0x70007000);
++	rk628_write(rk, GRF_GPIO0AB_SEL_CON, 0x055c055c);
++	rk628_update_bits(rk, GRF_POST_PROC_CON, SW_HDMITX_VCLK_PLLREF_SEL_MASK,
++			  SW_HDMITX_VCLK_PLLREF_SEL(1));
++	if (rk->version == RK628F_VERSION) {
++		mask = SW_HDMITX_EN_MASK;
++		val = SW_HDMITX_EN(1);
++	} else {
++		mask = SW_OUTPUT_MODE_MASK;
++		val = SW_OUTPUT_MODE(OUTPUT_MODE_HDMI);
++	}
++	rk628_update_bits(rk, GRF_SYSTEM_CON0, mask, val);
++	rk628_write(rk, GRF_INTR0_EN, 0x00040004);
++
++	rk628_hdmi_reset(rk);
++	/* nothing on screen yet: keep the TMDS PHY off */
++	rk628_hdmi_standby(rk);
++
++	rk->tmds_rate = rk628_frac_get_rate(rk, CRU_CLKSEL_CON13);
++	if (!rk->tmds_rate)
++		rk->tmds_rate = RK628_REFCLK_RATE;
++	rk628_hdmi_i2c_init(rk);
++
++	/* Unmute hotplug interrupt */
++	hdmi_modb(rk, HDMI_STATUS, MASK_INT_HOTPLUG_MASK, MASK_INT_HOTPLUG(1));
++
++	rk->video_on = false;
++	rk->powered = true;
++	rk->alive = true;
++
++	return 0;
++}
++
++static void rk628_init_work(struct work_struct *work)
++{
++	struct rk628_hdmi *rk = container_of(work, struct rk628_hdmi, init_work);
++	bool ok = false;
++
++	mutex_lock(&rk->lock);
++	if (!rk->powered)
++		ok = !rk628_hw_init(rk);
++	mutex_unlock(&rk->lock);
++
++	if (!ok)
++		return;
++
++	/* the interrupt is enabled exactly while the chip is powered */
++	if (rk->client->irq > 0)
++		enable_irq(rk->client->irq);
++
++	/* the display may have come or gone while the chip was off */
++	drm_bridge_hpd_notify(&rk->bridge,
++			      (hdmi_readb(rk, HDMI_STATUS) & HOTPLUG_STATUS) ?
++			      connector_status_connected :
++			      connector_status_disconnected);
++}
++
++/* Wait for a pending (re)initialisation; false when the chip is not usable. */
++static bool rk628_ready(struct rk628_hdmi *rk)
++{
++	flush_work(&rk->init_work);
++	return rk->powered;
++}
++
++/* ------------------------------------------------------------------------
++ * DDC (the transmitter reads the EDID itself, one segment at a time)
++ */
++
++static int rk628_ddc_read(struct rk628_hdmi *rk, struct i2c_msg *msg)
++{
++	u8 *buf = msg->buf;
++	int len = msg->len;
++	u32 c = 0;
++	int i;
++
++	for (i = 0; i < 5; i++) {
++		msleep(20);
++		c = hdmi_readb(rk, HDMI_INTERRUPT_STATUS1);
++		if (c & INT_EDID_READY)
++			break;
++	}
++	if (!(c & INT_EDID_READY))
++		return -EAGAIN;
++
++	while (len--)
++		*buf++ = hdmi_readb(rk, HDMI_EDID_FIFO_ADDR);
++
++	return 0;
++}
++
++static int rk628_ddc_write(struct rk628_hdmi *rk, struct i2c_msg *msg)
++{
++	/*
++	 * The DDC module only reads EDID: a write sets the word offset or
++	 * the segment pointer of the next read.
++	 */
++	if (msg->len != 1 ||
++	    (msg->addr != DDC_ADDR && msg->addr != DDC_SEGMENT_ADDR))
++		return -EINVAL;
++
++	if (msg->addr == DDC_SEGMENT_ADDR) {
++		rk->segment_addr = msg->buf[0];
++		return 0;
++	}
++	rk->ddc_addr = msg->buf[0];
++
++	hdmi_writeb(rk, HDMI_EDID_FIFO_OFFSET, 0x00);
++	hdmi_writeb(rk, HDMI_EDID_WORD_ADDR, rk->ddc_addr);
++	hdmi_writeb(rk, HDMI_EDID_SEGMENT_POINTER, rk->segment_addr);
++
++	return 0;
++}
++
++static int rk628_ddc_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
++			  int num)
++{
++	struct rk628_hdmi *rk = i2c_get_adapdata(adap);
++	int i, ret = 0;
++
++	if (!rk628_ready(rk))
++		return -ENODEV;
++
++	mutex_lock(&rk->ddc_lock);
++
++	rk->ddc_addr = 0;
++	rk->segment_addr = 0;
++
++	hdmi_writeb(rk, HDMI_INTERRUPT_STATUS1, INT_EDID_READY);
++	hdmi_writeb(rk, HDMI_INTERRUPT_MASK1, INT_EDID_READY_MASK);
++
++	for (i = 0; i < num; i++) {
++		if (msgs[i].flags & I2C_M_RD)
++			ret = rk628_ddc_read(rk, &msgs[i]);
++		else
++			ret = rk628_ddc_write(rk, &msgs[i]);
++		if (ret < 0)
++			break;
++	}
++	if (!ret)
++		ret = num;
++
++	hdmi_writeb(rk, HDMI_INTERRUPT_MASK1, 0);
++	hdmi_writeb(rk, HDMI_INTERRUPT_STATUS1, INT_EDID_READY);
++
++	mutex_unlock(&rk->ddc_lock);
++
++	return ret;
++}
++
++static u32 rk628_ddc_func(struct i2c_adapter *adap)
++{
++	return I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL;
++}
++
++static const struct i2c_algorithm rk628_ddc_algorithm = {
++	.master_xfer = rk628_ddc_xfer,
++	.functionality = rk628_ddc_func,
++};
++
++/* ------------------------------------------------------------------------
++ * DRM bridge
++ */
++
++static int rk628_bridge_attach(struct drm_bridge *bridge,
++			       struct drm_encoder *encoder,
++			       enum drm_bridge_attach_flags flags)
++{
++	struct rk628_hdmi *rk = bridge_to_rk628(bridge);
++
++	if (!(flags & DRM_BRIDGE_ATTACH_NO_CONNECTOR))
++		return -EINVAL;
++
++	/*
++	 * Order system sleep: the display suspends before the chip powers
++	 * off and resumes after the chip's resume queued its bring-up, which
++	 * atomic_enable then waits for.
++	 */
++	rk->link = device_link_add(encoder->dev->dev, rk->dev,
++				   DL_FLAG_STATELESS);
++	if (!rk->link)
++		dev_warn(rk->dev, "no device link to the display\n");
++
++	return 0;
++}
++
++static void rk628_bridge_detach(struct drm_bridge *bridge)
++{
++	struct rk628_hdmi *rk = bridge_to_rk628(bridge);
++
++	if (rk->link) {
++		device_link_del(rk->link);
++		rk->link = NULL;
++	}
++}
++
++static enum drm_connector_status
++rk628_bridge_detect(struct drm_bridge *bridge, struct drm_connector *connector)
++{
++	struct rk628_hdmi *rk = bridge_to_rk628(bridge);
++
++	if (!rk628_ready(rk))
++		return connector_status_disconnected;
++
++	return (hdmi_readb(rk, HDMI_STATUS) & HOTPLUG_STATUS) ?
++		connector_status_connected : connector_status_disconnected;
++}
++
++static const struct drm_edid *
++rk628_bridge_edid_read(struct drm_bridge *bridge, struct drm_connector *connector)
++{
++	struct rk628_hdmi *rk = bridge_to_rk628(bridge);
++	const struct drm_edid *drm_edid;
++
++	drm_edid = drm_edid_read_ddc(connector, &rk->ddc);
++	if (!drm_edid)
++		dev_info(rk->dev, "failed to read the EDID\n");
++
++	return drm_edid;
++}
++
++static enum drm_mode_status
++rk628_bridge_mode_valid(struct drm_bridge *bridge,
++			const struct drm_display_info *info,
++			const struct drm_display_mode *mode)
++{
++	struct rk628_hdmi *rk = bridge_to_rk628(bridge);
++	long rounded;
++
++	if (mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLCLK |
++			   DRM_MODE_FLAG_DBLSCAN))
++		return MODE_NO_INTERLACE;
++
++	if (mode->clock > RK628_MAX_PIXEL_CLOCK)
++		return MODE_CLOCK_HIGH;
++	if (mode->clock < RK628_MIN_PIXEL_CLOCK)
++		return MODE_CLOCK_LOW;
++
++	/*
++	 * rk628d hdmitx below (including) 40MHz clock frequency
++	 * (800x600@60Hz), hsync and vsync can only output negative polarity
++	 */
++	if (rk->version == RK628D_VERSION && mode->clock <= 40000 &&
++	    mode->flags & (DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC))
++		return MODE_BAD;
++
++	/*
++	 * The scaler runs its output from its own PLL at the mode clock, so
++	 * the SoC must deliver the pixel clock closely: VESA allows 0.5 %.
++	 */
++	if (rk->dclk) {
++		rounded = clk_round_rate(rk->dclk, mode->clock * 1000);
++		if (rounded <= 0 ||
++		    abs_diff((unsigned long)rounded, mode->clock * 1000UL) >
++		    mode->clock * 1000UL / 200)
++			return MODE_NOCLOCK;
++	}
++
++	return MODE_OK;
++}
++
++static enum drm_mode_status
++rk628_bridge_tmds_char_rate_valid(const struct drm_bridge *bridge,
++				  const struct drm_display_mode *mode,
++				  unsigned long long tmds_rate)
++{
++	if (tmds_rate > RK628_MAX_PIXEL_CLOCK * 1000ULL)
++		return MODE_CLOCK_HIGH;
++
++	return MODE_OK;
++}
++
++static int rk628_bridge_atomic_check(struct drm_bridge *bridge,
++				     struct drm_bridge_state *bridge_state,
++				     struct drm_crtc_state *crtc_state,
++				     struct drm_connector_state *conn_state)
++{
++	struct drm_display_mode *adj = &crtc_state->adjusted_mode;
++
++	/*
++	 * The SoC always sends positive syncs to the RK628 (its default
++	 * input polarity); the transmitter outputs the polarity of the mode.
++	 */
++	adj->flags &= ~(DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NHSYNC |
++			DRM_MODE_FLAG_PVSYNC | DRM_MODE_FLAG_NVSYNC);
++	adj->flags |= DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
++
++	return 0;
++}
++
++static void rk628_mode_from_drm(struct rk628_mode *m,
++				const struct drm_display_mode *mode)
++{
++	m->clock = mode->clock;
++	m->hdisplay = mode->hdisplay;
++	m->hsync_start = mode->hsync_start;
++	m->hsync_end = mode->hsync_end;
++	m->htotal = mode->htotal;
++	m->vdisplay = mode->vdisplay;
++	m->vsync_start = mode->vsync_start;
++	m->vsync_end = mode->vsync_end;
++	m->vtotal = mode->vtotal;
++	m->flags = mode->flags;
++}
++
++static void rk628_bridge_atomic_enable(struct drm_bridge *bridge,
++				       struct drm_atomic_commit *state)
++{
++	struct rk628_hdmi *rk = bridge_to_rk628(bridge);
++	const struct drm_connector_state *conn_state;
++	const struct drm_crtc_state *crtc_state;
++	struct drm_connector *connector;
++	struct rk628_mode src, dst;
++	unsigned long dclk_rate;
++
++	connector = drm_atomic_get_new_connector_for_encoder(state,
++							     bridge->encoder);
++	if (WARN_ON(!connector))
++		return;
++	conn_state = drm_atomic_get_new_connector_state(state, connector);
++	if (WARN_ON(!conn_state || !conn_state->crtc))
++		return;
++	crtc_state = drm_atomic_get_new_crtc_state(state, conn_state->crtc);
++	if (WARN_ON(!crtc_state))
++		return;
++
++	if (!rk628_ready(rk))
++		return;
++
++	/* what the HDMI sink gets: the mode as asked, its own polarity */
++	rk628_mode_from_drm(&dst, &crtc_state->mode);
++	if (rk->version == RK628D_VERSION && dst.clock <= 40000) {
++		dst.flags &= ~(DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC);
++		dst.flags |= DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC;
++	}
++
++	/* what the SoC sends: same timing, positive syncs, its real clock */
++	rk628_mode_from_drm(&src, &crtc_state->adjusted_mode);
++	if (rk->dclk) {
++		dclk_rate = clk_get_rate(rk->dclk);
++		if (dclk_rate)
++			src.clock = DIV_ROUND_CLOSEST(dclk_rate, 1000);
++	}
++
++	mutex_lock(&rk->lock);
++
++	/* Mute video and audio output */
++	hdmi_modb(rk, HDMI_AV_MUTE, AUDIO_MUTE_MASK | VIDEO_BLACK_MASK,
++		  AUDIO_MUTE(1) | VIDEO_MUTE(1));
++
++	rk628_post_process_enable(rk, &src, &dst);
++
++	hdmi_writeb(rk, HDMI_HDCP_CTRL, HDMI_DVI(connector->display_info.is_hdmi));
++	rk628_hdmi_config_video_timing(rk, &dst);
++	rk628_hdmi_config_video_csc(rk);
++	drm_atomic_helper_connector_hdmi_update_infoframes(connector, state);
++
++	/*
++	 * Once the controller has an accurate timing the TMDS clock source
++	 * becomes the pixel clock: reprogram the DDC clock for it.
++	 */
++	rk->tmds_rate = (unsigned long)src.clock * 1000;
++	rk628_hdmi_i2c_init(rk);
++
++	hdmi_modb(rk, HDMI_AV_MUTE, VIDEO_BLACK_MASK, VIDEO_MUTE(0));
++	if (rk->audio_on)
++		hdmi_modb(rk, HDMI_AV_MUTE, AUDIO_MUTE_MASK | AUDIO_PD_MASK,
++			  AUDIO_MUTE(0) | AUDIO_PD(0));
++
++	rk628_hdmi_power_up(rk);
++	rk->video_on = true;
++
++	mutex_unlock(&rk->lock);
++
++	dev_info(rk->dev, "HDMI %dx%d@%dkHz (%s)\n", dst.hdisplay, dst.vdisplay,
++		 dst.clock, connector->display_info.is_hdmi ? "HDMI" : "DVI");
++}
++
++static void rk628_bridge_atomic_disable(struct drm_bridge *bridge,
++					struct drm_atomic_commit *state)
++{
++	struct rk628_hdmi *rk = bridge_to_rk628(bridge);
++
++	if (!rk628_ready(rk))
++		return;
++
++	mutex_lock(&rk->lock);
++	hdmi_modb(rk, HDMI_AV_MUTE, AUDIO_MUTE_MASK | VIDEO_BLACK_MASK,
++		  AUDIO_MUTE(1) | VIDEO_MUTE(1));
++	rk628_hdmi_standby(rk);
++	rk628_post_process_disable(rk);
++	rk->video_on = false;
++	mutex_unlock(&rk->lock);
++}
++
++static int rk628_bridge_clear_avi_infoframe(struct drm_bridge *bridge)
++{
++	struct rk628_hdmi *rk = bridge_to_rk628(bridge);
++
++	hdmi_writeb(rk, HDMI_CONTROL_PACKET_BUF_INDEX, INFOFRAME_AVI);
++	return 0;
++}
++
++static int rk628_bridge_write_avi_infoframe(struct drm_bridge *bridge,
++					    const u8 *buffer, size_t len)
++{
++	rk628_hdmi_write_packet(bridge_to_rk628(bridge), INFOFRAME_AVI,
++				buffer, len);
++	return 0;
++}
++
++static int rk628_bridge_clear_hdmi_infoframe(struct drm_bridge *bridge)
++{
++	struct rk628_hdmi *rk = bridge_to_rk628(bridge);
++
++	hdmi_modb(rk, HDMI_PACKET_SEND_AUTO, PACKET_VSI_EN_MASK,
++		  PACKET_VSI_EN(0));
++	return 0;
++}
++
++static int rk628_bridge_write_hdmi_infoframe(struct drm_bridge *bridge,
++					     const u8 *buffer, size_t len)
++{
++	struct rk628_hdmi *rk = bridge_to_rk628(bridge);
++
++	hdmi_modb(rk, HDMI_PACKET_SEND_AUTO, PACKET_VSI_EN_MASK,
++		  PACKET_VSI_EN(0));
++	rk628_hdmi_write_packet(rk, INFOFRAME_VSI, buffer, len);
++	hdmi_modb(rk, HDMI_PACKET_SEND_AUTO, PACKET_VSI_EN_MASK,
++		  PACKET_VSI_EN(1));
++	return 0;
++}
++
++static int rk628_bridge_clear_audio_infoframe(struct drm_bridge *bridge)
++{
++	return 0;
++}
++
++static int rk628_bridge_write_audio_infoframe(struct drm_bridge *bridge,
++					      const u8 *buffer, size_t len)
++{
++	rk628_hdmi_write_packet(bridge_to_rk628(bridge), INFOFRAME_AAI,
++				buffer, len);
++	return 0;
++}
++
++static int rk628_bridge_audio_prepare(struct drm_bridge *bridge,
++				      struct drm_connector *connector,
++				      struct hdmi_codec_daifmt *fmt,
++				      struct hdmi_codec_params *hparms)
++{
++	struct rk628_hdmi *rk = bridge_to_rk628(bridge);
++	int rate, n, channel;
++
++	if (fmt->fmt != HDMI_I2S)
++		return -EINVAL;
++
++	if (!rk628_ready(rk))
++		return -ENODEV;
++
++	if (hparms->channels < 3)
++		channel = I2S_CHANNEL_1_2;
++	else if (hparms->channels < 5)
++		channel = I2S_CHANNEL_3_4;
++	else if (hparms->channels < 7)
++		channel = I2S_CHANNEL_5_6;
++	else
++		channel = I2S_CHANNEL_7_8;
++
++	switch (hparms->sample_rate) {
++	case 32000:
++		rate = AUDIO_32K;
++		n = N_32K;
++		break;
++	case 44100:
++		rate = AUDIO_441K;
++		n = N_441K;
++		break;
++	case 48000:
++		rate = AUDIO_48K;
++		n = N_48K;
++		break;
++	case 88200:
++		rate = AUDIO_882K;
++		n = N_882K;
++		break;
++	case 96000:
++		rate = AUDIO_96K;
++		n = N_96K;
++		break;
++	case 176400:
++		rate = AUDIO_1764K;
++		n = N_1764K;
++		break;
++	case 192000:
++		rate = AUDIO_192K;
++		n = N_192K;
++		break;
++	default:
++		dev_err(rk->dev, "unsupported sample rate %d\n",
++			hparms->sample_rate);
++		return -EINVAL;
++	}
++
++	mutex_lock(&rk->lock);
++	/* I2S source */
++	hdmi_writeb(rk, HDMI_AUDIO_CTRL1, 0x01);
++	hdmi_writeb(rk, AUDIO_SAMPLE_RATE, rate);
++	hdmi_writeb(rk, AUDIO_I2S_MODE, I2S_MODE(I2S_STANDARD) |
++		    I2S_CHANNEL(channel));
++	hdmi_writeb(rk, AUDIO_I2S_MAP, 0x00);
++	hdmi_writeb(rk, AUDIO_I2S_SWAPS_SPDIF, 0);
++	hdmi_writeb(rk, AUDIO_N_H, (n >> 16) & 0x0f);
++	hdmi_writeb(rk, AUDIO_N_M, (n >> 8) & 0xff);
++	hdmi_writeb(rk, AUDIO_N_L, n & 0xff);
++	hdmi_writeb(rk, HDMI_AUDIO_CHANNEL_STATUS, AUDIO_STATUS_NLPCM(0));
++	mutex_unlock(&rk->lock);
++
++	return drm_atomic_helper_connector_hdmi_update_audio_infoframe(connector,
++								       &hparms->cea);
++}
++
++static void rk628_bridge_audio_shutdown(struct drm_bridge *bridge,
++					struct drm_connector *connector)
++{
++	struct rk628_hdmi *rk = bridge_to_rk628(bridge);
++
++	if (!rk->powered)
++		return;
++
++	mutex_lock(&rk->lock);
++	hdmi_modb(rk, HDMI_AV_MUTE, AUDIO_MUTE_MASK | AUDIO_PD_MASK,
++		  AUDIO_MUTE(1) | AUDIO_PD(1));
++	rk->audio_on = false;
++	mutex_unlock(&rk->lock);
++
++	drm_atomic_helper_connector_hdmi_clear_audio_infoframe(connector);
++}
++
++static int rk628_bridge_audio_mute(struct drm_bridge *bridge,
++				   struct drm_connector *connector,
++				   bool mute, int direction)
++{
++	struct rk628_hdmi *rk = bridge_to_rk628(bridge);
++
++	if (!rk->powered)
++		return -ENODEV;
++
++	mutex_lock(&rk->lock);
++	rk->audio_on = !mute;
++	hdmi_modb(rk, HDMI_AV_MUTE, AUDIO_MUTE_MASK | AUDIO_PD_MASK,
++		  AUDIO_MUTE(mute) | AUDIO_PD(mute));
++	mutex_unlock(&rk->lock);
++
++	return 0;
++}
++
++static const struct drm_bridge_funcs rk628_bridge_funcs = {
++	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
++	.atomic_create_state = drm_atomic_helper_bridge_create_state,
++	.attach = rk628_bridge_attach,
++	.detach = rk628_bridge_detach,
++	.atomic_check = rk628_bridge_atomic_check,
++	.atomic_enable = rk628_bridge_atomic_enable,
++	.atomic_disable = rk628_bridge_atomic_disable,
++	.mode_valid = rk628_bridge_mode_valid,
++	.detect = rk628_bridge_detect,
++	.edid_read = rk628_bridge_edid_read,
++	.hdmi_tmds_char_rate_valid = rk628_bridge_tmds_char_rate_valid,
++	.hdmi_clear_avi_infoframe = rk628_bridge_clear_avi_infoframe,
++	.hdmi_write_avi_infoframe = rk628_bridge_write_avi_infoframe,
++	.hdmi_clear_hdmi_infoframe = rk628_bridge_clear_hdmi_infoframe,
++	.hdmi_write_hdmi_infoframe = rk628_bridge_write_hdmi_infoframe,
++	.hdmi_clear_audio_infoframe = rk628_bridge_clear_audio_infoframe,
++	.hdmi_write_audio_infoframe = rk628_bridge_write_audio_infoframe,
++	.hdmi_audio_prepare = rk628_bridge_audio_prepare,
++	.hdmi_audio_shutdown = rk628_bridge_audio_shutdown,
++	.hdmi_audio_mute_stream = rk628_bridge_audio_mute,
++};
++
++static irqreturn_t rk628_irq_thread(int irq, void *dev_id)
++{
++	struct rk628_hdmi *rk = dev_id;
++	u32 status;
++
++	status = hdmi_readb(rk, HDMI_STATUS);
++	if (status & INT_HOTPLUG)
++		hdmi_modb(rk, HDMI_STATUS, INT_HOTPLUG, INT_HOTPLUG);
++	/* clear the hdmitx interrupt in the GRF */
++	rk628_write(rk, GRF_INTR0_CLR_EN, 0x00040004);
++
++	if (status & INT_HOTPLUG)
++		drm_bridge_hpd_notify(&rk->bridge,
++				      (status & HOTPLUG_STATUS) ?
++				      connector_status_connected :
++				      connector_status_disconnected);
++
++	return IRQ_HANDLED;
++}
++
++static int rk628_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct rk628_hdmi *rk;
++	int ret;
++
++	rk = devm_drm_bridge_alloc(dev, struct rk628_hdmi, bridge,
++				   &rk628_bridge_funcs);
++	if (IS_ERR(rk))
++		return PTR_ERR(rk);
++
++	rk->dev = dev;
++	rk->client = client;
++	i2c_set_clientdata(client, rk);
++	mutex_init(&rk->lock);
++	mutex_init(&rk->ddc_lock);
++	INIT_WORK(&rk->init_work, rk628_init_work);
++
++	rk->regmap = devm_regmap_init_i2c(client, &rk628_regmap_config);
++	if (IS_ERR(rk->regmap))
++		return dev_err_probe(dev, PTR_ERR(rk->regmap), "regmap\n");
++
++	rk->soc_24m = devm_clk_get_optional_enabled(dev, "soc_24M");
++	if (IS_ERR(rk->soc_24m))
++		return dev_err_probe(dev, PTR_ERR(rk->soc_24m), "soc_24M\n");
++
++	rk->dclk = devm_clk_get_optional(dev, "dclk");
++	if (IS_ERR(rk->dclk))
++		return dev_err_probe(dev, PTR_ERR(rk->dclk), "dclk\n");
++
++	rk->enable_gpio = devm_gpiod_get_optional(dev, "enable", GPIOD_ASIS);
++	if (IS_ERR(rk->enable_gpio))
++		return dev_err_probe(dev, PTR_ERR(rk->enable_gpio), "enable\n");
++
++	rk->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
++	if (IS_ERR(rk->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(rk->reset_gpio), "reset\n");
++
++	mutex_lock(&rk->lock);
++	ret = rk628_hw_init(rk);
++	mutex_unlock(&rk->lock);
++	if (ret)
++		/*
++		 * Keep going: the bridge must exist or the display pipeline
++		 * (built-in screen included) never binds. A dead chip just
++		 * reports nothing connected.
++		 */
++		dev_warn(dev, "RK628 not responding, HDMI unavailable\n");
++	else
++		dev_info(dev, "RK628%s, rgb in, hdmi out\n",
++			 rk->version == RK628F_VERSION ? "F/H" : "D/E");
++
++	rk->ddc.owner = THIS_MODULE;
++	rk->ddc.dev.parent = dev;
++	rk->ddc.algo = &rk628_ddc_algorithm;
++	strscpy(rk->ddc.name, "RK628 HDMI", sizeof(rk->ddc.name));
++	i2c_set_adapdata(&rk->ddc, rk);
++	ret = devm_i2c_add_adapter(dev, &rk->ddc);
++	if (ret)
++		return dev_err_probe(dev, ret, "DDC adapter\n");
++
++	rk->bridge.of_node = dev->of_node;
++	rk->bridge.type = DRM_MODE_CONNECTOR_HDMIA;
++	rk->bridge.vendor = "Rockchip";
++	rk->bridge.product = "RK628";
++	rk->bridge.ddc = &rk->ddc;
++	rk->bridge.ops = DRM_BRIDGE_OP_DETECT | DRM_BRIDGE_OP_EDID |
++			 DRM_BRIDGE_OP_HDMI;
++
++	if (client->irq > 0) {
++		ret = devm_request_threaded_irq(dev, client->irq, NULL,
++						rk628_irq_thread,
++						IRQF_ONESHOT | IRQF_NO_AUTOEN,
++						dev_name(dev), rk);
++		if (ret)
++			return dev_err_probe(dev, ret, "irq\n");
++		rk->bridge.ops |= DRM_BRIDGE_OP_HPD;
++		if (rk->powered)
++			enable_irq(client->irq);
++	}
++
++	if (of_property_present(dev->of_node, "#sound-dai-cells")) {
++		rk->bridge.ops |= DRM_BRIDGE_OP_HDMI_AUDIO;
++		rk->bridge.hdmi_audio_dev = dev;
++		/* SAI1 drives a single data lane */
++		rk->bridge.hdmi_audio_max_i2s_playback_channels = 2;
++		rk->bridge.hdmi_audio_dai_port = -1;
++	}
++
++	return devm_drm_bridge_add(dev, &rk->bridge);
++}
++
++static void rk628_remove(struct i2c_client *client)
++{
++	struct rk628_hdmi *rk = i2c_get_clientdata(client);
++
++	cancel_work_sync(&rk->init_work);
++	if (rk->powered) {
++		if (client->irq > 0)
++			disable_irq(client->irq);
++		rk628_power_off(rk);
++		rk->powered = false;
++	}
++}
++
++static void rk628_shutdown(struct i2c_client *client)
++{
++	struct rk628_hdmi *rk = i2c_get_clientdata(client);
++
++	if (!rk)
++		return;
++	cancel_work_sync(&rk->init_work);
++	if (rk->powered) {
++		if (client->irq > 0)
++			disable_irq(client->irq);
++		rk628_hdmi_standby(rk);
++		rk628_power_off(rk);
++		rk->powered = false;
++	}
++}
++
++static int rk628_suspend(struct device *dev)
++{
++	struct rk628_hdmi *rk = dev_get_drvdata(dev);
++
++	cancel_work_sync(&rk->init_work);
++	if (rk->client->irq > 0 && rk->powered)
++		disable_irq(rk->client->irq);
++
++	mutex_lock(&rk->lock);
++	if (rk->powered) {
++		rk628_hdmi_standby(rk);
++		rk628_power_off(rk);
++		rk->powered = false;
++	}
++	mutex_unlock(&rk->lock);
++
++	return 0;
++}
++
++static int rk628_resume(struct device *dev)
++{
++	struct rk628_hdmi *rk = dev_get_drvdata(dev);
++
++	/*
++	 * Bringing the chip up takes ~45 ms of reset sequencing: do it off
++	 * the resume path. Anything that needs the chip waits for it.
++	 */
++	if (rk->alive)
++		schedule_work(&rk->init_work);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(rk628_pm_ops, rk628_suspend, rk628_resume);
++
++static const struct of_device_id rk628_of_match[] = {
++	{ .compatible = "rockchip,rk628" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, rk628_of_match);
++
++static const struct i2c_device_id rk628_i2c_id[] = {
++	{ "rk628" },
++	{}
++};
++MODULE_DEVICE_TABLE(i2c, rk628_i2c_id);
++
++static struct i2c_driver rk628_driver = {
++	.driver = {
++		.name = "rk628-hdmi",
++		.of_match_table = rk628_of_match,
++		.pm = pm_sleep_ptr(&rk628_pm_ops),
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
++	},
++	.probe = rk628_probe,
++	.remove = rk628_remove,
++	.shutdown = rk628_shutdown,
++	.id_table = rk628_i2c_id,
++};
++module_i2c_driver(rk628_driver);
++
++MODULE_DESCRIPTION("Rockchip RK628 RGB to HDMI bridge");
++MODULE_LICENSE("GPL");
+diff -uNr a/drivers/gpu/drm/bridge/rk628-hdmi.h b/drivers/gpu/drm/bridge/rk628-hdmi.h
+--- a/drivers/gpu/drm/bridge/rk628-hdmi.h
++++ b/drivers/gpu/drm/bridge/rk628-hdmi.h
+@@ -0,0 +1,263 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Rockchip RK628 registers used by the rgb-in / hdmi-out route.
++ * From the Rockchip BSP 5.10 misc/rk628 driver headers.
++ *
++ * Copyright (c) 2020 Rockchip Electronics Co., Ltd.
++ */
++
++#ifndef _RK628_HDMI_H
++#define _RK628_HDMI_H
++
++#include <linux/bits.h>
++
++#define UPDATE(x, h, l)		(((x) << (l)) & GENMASK((h), (l)))
++#define HIWORD_UPDATE(v, h, l)	((((v) << (l)) & GENMASK((h), (l))) | \
++				 (GENMASK((h), (l)) << 16))
++
++#define RK628D_VERSION			0x20200326
++#define RK628F_VERSION			0x20230321
++
++#define INPUT_MODE_RGB			3
++#define OUTPUT_MODE_HDMI		3
++
++/* GRF */
++#define GRF_SYSTEM_CON0			0x0000
++#define SW_VSYNC_POL_MASK		BIT(26)
++#define SW_VSYNC_POL(x)			UPDATE(x, 26, 26)
++#define SW_HSYNC_POL_MASK		BIT(25)
++#define SW_HSYNC_POL(x)			UPDATE(x, 25, 25)
++#define SW_OUTPUT_MODE_MASK		GENMASK(5, 3)
++#define SW_OUTPUT_MODE(x)		UPDATE(x, 5, 3)
++#define SW_HDMITX_EN_MASK		BIT(5)
++#define SW_HDMITX_EN(x)			UPDATE(x, 5, 5)
++#define SW_INPUT_MODE_MASK		GENMASK(2, 0)
++#define SW_INPUT_MODE(x)		UPDATE(x, 2, 0)
++#define GRF_SCALER_CON0			0x0010
++#define SCL_VER_DOWN_MODE(x)		HIWORD_UPDATE(x, 8, 8)
++#define SCL_HOR_DOWN_MODE(x)		HIWORD_UPDATE(x, 7, 7)
++#define SCL_VER_MODE(x)			HIWORD_UPDATE(x, 4, 3)
++#define SCL_HOR_MODE(x)			HIWORD_UPDATE(x, 2, 1)
++#define SCL_EN(x)			HIWORD_UPDATE(x, 0, 0)
++#define GRF_SCALER_CON1			0x0014
++#define SCL_V_FACTOR(x)			UPDATE(x, 31, 16)
++#define SCL_H_FACTOR(x)			UPDATE(x, 15, 0)
++#define GRF_SCALER_CON2			0x0018
++#define DSP_FRAME_VST(x)		UPDATE(x, 28, 16)
++#define DSP_FRAME_HST(x)		UPDATE(x, 12, 0)
++#define GRF_SCALER_CON3			0x001c
++#define DSP_HS_END(x)			UPDATE(x, 23, 16)
++#define DSP_HTOTAL(x)			UPDATE(x, 12, 0)
++#define GRF_SCALER_CON4			0x0020
++#define DSP_HACT_ST(x)			UPDATE(x, 28, 16)
++#define DSP_HACT_END(x)			UPDATE(x, 12, 0)
++#define GRF_SCALER_CON5			0x0024
++#define DSP_VS_END(x)			UPDATE(x, 23, 16)
++#define DSP_VTOTAL(x)			UPDATE(x, 12, 0)
++#define GRF_SCALER_CON6			0x0028
++#define DSP_VACT_ST(x)			UPDATE(x, 28, 16)
++#define DSP_VACT_END(x)			UPDATE(x, 12, 0)
++#define GRF_SCALER_CON7			0x002c
++#define DSP_HBOR_ST(x)			UPDATE(x, 28, 16)
++#define DSP_HBOR_END(x)			UPDATE(x, 12, 0)
++#define GRF_SCALER_CON8			0x0030
++#define DSP_VBOR_ST(x)			UPDATE(x, 28, 16)
++#define DSP_VBOR_END(x)			UPDATE(x, 12, 0)
++#define GRF_POST_PROC_CON		0x0034
++#define SW_HDMITX_VSYNC_POL		BIT(17)
++#define SW_HDMITX_HSYNC_POL		BIT(16)
++#define SW_HDMITX_VCLK_PLLREF_SEL_MASK	BIT(4)
++#define SW_HDMITX_VCLK_PLLREF_SEL(x)	UPDATE(x, 4, 4)
++#define GRF_CSC_CTRL_CON		0x0038
++#define SW_FROM_CSC_MATRIX_EN(x)	HIWORD_UPDATE(x, 11, 11)
++#define SW_R2Y_EN(x)			HIWORD_UPDATE(x, 4, 4)
++#define SW_Y2R_EN(x)			HIWORD_UPDATE(x, 0, 0)
++#define GRF_RGB_DEC_CON0		0x0040
++#define SW_HRES_MASK			GENMASK(28, 16)
++#define SW_HRES(x)			UPDATE(x, 28, 16)
++#define GRF_BT1120_DCLK_DELAY_CON0	0x0058
++#define GRF_BT1120_DCLK_DELAY_CON1	0x005c
++#define GRF_GPIO0AB_SEL_CON		0x0070
++#define GRF_GPIO2AB_SEL_CON		0x0078
++#define GRF_GPIO2C_SEL_CON		0x007c
++#define GRF_GPIO3AB_SEL_CON		0x0080
++#define GRF_GPIO2C_P_CON		0x00b0
++#define GRF_GPIO3A_P_CON		0x00b4
++#define GRF_INTR0_EN			0x0100
++#define GRF_INTR0_CLR_EN		0x0104
++#define GRF_SYSTEM_STATUS0		0x0120
++#define I2C_ONLY_FLAG			BIT(6)
++#define GRF_RGB_RX_DBG_MEAS0		0x0170
++#define RGB_RX_MODET_EN			BIT(1)
++#define RGB_RX_DCLK_EN			BIT(0)
++#define GRF_RGB_RX_DBG_MEAS3		0x017c
++#define RGB_RX_CNT_EN_MASK		BIT(0)
++#define RGB_RX_CNT_EN(x)		UPDATE(x, 0, 0)
++#define GRF_SOC_VERSION			0x0200
++
++/* HDMI TX (Inno), byte registers on a 4 byte stride */
++#define HDMI_BASE			0x70000
++#define HDMITX_REG(x)			((x) * 4 + HDMI_BASE)
++
++#define DDC_SEGMENT_ADDR		0x30
++#define HDMI_SCL_RATE			(100 * 1000)
++#define DDC_BUS_FREQ_L			HDMITX_REG(0x4b)
++#define DDC_BUS_FREQ_H			HDMITX_REG(0x4c)
++
++#define HDMI_SYS_CTRL			HDMITX_REG(0x00)
++#define RST_ANALOG_MASK			BIT(6)
++#define NOT_RST_ANALOG(x)		UPDATE(x, 6, 6)
++#define RST_DIGITAL_MASK		BIT(5)
++#define NOT_RST_DIGITAL(x)		UPDATE(x, 5, 5)
++#define REG_CLK_INV_MASK		BIT(4)
++#define REG_CLK_INV(x)			UPDATE(x, 4, 4)
++#define REG_CLK_SOURCE_MASK		BIT(2)
++#define REG_CLK_SOURCE(x)		UPDATE(x, 2, 2)
++#define POWER_MASK			BIT(1)
++#define PWR_OFF(x)			UPDATE(x, 1, 1)
++#define INT_POL_MASK			BIT(0)
++#define INT_POL(x)			UPDATE(x, 0, 0)
++
++#define HDMI_VIDEO_CONTROL1		HDMITX_REG(0x01)
++#define VIDEO_INPUT_SDR_RGB444		UPDATE(0x0, 3, 1)
++#define DE_SOURCE(x)			UPDATE(x, 0, 0)
++#define HDMI_VIDEO_CONTROL2		HDMITX_REG(0x02)
++#define VIDEO_OUTPUT_RRGB444		UPDATE(0x0, 7, 6)
++#define VIDEO_INPUT_8BITS		UPDATE(0x3, 5, 4)
++#define VIDEO_INPUT_CSP(x)		UPDATE(x, 0, 0)
++#define HDMI_VIDEO_CONTROL		HDMITX_REG(0x03)
++#define VIDEO_AUTO_CSC_MASK		BIT(7)
++#define VIDEO_AUTO_CSC(x)		UPDATE(x, 7, 7)
++#define VIDEO_C0_C2_SWAP_MASK		BIT(0)
++#define VIDEO_C0_C2_SWAP(x)		UPDATE(x, 0, 0)
++#define C0_C2_CHANGE_DISABLE		1
++#define AUTO_CSC_DISABLE		0
++#define HDMI_VIDEO_CONTROL3		HDMITX_REG(0x04)
++#define COLOR_DEPTH_NOT_INDICATED(x)	UPDATE(x, 4, 4)
++#define SOF_DISABLE(x)			UPDATE(x, 3, 3)
++
++#define HDMI_AV_MUTE			HDMITX_REG(0x05)
++#define AUDIO_PD_MASK			BIT(2)
++#define AUDIO_PD(x)			UPDATE(x, 2, 2)
++#define AUDIO_MUTE_MASK			BIT(1)
++#define AUDIO_MUTE(x)			UPDATE(x, 1, 1)
++#define VIDEO_BLACK_MASK		BIT(0)
++#define VIDEO_MUTE(x)			UPDATE(x, 0, 0)
++
++#define HDMI_VIDEO_TIMING_CTL		HDMITX_REG(0x08)
++#define HSYNC_POLARITY(x)		UPDATE(x, 3, 3)
++#define VSYNC_POLARITY(x)		UPDATE(x, 2, 2)
++#define EXTERANL_VIDEO(x)		UPDATE(x, 0, 0)
++#define HDMI_VIDEO_EXT_HTOTAL_L		HDMITX_REG(0x09)
++#define HDMI_VIDEO_EXT_HTOTAL_H		HDMITX_REG(0x0a)
++#define HDMI_VIDEO_EXT_HBLANK_L		HDMITX_REG(0x0b)
++#define HDMI_VIDEO_EXT_HBLANK_H		HDMITX_REG(0x0c)
++#define HDMI_VIDEO_EXT_HDELAY_L		HDMITX_REG(0x0d)
++#define HDMI_VIDEO_EXT_HDELAY_H		HDMITX_REG(0x0e)
++#define HDMI_VIDEO_EXT_HDURATION_L	HDMITX_REG(0x0f)
++#define HDMI_VIDEO_EXT_HDURATION_H	HDMITX_REG(0x10)
++#define HDMI_VIDEO_EXT_VTOTAL_L		HDMITX_REG(0x11)
++#define HDMI_VIDEO_EXT_VTOTAL_H		HDMITX_REG(0x12)
++#define HDMI_VIDEO_EXT_VBLANK		HDMITX_REG(0x13)
++#define HDMI_VIDEO_EXT_VDELAY		HDMITX_REG(0x14)
++#define HDMI_VIDEO_EXT_VDURATION	HDMITX_REG(0x15)
++
++#define HDMI_AUDIO_CTRL1		HDMITX_REG(0x35)
++#define AUDIO_SAMPLE_RATE		HDMITX_REG(0x37)
++#define AUDIO_32K			0x3
++#define AUDIO_441K			0x0
++#define AUDIO_48K			0x2
++#define AUDIO_882K			0x8
++#define AUDIO_96K			0xa
++#define AUDIO_1764K			0xc
++#define AUDIO_192K			0xe
++#define AUDIO_I2S_MODE			HDMITX_REG(0x38)
++#define I2S_CHANNEL_1_2			1
++#define I2S_CHANNEL_3_4			3
++#define I2S_CHANNEL_5_6			7
++#define I2S_CHANNEL_7_8			0xf
++#define I2S_CHANNEL(x)			UPDATE(x, 5, 2)
++#define I2S_STANDARD			0
++#define I2S_MODE(x)			UPDATE(x, 1, 0)
++#define AUDIO_I2S_MAP			HDMITX_REG(0x39)
++#define AUDIO_I2S_SWAPS_SPDIF		HDMITX_REG(0x3a)
++#define N_32K				0x1000
++#define N_441K				0x1880
++#define N_882K				0x3100
++#define N_1764K				0x6200
++#define N_48K				0x1800
++#define N_96K				0x3000
++#define N_192K				0x6000
++#define HDMI_AUDIO_CHANNEL_STATUS	HDMITX_REG(0x3e)
++#define AUDIO_STATUS_NLPCM(x)		UPDATE(x, 7, 7)
++#define AUDIO_N_H			HDMITX_REG(0x3f)
++#define AUDIO_N_M			HDMITX_REG(0x40)
++#define AUDIO_N_L			HDMITX_REG(0x41)
++
++#define HDMI_EDID_SEGMENT_POINTER	HDMITX_REG(0x4d)
++#define HDMI_EDID_WORD_ADDR		HDMITX_REG(0x4e)
++#define HDMI_EDID_FIFO_OFFSET		HDMITX_REG(0x4f)
++#define HDMI_EDID_FIFO_ADDR		HDMITX_REG(0x50)
++
++#define HDMI_HDCP_CTRL			HDMITX_REG(0x52)
++#define HDMI_DVI(x)			UPDATE(x, 1, 1)
++
++#define HDMI_PACKET_SEND_AUTO		HDMITX_REG(0x9d)
++#define PACKET_VSI_EN_MASK		BIT(4)
++#define PACKET_VSI_EN(x)		UPDATE(x, 4, 4)
++#define HDMI_CONTROL_PACKET_BUF_INDEX	HDMITX_REG(0x9f)
++#define INFOFRAME_VSI			0x05
++#define INFOFRAME_AVI			0x06
++#define INFOFRAME_AAI			0x08
++#define HDMI_CONTROL_PACKET_ADDR	HDMITX_REG(0xa0)
++#define HDMI_MAXIMUM_INFO_FRAME_SIZE	0x11
++
++#define HDMI_INTERRUPT_MASK1		HDMITX_REG(0xc0)
++#define INT_EDID_READY_MASK		BIT(2)
++#define HDMI_INTERRUPT_STATUS1		HDMITX_REG(0xc1)
++#define INT_EDID_READY			BIT(2)
++
++#define HDMI_STATUS			HDMITX_REG(0xc8)
++#define HOTPLUG_STATUS			BIT(7)
++#define MASK_INT_HOTPLUG_MASK		BIT(5)
++#define MASK_INT_HOTPLUG(x)		UPDATE(x, 5, 5)
++#define INT_HOTPLUG			BIT(1)
++
++#define HDMI_PHY_SYNC			HDMITX_REG(0xce)
++#define HDMI_PHY_SYS_CTL		HDMITX_REG(0xe0)
++#define HDMI_PHY_CHG_PWR		HDMITX_REG(0xe1)
++#define HDMI_PHY_DRIVER			HDMITX_REG(0xe2)
++#define HDMI_PHY_PRE_EMPHASIS		HDMITX_REG(0xe3)
++#define PHY_FEEDBACK_DIV_RATIO_LOW	HDMITX_REG(0xe7)
++#define PHY_FEEDBACK_DIV_RATIO_HIGH	HDMITX_REG(0xe8)
++#define HDMI_PHY_PRE_DIV_RATIO		HDMITX_REG(0xed)
++
++/* CRU */
++#define CRU_REG(x)			((x) + 0xc0000)
++#define CRU_CPLL_CON0			CRU_REG(0x0000)
++#define PLL_BYPASS_MASK			BIT(15)
++#define PLL_POSTDIV1_MASK		GENMASK(14, 12)
++#define PLL_POSTDIV1_SHIFT		12
++#define PLL_FBDIV_MASK			GENMASK(11, 0)
++#define PLL_FBDIV_SHIFT			0
++#define CRU_CPLL_CON1			CRU_REG(0x0004)
++#define PLL_DSMPD_MASK			BIT(12)
++#define PLL_DSMPD_SHIFT			12
++#define PLL_POSTDIV2_MASK		GENMASK(8, 6)
++#define PLL_POSTDIV2_SHIFT		6
++#define PLL_REFDIV_MASK			GENMASK(5, 0)
++#define PLL_REFDIV_SHIFT		0
++#define CRU_CPLL_CON2			CRU_REG(0x0008)
++#define PLL_FRAC_MASK			GENMASK(23, 0)
++#define PLL_FRAC_SHIFT			0
++#define CRU_GPLL_CON0			CRU_REG(0x0020)
++#define CRU_MODE_CON00			CRU_REG(0x0060)
++#define CLK_CPLL_MODE_MASK		BIT(0)
++#define CLK_CPLL_MODE_SHIFT		0
++#define CLK_CPLL_MODE_OSC		0
++#define CRU_CLKSEL_CON00		CRU_REG(0x0080)
++#define CRU_CLKSEL_CON13		CRU_REG(0x00b4)	/* sclk_vop m/n */
++#define CRU_CLKSEL_CON14		CRU_REG(0x00b8)	/* clk_rx_read m/n */
++#define CRU_MAX_REGISTER		CRU_REG(0x0210)
++
++#endif

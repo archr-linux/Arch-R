@@ -1,0 +1,3 @@
+# RK3562 (AISLPC): HDMI hotplug on the RK628 bridge. archr-hdmi-switch moves
+# picture and sound to HDMI and back, like the factory firmware.
+ACTION=="change", SUBSYSTEM=="drm", KERNEL=="card0", ENV{HOTPLUG}=="1", RUN+="/usr/bin/systemctl --no-block start archr-hdmi-switch.service"

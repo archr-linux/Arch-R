@@ -389,6 +389,25 @@
 		};
 	};
 
+	/*
+	 * HDMI audio: SAI1 (i2s1m1 pins, one data lane) into the RK628
+	 * (fab rk628-sound l.6060, "rockchip,hdmi-rk628", mclk-fs 128).
+	 */
+	hdmi_sound: hdmi-sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "rk628-hdmi";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,mclk-fs = <128>;
+
+		simple-audio-card,cpu {
+			sound-dai = <&sai1>;
+		};
+
+		simple-audio-card,codec {
+			sound-dai = <&rk628>;
+		};
+	};
+
 	/* LED MCU of the sticks (UART1, 9600 8N1), RELATORIO 5.3. */
 	vcc_led: regulator-vcc-led {
 		compatible = "regulator-fixed";
@@ -842,6 +861,41 @@
 };
 
 /*
+ * HDMI: the RK3562 has no HDMI of its own; its parallel RGB output (VOP
+ * port 0, the same video port as the DSI panel) feeds an RK628 RGB to HDMI
+ * bridge on I2C4 (fab i2c@ffa30000/rk628@50 l.3565, rgb l.1446). 24 MHz
+ * reference from ref_clk_out (GPIO0_A0), enable GPIO3_C0, reset GPIO3_C1,
+ * interrupt GPIO3_C2. "dclk" is only read, to retime the bridge to the
+ * pixel clock the SoC really delivers.
+ */
+&i2c4 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	rk628: hdmi-bridge@50 {
+		compatible = "rockchip,rk628";
+		reg = <0x50>;
+		interrupt-parent = <&gpio3>;
+		interrupts = <RK_PC2 IRQ_TYPE_LEVEL_HIGH>;
+		enable-gpios = <&gpio3 RK_PC0 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpio3 RK_PC1 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&rk628_reset>, <&ref_pins>;
+		assigned-clocks = <&cru CLK_PMU1_WIFI>;
+		assigned-clock-rates = <24000000>;
+		clocks = <&cru CLK_PMU1_WIFI>, <&cru DCLK_VOP>;
+		clock-names = "soc_24M", "dclk";
+		#sound-dai-cells = <0>;
+
+		port {
+			rk628_in_rgb: endpoint {
+				remote-endpoint = <&vp0_out_rgb>;
+			};
+		};
+	};
+};
+
+/*
  * Type-C port controller HUSB311 (RT1711H compatible), v14 boards only
  * (fab i2c@ffa10000 l.868-910). On a v10 board the probe fails with an I2C
  * error and nothing else depends on it: the RK817 sees VBUS by itself, and
@@ -928,6 +982,12 @@
 		};
 	};
 
+	hdmi {
+		rk628_reset: rk628-reset {
+			rockchip,pins = <3 RK_PC1 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
 	leds {
 		charge_led_pins: charge-led-pins {
 			rockchip,pins = <3 RK_PA0 RK_FUNC_GPIO &pcfg_pull_up>,
@@ -994,6 +1054,13 @@
 &sai0 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&i2s0m0_lrck &i2s0m0_sclk &i2s0m0_sdi0 &i2s0m0_sdo0>;
+	status = "okay";
+};
+
+/* Factory SAI1 (HDMI audio) uses the m1 pins, SDO0 only (fab sai@ff810000). */
+&sai1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2s1m1_mclk &i2s1m1_sclk &i2s1m1_lrck &i2s1m1_sdo0>;
 	status = "okay";
 };
 
@@ -1202,6 +1269,9 @@
 &vop {
 	assigned-clocks = <&cru PLL_VPLL>, <&cru DCLK_VOP>;
 	assigned-clock-parents = <0>, <&cru PLL_VPLL>;
+	/* RGB888 to the RK628 (fab rgb pinctrl vo-pins) */
+	pinctrl-names = "default";
+	pinctrl-0 = <&vo_pins>;
 	status = "okay";
 };
 
@@ -1217,6 +1287,12 @@
 	vp0_out_dsi: endpoint@ROCKCHIP_VOP2_EP_MIPI0 {
 		reg = <ROCKCHIP_VOP2_EP_MIPI0>;
 		remote-endpoint = <&dsi_in_vp0>;
+	};
+
+	/* DSI and RGB share VP0: one of them is on at a time. */
+	vp0_out_rgb: endpoint@ROCKCHIP_VOP2_EP_RGB0 {
+		reg = <ROCKCHIP_VOP2_EP_RGB0>;
+		remote-endpoint = <&rk628_in_rgb>;
 	};
 };
 

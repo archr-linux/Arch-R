@@ -1,0 +1,103 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# RK3562 (AISLPC): HDMI through the RK628 bridge, as the factory firmware
+# does it. A display on HDMI takes picture and sound, the built-in screen
+# goes off (DSI and RGB share the one video port, so there is no mirror);
+# without it, picture and sound come back to the console.
+# Run by udev on every DRM hotplug and once when the session starts.
+
+. /etc/profile
+
+STATUS=/sys/class/drm/card0-HDMI-A-1/status
+[ -r "${STATUS}" ] || exit 0
+
+HDMI=HDMI-A-1
+DSI=DSI-1
+STATE=/run/archr-hdmi.state
+
+# The compositor (and PipeWire) may still be starting.
+wait_for() {
+  i=0
+  while [ ${i} -lt 30 ]; do
+    "$@" >/dev/null 2>&1 && return 0
+    sleep 0.5
+    i=$((i + 1))
+  done
+  return 1
+}
+
+set_audio() {
+  # $1: hdmi or speaker. The HDMI card is "rk628-hdmi", the speaker "rk817_int".
+  wait_for pactl info || return
+  sink=""
+  i=0
+  while [ -z "${sink}" ] && [ ${i} -lt 10 ]; do
+    if [ "$1" = hdmi ]; then
+      sink=$(pactl list short sinks | awk '/hdmi-sound/ {print $2; exit}')
+    else
+      sink=$(pactl list short sinks | awk '!/hdmi-sound/ {print $2; exit}')
+    fi
+    [ -n "${sink}" ] || sleep 0.5
+    i=$((i + 1))
+  done
+  [ -n "${sink}" ] || return
+  pactl set-default-sink "${sink}"
+  # Streams already playing follow the new output.
+  pactl list short sink-inputs | while read -r id _; do
+    pactl move-sink-input "${id}" "${sink}" 2>/dev/null
+  done
+}
+
+output_active() {
+  swaymsg -r -t get_outputs |
+    jq -e --arg n "$1" '.[] | select(.name == $n) | .active' >/dev/null
+}
+
+apply() {
+  state=$(cat "${STATUS}")
+  if [ "${state}" = connected ]; then
+    # Free the video port first: one output at a time.
+    swaymsg "output ${DSI} disable" >/dev/null 2>&1
+    if ! swaymsg "output ${HDMI} enable, output ${HDMI} transform normal, output ${HDMI} bg #000000 solid_color" >/dev/null 2>&1 ||
+       ! output_active "${HDMI}"; then
+      # The display gave no usable mode: stay on the built-in screen.
+      swaymsg "output ${DSI} enable" >/dev/null 2>&1
+      set_audio speaker
+      echo failed >"${STATE}"
+      return
+    fi
+    set_audio hdmi
+  else
+    # At boot without a display nothing needs to move: no modeset.
+    if ! output_active "${DSI}" || output_active "${HDMI}"; then
+      swaymsg "output ${HDMI} disable" >/dev/null 2>&1
+      swaymsg "output ${DSI} enable" >/dev/null 2>&1
+    fi
+    set_audio speaker
+  fi
+  echo "${state}" >"${STATE}"
+}
+
+wait_for swaymsg -t get_version || exit 0
+
+sleep 0.5
+last=$(cat "${STATE}" 2>/dev/null)
+now=$(cat "${STATUS}")
+[ "${now}" = "${last}" ] && [ "$1" != "--force" ] && exit 0
+
+apply
+# The cable may still be settling (the uevent can come before the status
+# does, and plugs bounce): check again for a little while.
+for _ in 1 2 3; do
+  sleep 1
+  [ "$(cat "${STATUS}")" = "$(cat "${STATE}" 2>/dev/null)" ] || apply
+done
+
+# The launcher draws for the output it started on: the session starts it
+# again on the new one. Games keep running; sway hands them the new output.
+if [ "${last}" != "" ] && pidof archr-launcher >/dev/null; then
+  killall archr-launcher
+fi
+exit 0

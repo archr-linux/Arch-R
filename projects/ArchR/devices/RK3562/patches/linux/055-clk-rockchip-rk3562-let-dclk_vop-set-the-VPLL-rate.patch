@@ -1,0 +1,29 @@
+From: ArchR <https://github.com/archr-linux/Arch-R>
+Subject: [PATCH] clk: rockchip: rk3562: let dclk_vop set the VPLL rate
+
+dclk_vop is only an integer divider of VPLL. The boards with a DSI panel
+assign VPLL to an exact multiple of the panel clock (1464 MHz / 24 for
+61 MHz, 1536 MHz / 20 for 76.8 MHz), and the divider keeps an exact
+parent rate without touching it, so they see no change. HDMI through the
+RK628 needs the CEA clocks (74.25, 148.5 MHz...), which no divider of
+those VPLL rates gives within the 0.5 % a sink tolerates: let the rate
+request reach VPLL, as the vendor kernel does.
+---
+diff -uNr a/drivers/clk/rockchip/clk-rk3562.c b/drivers/clk/rockchip/clk-rk3562.c
+--- a/drivers/clk/rockchip/clk-rk3562.c
++++ b/drivers/clk/rockchip/clk-rk3562.c
+@@ -1029,7 +1029,13 @@
+ 			RK3562_CLKGATE_CON(13), 6, GFLAGS),
+ 	GATE(HCLK_VOP, "hclk_vop", "hclk_vo_pre", 0,
+ 			RK3562_CLKGATE_CON(13), 7, GFLAGS),
+-	COMPOSITE(DCLK_VOP, "dclk_vop", gpll_dmyhpll_vpll_apll_p, CLK_SET_RATE_NO_REPARENT,
++	/*
++	 * The DSI panel boards set VPLL to an exact multiple of the panel
++	 * clock (the divider then keeps it); HDMI modes through the RK628
++	 * need their own rate, so let dclk_vop move VPLL.
++	 */
++	COMPOSITE(DCLK_VOP, "dclk_vop", gpll_dmyhpll_vpll_apll_p,
++			CLK_SET_RATE_NO_REPARENT | CLK_SET_RATE_PARENT,
+ 			RK3562_CLKSEL_CON(30), 14, 2, MFLAGS, 0, 8, DFLAGS,
+ 			RK3562_CLKGATE_CON(13), 8, GFLAGS),
+ 	COMPOSITE(DCLK_VOP1, "dclk_vop1", gpll_dmyhpll_vpll_apll_p, CLK_SET_RATE_NO_REPARENT,
