@@ -6,6 +6,7 @@
 PKG_NAME="mupen64plus-arch-input-sdl"
 PKG_REPLACES="mupen64plus-sa-input-sdl"
 PKG_VERSION="3698a2b12b1dc536801649de2705b4a79ffb8a08"
+PKG_REV="2"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://github.com/mupen64plus/mupen64plus-input-sdl"
 PKG_URL="https://github.com/mupen64plus/mupen64plus-input-sdl/archive/${PKG_VERSION}.tar.gz"
