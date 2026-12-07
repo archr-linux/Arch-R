@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# systemd-sleep hook: a low battery blink pauses for the kernel's sleep (the
+# LED would freeze lit, or the R36S on red) and comes back on waking up,
+# with the power LED as saved.
+case "$1" in
+  pre) /usr/bin/archr-leds sleep ;;
+  post) /usr/bin/archr-leds restore ;;
+esac
+exit 0

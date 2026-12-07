@@ -125,8 +125,10 @@ disable_leds() {
 
 enable_leds() {
   ${DEBUG} && log $0 "restore leds"
-  LED_STATE=$(get_setting "led.color")
-  /usr/bin/ledcontrol ${LED_STATE}
+  # The power LED (or the R36S colour) as saved, and a low battery blink
+  # under way goes on (archr-leds; ledcontrol has no backend on any of
+  # these consoles).
+  /usr/bin/archr-leds restore
 }
 
 powersave_governors() {

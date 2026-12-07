@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="121"
+PKG_REV="122"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -246,6 +246,13 @@ EOF
   mkdir -p ${INSTALL}/usr/lib/systemd/system/archr-battery-guard.service.d
   printf '[Service]\nKillMode=process\n' \
     >${INSTALL}/usr/lib/systemd/system/archr-battery-guard.service.d/10-killmode.conf
+  # The low battery blink (archr-leds alert) ends with the guard: a restart
+  # after an update or the power off leave the LED as the user set it.
+  printf '[Service]\nExecStopPost=-/usr/bin/archr-leds alert stop\n' \
+    >${INSTALL}/usr/lib/systemd/system/archr-battery-guard.service.d/20-leds.conf
+  # The kernel's sleep: the blink pauses, and the LEDs come back on waking.
+  install -Dm755 ${PKG_DIR}/sources/systemd/archr-leds.sleep \
+    ${INSTALL}/usr/lib/systemd/system-sleep/archr-leds
   # Out of memory, the OOM killer takes the process it scores highest, and
   # the GPU memory sway and the launcher map counts for them: on a 512 MB
   # console it killed sway and left a black screen. They are protected;

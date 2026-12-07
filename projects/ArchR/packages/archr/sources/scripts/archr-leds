@@ -1,0 +1,239 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# The console's power and battery LEDs (Configurações › Energia).
+#   archr-leds caps              what this console can do, one word a line:
+#                                power (the power LED goes off), color (one
+#                                bicolor LED: green or red), blink (the
+#                                low battery blink); nothing for none
+#   archr-leds power on|off      saves powerled.disabled (0/1) and applies
+#   archr-leds color green|red   saves powerled.color and applies
+#   archr-leds blink on|off      saves power.battery.low_led (1/0); off
+#                                also stops a blink under way
+#   archr-leds alert start|stop  the blink itself (archr-battery-guard,
+#                                while the battery is in the alert range)
+#   archr-leds sleep             before a real sleep: a blink pauses (the
+#                                LED would freeze lit or dark)
+#   archr-leds restore           the saved settings again (boot, waking up);
+#                                a blink under way goes on
+# Exit 2: this console has no such LED; 1: a bad argument.
+#
+# The LEDs are found by name in /sys/class/leds, model by model, as each
+# was measured or read from its device tree. Where it is not known, the
+# option stays hidden:
+#   Game Console R36S (and the V30 clone on its base): red:status is ONE
+#     line for a bicolor LED, high red, low green; it can never be dark
+#     (floating, pull-up, 1 and 8 ms toggling all stay green). So: a colour
+#     instead of off, and the blink alternates red and green, slowly.
+#   R36S Clone (eeclone base: V12/V20 2551, G80CA v1.2, Ultra X): blue:power
+#     (charge_blue_gpio) and red:charging (charge_red_gpio). A board whose
+#     DTB had no LED wiring (G80CA v1.3 Panel 8) gets the overlay mark
+#     archr,leds-unverified on gpio-leds: nothing there.
+#   Game Console R36S Soysauce: "blue"; the red LED is the charger chip's.
+#   Game Console R33S: blue:status, one blue LED.
+#   ODROID-GO Advance (and Black Edition), ODROID-GO Super, Powkiddy RGB10:
+#     blue:status (heartbeat) and red:charging (GPIO0_B5).
+#   MagicX XU10 / XU Mini M, GameForce Chi: red:charging; their status LED
+#     starts dark, it is not a power LED.
+#   AISLPC RG43V PRO / RG52 MINI: no power LED; red:charging-1.
+#   Others (RG351M/V, RGB10X, RGB20S: the JELOS quirks put a bicolor on
+#     gpio77 where the device tree has none; BatleXP G350: no LEDs): none.
+
+: "${LEDS_DIR:=/sys/class/leds}"
+: "${DT_DIR:=/proc/device-tree}"
+: "${LEDS_STATE:=/run/archr/leds}"
+# shellcheck source=/dev/null
+. "${LEDS_PROFILE:-/etc/profile.d/001-functions}"
+
+# The first LED whose name matches $1 (a glob), nothing when none does.
+led() {
+  local path
+  for path in "${LEDS_DIR}"/$1; do
+    [ -d "${path}" ] && { echo "${path##*/}"; return; }
+  done
+}
+
+POWER="" BICOLOR="" ALERT=""
+MODEL=$(tr -d '\0' <"${DT_DIR}/model" 2>/dev/null)
+case "${MODEL}" in
+  "Game Console R36S")
+    BICOLOR=$(led red:status)
+    ;;
+  "R36S Clone")
+    if [ ! -e "${DT_DIR}/gpio-leds/archr,leds-unverified" ]; then
+      POWER=$(led blue:power)
+      ALERT=$(led red:charging)
+    fi
+    ;;
+  "Game Console R36S Soysauce")
+    POWER=$(led blue)
+    ;;
+  "Game Console R33S")
+    POWER=$(led blue:status)
+    ;;
+  "ODROID-GO Advance" | "ODROID-GO Advance Black Edition" | "ODROID-GO Super" | "Powkiddy RGB10")
+    POWER=$(led blue:status)
+    ALERT=$(led red:charging)
+    ;;
+  "MagicX XU10" | "MagicX XU Mini M" | "GameForce Chi")
+    ALERT=$(led red:charging)
+    ;;
+  "AISLPC RG43V PRO"* | "AISLPC RG52 MINI"*)
+    ALERT=$(led "red:charging*")
+    ;;
+esac
+# The LED that blinks: the red one, else the bicolor.
+BLINK=${ALERT:-${BICOLOR}}
+
+put() {
+  echo "$3" >"${LEDS_DIR}/$1/$2" 2>/dev/null
+}
+
+# The trigger in use ([name] in the list).
+trigger() {
+  sed -n 's/.*\[\([^]]*\)\].*/\1/p' "${LEDS_DIR}/$1/trigger" 2>/dev/null
+}
+
+full() {
+  cat "${LEDS_DIR}/$1/max_brightness" 2>/dev/null || echo 1
+}
+
+# A steady level, nothing driving it.
+steady() {
+  put "$1" trigger none
+  put "$1" brightness "$2"
+}
+
+alerting() {
+  [ -e "${LEDS_STATE}/alert" ]
+}
+
+# $1 boot: with the LED on, the device tree's own state stays (the ODROID's
+# heartbeat). Otherwise on is the trigger it had before going off, else lit.
+apply_power() {
+  local was
+  [ -n "${POWER}" ] || return 0
+  if [ "$(get_setting powerled.disabled)" = 1 ]; then
+    was=$(trigger "${POWER}")
+    [ -n "${was}" ] && [ "${was}" != none ] && echo "${was}" >"${LEDS_STATE}/power.trigger"
+    steady "${POWER}" 0
+  elif [ -s "${LEDS_STATE}/power.trigger" ]; then
+    put "${POWER}" trigger "$(cat "${LEDS_STATE}/power.trigger")"
+    rm -f "${LEDS_STATE}/power.trigger"
+  elif [ "$1" != boot ]; then
+    steady "${POWER}" "$(full "${POWER}")"
+  fi
+}
+
+# The bicolor's colour; while it blinks the blink keeps it.
+apply_color() {
+  [ -n "${BICOLOR}" ] || return 0
+  alerting && return 0
+  if [ "$(get_setting powerled.color)" = red ]; then
+    steady "${BICOLOR}" "$(full "${BICOLOR}")"
+  else
+    steady "${BICOLOR}" 0
+  fi
+}
+
+# The kernel's timer trigger blinks it: no process, nothing to keep alive.
+# The bicolor alternates red and green, a second each (faster does not mix).
+blink() {
+  put "${BLINK}" trigger timer
+  if [ -n "${ALERT}" ]; then
+    put "${BLINK}" delay_on 500
+    put "${BLINK}" delay_off 500
+  else
+    put "${BLINK}" delay_on 1000
+    put "${BLINK}" delay_off 1000
+  fi
+}
+
+alert_start() {
+  [ -n "${BLINK}" ] || return 2
+  if ! alerting && [ -n "${ALERT}" ]; then
+    # What it showed before, for the stop.
+    echo "$(trigger "${ALERT}") $(cat "${LEDS_DIR}/${ALERT}/brightness" 2>/dev/null)" \
+      >"${LEDS_STATE}/alert.saved"
+  fi
+  : >"${LEDS_STATE}/alert"
+  blink
+}
+
+# Paused ($1 pause): the LED as before, the blink remembered for restore.
+alert_stop() {
+  local was level
+  [ -n "${BLINK}" ] || return 0
+  alerting || return 0
+  [ "$1" = pause ] || rm -f "${LEDS_STATE}/alert"
+  if [ -n "${ALERT}" ]; then
+    read -r was level <"${LEDS_STATE}/alert.saved" 2>/dev/null
+    steady "${ALERT}" "${level:-0}"
+    [ -n "${was}" ] && [ "${was}" != none ] && put "${ALERT}" trigger "${was}"
+    [ "$1" = pause ] || rm -f "${LEDS_STATE}/alert.saved"
+  elif [ "$1" = pause ]; then
+    # The bicolor in its colour while the console sleeps.
+    rm -f "${LEDS_STATE}/alert"
+    apply_color
+    : >"${LEDS_STATE}/alert"
+  else
+    apply_color
+  fi
+}
+
+case "$1" in
+  caps)
+    [ -n "${POWER}" ] && echo power
+    [ -n "${BICOLOR}" ] && echo color
+    [ -n "${BLINK}" ] && echo blink
+    exit 0
+    ;;
+  power | color | blink | alert | sleep | restore) ;;
+  *)
+    echo "usage: archr-leds caps|power on|off|color green|red|blink on|off|alert start|stop|sleep|restore" >&2
+    exit 1
+    ;;
+esac
+
+mkdir -p "${LEDS_STATE}"
+# One at a time: the guard and the launcher can come together.
+exec 9>"${LEDS_STATE}/lock"
+command -v flock >/dev/null && flock -w 5 9
+
+case "$1 $2" in
+  "power on" | "power off")
+    [ -n "${POWER}" ] || exit 2
+    set_setting powerled.disabled "$([ "$2" = off ] && echo 1 || echo 0)"
+    apply_power
+    ;;
+  "color green" | "color red")
+    [ -n "${BICOLOR}" ] || exit 2
+    set_setting powerled.color "$2"
+    apply_color
+    ;;
+  "blink on" | "blink off")
+    [ -n "${BLINK}" ] || exit 2
+    set_setting power.battery.low_led "$([ "$2" = on ] && echo 1 || echo 0)"
+    [ "$2" = off ] && alert_stop
+    ;;
+  "alert start")
+    alert_start || exit 2
+    ;;
+  "alert stop")
+    alert_stop
+    ;;
+  "sleep ")
+    alert_stop pause
+    ;;
+  "restore ")
+    apply_power boot
+    apply_color
+    alerting && [ -n "${BLINK}" ] && blink
+    ;;
+  *)
+    echo "archr-leds: bad argument: $*" >&2
+    exit 1
+    ;;
+esac
+exit 0
