@@ -71,6 +71,19 @@ enum {
 	BRIGHTNESS_MIN = 5,
 };
 static const double VOLUME_RANGE_DB = 50.0, GAMMA = 2.2;
+/* Below VOLUME_KNEE the steps grow, down to VOLUME_FLOOR_DB at level 1, so
+ * the last steps fade toward silence instead of stopping at -49 dB and
+ * jumping to mute (issue #80). Levels from the knee up keep their sound. */
+static const int VOLUME_KNEE = 20;
+static const double VOLUME_FLOOR_DB = 80.0;
+
+static double volume_db(int level)
+{
+	double knee_db = VOLUME_RANGE_DB * (100 - VOLUME_KNEE) / 100.0;
+	if (level >= VOLUME_KNEE)
+		return -VOLUME_RANGE_DB * (100 - level) / 100.0;
+	return -knee_db - (VOLUME_FLOOR_DB - knee_db) * (VOLUME_KNEE - level) / (VOLUME_KNEE - 1.0);
+}
 
 extern char **environ;
 
@@ -448,7 +461,7 @@ static void set_volume(int level)
 	if (!pulse_up())
 		return;
 	dl_pa_threaded_mainloop_lock(ml);
-	target = level ? dl_pa_sw_volume_from_dB(-VOLUME_RANGE_DB * (100 - level) / 100.0) : PA_VOLUME_MUTED;
+	target = level ? dl_pa_sw_volume_from_dB(volume_db(level)) : PA_VOLUME_MUTED;
 	queued = 1;
 	pa_context_state_t s = ctx ? dl_pa_context_get_state(ctx) : PA_CONTEXT_FAILED;
 	if (s == PA_CONTEXT_READY) {
