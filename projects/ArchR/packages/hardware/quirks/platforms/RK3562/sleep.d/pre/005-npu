@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+
+# Once the NPU driver (rknpu) has been loaded in this boot, the deep sleep is
+# unsafe on the RK3562 (RG43V PRO, 2026-12-07):
+#  - with rknpu loaded, the board never wakes and resets;
+#  - with rknpu loaded and then removed, it wakes, but powering the NPU
+#    domain off fails ("failed to get ack on domain 'npu'") and the kernel
+#    takes an external abort; the NPU stays dead until a reboot.
+# s2idle survives both. So after any NPU use (NPU upscale loads rknpu, and
+# its modprobe.d entry leaves /run/archr/npu-used), the sleep is s2idle;
+# post/005-npu puts deep back. A boot that never used the NPU keeps the deep
+# sleep (about 13 mA).
+
+FLAG=/run/archr/sleep-npu-s2idle
+
+grep -q '^rknpu ' /proc/modules || [ -e /run/archr/npu-used ] || exit 0
+
+if grep -q '\[deep\]' /sys/power/mem_sleep 2>/dev/null; then
+  mkdir -p /run/archr
+  echo s2idle >/sys/power/mem_sleep && touch "${FLAG}"
+fi
+exit 0

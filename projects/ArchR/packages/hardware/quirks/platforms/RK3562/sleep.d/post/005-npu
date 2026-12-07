@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+
+# Back to the deep sleep after one taken as s2idle because the NPU was used
+# in this boot (see pre/005-npu).
+
+FLAG=/run/archr/sleep-npu-s2idle
+
+[ -e "${FLAG}" ] || exit 0
+echo deep >/sys/power/mem_sleep
+rm -f "${FLAG}"
+exit 0

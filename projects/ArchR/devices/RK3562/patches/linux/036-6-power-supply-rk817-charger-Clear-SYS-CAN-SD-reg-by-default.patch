@@ -1,0 +1,59 @@
+From 1db18194e9f2d2aa56158f12a0e0751ab8e69fc6 Mon Sep 17 00:00:00 2001
+From: Chris Morgan <macromorgan@hotmail.com>
+Date: Wed, 11 Nov 2026 14:56:26 -0600
+Subject: power: supply: rk817-charger: Clear SYS_CAN_SD reg by default
+
+The BSP driver for the rk817 charger by default clears the SYS_CAN_SD.
+This register tells the PMIC that the system voltage can be shut down in
+battery off mode. Though the BSP driver also included a way to bypass
+this behavior, no boards have been observed using the override.
+
+When this register is not cleared, it can result in a persistent power
+drain on certain devices while the device is off, as observed by users.
+
+Fixes: 11cb8da0189b ("power: supply: Add charger driver for Rockchip RK817")
+Signed-off-by: Chris Morgan <macromorgan@hotmail.com>
+Suggested-by: Zetarancio <zetarancio@users.noreply.github.com>
+Acked-by: Lee Jones <lee@kernel.org>
+Link: https://patch.msgid.link/20261111205627.56652-7-macroalpha82@gmail.com
+Signed-off-by: Sebastian Reichel <sebastian.reichel@collabora.com>
+---
+ drivers/power/supply/rk817_charger.c | 9 +++++++++
+ include/linux/mfd/rk808.h            | 1 +
+ 2 files changed, 10 insertions(+)
+
+diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_charger.c
+index d334941ade5c4..9a8d14691f9a2 100644
+--- a/drivers/power/supply/rk817_charger.c
++++ b/drivers/power/supply/rk817_charger.c
+@@ -1187,6 +1187,15 @@ static int rk817_battery_init(struct rk817_charger *charger,
+ 	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN, RK817_USB_ILIM_EN,
+ 			  (0x01 << 3));
+ 
++	/*
++	 * Do not shut down the system voltage in bat_off mode. The BSP driver
++	 * cleared this bit for all devices unless a specific device tree
++	 * parameter was used, however I have yet to see such parameter on any
++	 * device.
++	 */
++	regmap_clear_bits(rk808->regmap,
++			  RK817_PMIC_CHRG_TERM, RK817_SYS_CAN_SD);
++
+ 	return 0;
+ }
+ 
+diff --git a/include/linux/mfd/rk808.h b/include/linux/mfd/rk808.h
+index 72419d311626e..2bc58de53d821 100644
+--- a/include/linux/mfd/rk808.h
++++ b/include/linux/mfd/rk808.h
+@@ -1297,6 +1297,7 @@ enum rk809_reg_id {
+ #define RK817_USB_ILIM_EN		(0x01 << 3)
+ #define RK817_USB_ILIM_SEL		(0x07 << 0)
+ #define RK817_PMIC_CHRG_TERM		0xe6
++#define RK817_SYS_CAN_SD		(0x01 << 7)
+ #define RK817_CHRG_TERM_ANA_DIG		(0x01 << 2)
+ #define RK817_CHRG_TERM_ANA_SEL		(0x03 << 0)
+ #define RK817_CHRG_EN			(0x01 << 6)
+-- 
+cgit 1.3.1-korg
+

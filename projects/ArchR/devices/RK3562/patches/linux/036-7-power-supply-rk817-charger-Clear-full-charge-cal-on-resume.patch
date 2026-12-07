@@ -1,0 +1,34 @@
+From 9bf363e543c976eef729c656b1a470750e6b5dd8 Mon Sep 17 00:00:00 2001
+From: Chris Morgan <macromorgan@hotmail.com>
+Date: Wed, 11 Nov 2026 14:56:27 -0600
+Subject: power: supply: rk817-charger: Clear full charge cal on resume
+
+After suspending, the coulumb counter may be off by a bit. Set the
+cal_soc bit to 0 so that the gauge may be recalibrated again on a
+full charge.
+
+Signed-off-by: Chris Morgan <macromorgan@hotmail.com>
+Acked-by: Lee Jones <lee@kernel.org>
+Link: https://patch.msgid.link/20261111205627.56652-8-macroalpha82@gmail.com
+Signed-off-by: Sebastian Reichel <sebastian.reichel@collabora.com>
+---
+ drivers/power/supply/rk817_charger.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_charger.c
+index 9a8d14691f9a2..fa140d437b047 100644
+--- a/drivers/power/supply/rk817_charger.c
++++ b/drivers/power/supply/rk817_charger.c
+@@ -1398,6 +1398,9 @@ static int __maybe_unused rk817_resume(struct device *dev)
+ 
+ 	struct rk817_charger *charger = dev_get_drvdata(dev);
+ 
++	/* try to recalibrate capacity if we hit full charge. */
++	charger->soc_cal = 0;
++
+ 	/* force an immediate update */
+ 	mod_delayed_work(system_percpu_wq, &charger->work, 0);
+ 
+-- 
+cgit 1.3.1-korg
+
