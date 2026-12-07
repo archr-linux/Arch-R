@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="122"
+PKG_REV="123"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -65,6 +65,11 @@ makeinstall_target() {
   ### library for SDL2").
   mkdir -p ${INSTALL}/usr/sbin
   ln -sf ../bin/ldconfig ${INSTALL}/usr/sbin/ldconfig
+  ### ArkOS keeps RetroArch in /usr/local/bin, and ports written for it
+  ### call it there (Paprium: "/usr/local/bin/retroarch: No such file").
+  mkdir -p ${INSTALL}/usr/local/bin
+  ln -sf ../../bin/retroarch ${INSTALL}/usr/local/bin/retroarch
+  ln -sf ../../bin/retroarch32 ${INSTALL}/usr/local/bin/retroarch32
   find ${INSTALL}/usr/config/system/ -type f -exec chmod o+x {} \;
 
   mkdir -p ${INSTALL}/usr/bin/
