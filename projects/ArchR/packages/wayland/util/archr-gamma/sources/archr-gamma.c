@@ -282,7 +282,11 @@ int main(int argc, char **argv) {
 				continue;
 			return 1;
 		}
-		if (wl_display_dispatch(display) < 0)
-			return 1;
+		if (wl_display_dispatch(display) < 0) {
+			// sway went away (it stops before this unit, so the curve
+			// stays on the panel until it turns off): not a failure.
+			fprintf(stderr, "archr-gamma: compositor gone\n");
+			return 0;
+		}
 	}
 }
