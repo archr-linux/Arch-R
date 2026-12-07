@@ -3,7 +3,7 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="10"
+PKG_REV="11"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
@@ -13,7 +13,10 @@ PKG_TOOLCHAIN="manual"
 # A new emulator reaches consoles that update (no image rewrite) only as a
 # dependency of this package.
 case "${DEVICE}" in
-  RK3326|RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr" ;;
+  RK3326) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr" ;;
+  # The RK3562 alone gets PS2 (ARMSX2 on malisx2) and GameCube/Wii
+  # (Dolphin, Vulkan under sway): not worth it on the RK3326 yet.
+  RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr armsx2-arch dolphin-sa" ;;
 esac
 
 PKG_EMUS="amiberry flycast-sa gzdoom-arch hatarisa hypseus-singe moonlight mupen64plus-arch openbor pico-8 ppsspp-arch touchhle-sa vice-sa wine"
@@ -86,6 +89,9 @@ case "${DEVICE}" in
     PKG_RETROARCH+=" retropie-shaders"
     ;;
 esac
+
+# PS2 and GameCube/Wii only on the RK3562 (see PKG_PACMAN_DEPENDS above).
+[ "${DEVICE}" = "RK3562" ] && PKG_EMUS+=" armsx2-arch dolphin-sa"
 
 # Split building emulators into 2 stages, needed to fit the jobs into the 6 hour GH runner time limit.
 case "${TARGET_TYPE}" in
@@ -605,7 +611,7 @@ EOF
 
   ### Nintendo GameCube
   # GameCube on Cortex-A35 (RK3326) does not run at usable framerates;
-  # do not list the system in ES so the user isn't lured into trying.
+  # do not list the system there. The RK3562 runs Dolphin on Vulkan.
   case ${DEVICE} in
     RK3399|SDM845|SM8250|SM8550|SM8650)
       add_emu_core gamecube dolphin dolphin-qt-gc true
@@ -619,7 +625,11 @@ EOF
       add_emu_core gamecube retroarch dolphin false
       add_es_system gamecube
       ;;
-    H700|RK3326|RK3562)
+    RK3562)
+      add_emu_core gamecube dolphin dolphin-sa-gc true
+      add_es_system gamecube
+      ;;
+    H700|RK3326)
       ;;
     *)
       add_emu_core gamecube retroarch dolphin true
@@ -637,7 +647,7 @@ EOF
   esac
 
   ### Nintendo Wii/ware
-  # Same rationale as GameCube: not viable on Cortex-A35.
+  # Same rationale as GameCube: not viable on Cortex-A35; Dolphin on the RK3562.
   case ${DEVICE} in
     RK3399|SDM845|SM8250|SM8550|SM8650)
       add_emu_core wii dolphin dolphin-qt-wii true
@@ -657,7 +667,13 @@ EOF
       add_es_system wii
       add_es_system wiiware
       ;;
-    H700|RK3326|RK3562)
+    RK3562)
+      add_emu_core wii dolphin dolphin-sa-wii true
+      add_emu_core wiiware dolphin dolphin-sa-wii true
+      add_es_system wii
+      add_es_system wiiware
+      ;;
+    H700|RK3326)
       ;;
     *)
       add_emu_core wii retroarch dolphin true
@@ -1077,6 +1093,10 @@ EOF
 
   ### Sony Playstation 2
   case ${DEVICE} in
+    RK3562)
+      add_emu_core ps2 armsx2 armsx2-arch true
+      add_es_system ps2
+      ;;
     RK3399|RK3588|SDM845|SM8250|SM8550|SM8650|S922X)
       add_emu_core ps2 aethersx2 aethersx2-sa true
       add_es_system ps2

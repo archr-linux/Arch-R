@@ -1,0 +1,532 @@
+Arch R: NoGUI on Wayland (xdg-shell, fullscreen) and the Vulkan backend on a
+Wayland surface (VK_KHR_wayland_surface). Upstream NoGUI only has X11, fbdev
+and headless, and Vulkan has no Wayland surface. Written for Arch R; the
+ROCKNIX wayland patch was only the reference. A fullscreen window on sway is
+sized when it maps, so the size comes from the output mode.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5ea7f8e112..96c9e8e849 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -88,6 +88,7 @@ set(DOLPHIN_DEFAULT_UPDATE_TRACK "" CACHE STRING "Name of the default update tra
+ 
+ if(UNIX AND NOT APPLE AND NOT ANDROID)
+   option(ENABLE_X11 "Enables X11 Support" ON)
++  option(ENABLE_WAYLAND "Enables Wayland Support (NoGUI and Vulkan)" OFF)
+ endif()
+ if(NOT WIN32 AND NOT APPLE AND NOT HAIKU)
+   option(ENABLE_EGL "Enables EGL OpenGL Interface" ON)
+@@ -512,6 +513,22 @@ if(ENABLE_X11)
+   endif()
+ endif()
+ 
++if(ENABLE_WAYLAND)
++  pkg_check_modules(WAYLAND_CLIENT wayland-client IMPORTED_TARGET)
++  find_program(WAYLAND_SCANNER_EXECUTABLE NAMES wayland-scanner)
++  if(NOT WAYLAND_PROTOCOLS_DIR)
++    pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
++  endif()
++  if(WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_EXECUTABLE AND
++     EXISTS "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml")
++    add_definitions(-DHAVE_WAYLAND=1)
++    set(WAYLAND_FOUND TRUE)
++    message(STATUS "Wayland support enabled")
++  else()
++    message(WARNING "Wayland support enabled but wayland-client, wayland-scanner or wayland-protocols not found.")
++  endif()
++endif()
++
+ if(ENABLE_EGL)
+   find_package(EGL)
+   if(EGL_FOUND)
+diff --git a/Source/Core/Common/WindowSystemInfo.h b/Source/Core/Common/WindowSystemInfo.h
+index 9d154776f6..3bf76fafe7 100644
+--- a/Source/Core/Common/WindowSystemInfo.h
++++ b/Source/Core/Common/WindowSystemInfo.h
+@@ -43,4 +43,9 @@ struct WindowSystemInfo
+ 
+   // Scale of the render surface. For hidpi systems, this will be >1.
+   float render_surface_scale = 1.0f;
++
++  // Size of the render surface, for window systems where the surface has no size of its own
++  // (Wayland: the swapchain decides it). Zero when unknown.
++  int render_surface_width = 0;
++  int render_surface_height = 0;
+ };
+diff --git a/Source/Core/DolphinNoGUI/CMakeLists.txt b/Source/Core/DolphinNoGUI/CMakeLists.txt
+index 51c3fff708..0044de0b26 100644
+--- a/Source/Core/DolphinNoGUI/CMakeLists.txt
++++ b/Source/Core/DolphinNoGUI/CMakeLists.txt
+@@ -10,6 +10,24 @@ if(X11_FOUND)
+   target_link_libraries(dolphin-nogui PRIVATE PkgConfig::XRANDR PkgConfig::X11)
+ endif()
+ 
++if(WAYLAND_FOUND)
++  # xdg-shell client code, generated at build time.
++  set(XDG_SHELL_XML "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml")
++  add_custom_command(
++    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell-client-protocol.h"
++           "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell-protocol.c"
++    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header "${XDG_SHELL_XML}"
++            "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell-client-protocol.h"
++    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code "${XDG_SHELL_XML}"
++            "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell-protocol.c"
++    DEPENDS "${XDG_SHELL_XML}")
++  target_sources(dolphin-nogui PRIVATE PlatformWayland.cpp
++    "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell-client-protocol.h"
++    "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell-protocol.c")
++  target_include_directories(dolphin-nogui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
++  target_link_libraries(dolphin-nogui PRIVATE PkgConfig::WAYLAND_CLIENT)
++endif()
++
+ if(WIN32)
+   target_sources(dolphin-nogui PRIVATE PlatformWin32.cpp)
+ endif()
+diff --git a/Source/Core/DolphinNoGUI/MainNoGUI.cpp b/Source/Core/DolphinNoGUI/MainNoGUI.cpp
+index 3bf40ea0d4..8000648109 100644
+--- a/Source/Core/DolphinNoGUI/MainNoGUI.cpp
++++ b/Source/Core/DolphinNoGUI/MainNoGUI.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <OptionParser.h>
+ #include <csignal>
++#include <cstdlib>
+ #include <cstdio>
+ #include <string>
+ #include <vector>
+@@ -155,6 +156,14 @@ static std::unique_ptr<Platform> GetPlatform(const optparse::Values& options)
+ {
+   std::string platform_name = static_cast<const char*>(options.get("platform"));
+ 
++#ifdef HAVE_WAYLAND
++  if (platform_name == "wayland" ||
++      (platform_name.empty() && std::getenv("WAYLAND_DISPLAY") != nullptr))
++  {
++    return Platform::CreateWaylandPlatform();
++  }
++#endif
++
+ #if HAVE_X11
+   if (platform_name == "x11" || platform_name.empty())
+     return Platform::CreateX11Platform();
+@@ -200,6 +209,10 @@ int main(const int argc, char* argv[])
+                 ,
+                 "x11"
+ #endif
++#ifdef HAVE_WAYLAND
++                ,
++                "wayland"
++#endif
+ #ifdef _WIN32
+                 ,
+                 "win32"
+diff --git a/Source/Core/DolphinNoGUI/Platform.h b/Source/Core/DolphinNoGUI/Platform.h
+index f4dc8a9474..95ac128499 100644
+--- a/Source/Core/DolphinNoGUI/Platform.h
++++ b/Source/Core/DolphinNoGUI/Platform.h
+@@ -35,6 +35,10 @@ public:
+   static std::unique_ptr<Platform> CreateX11Platform();
+ #endif
+ 
++#ifdef HAVE_WAYLAND
++  static std::unique_ptr<Platform> CreateWaylandPlatform();
++#endif
++
+ #ifdef __linux__
+   static std::unique_ptr<Platform> CreateFBDevPlatform();
+ #endif
+diff --git a/Source/Core/DolphinNoGUI/PlatformWayland.cpp b/Source/Core/DolphinNoGUI/PlatformWayland.cpp
+new file mode 100644
+index 0000000000..6724ef9bb0
+--- /dev/null
++++ b/Source/Core/DolphinNoGUI/PlatformWayland.cpp
+@@ -0,0 +1,290 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// NoGUI window on a Wayland compositor (xdg-shell), fullscreen. Rendering is
++// left to the video backend (Vulkan VK_KHR_wayland_surface) on the wl_surface.
++
++#include "DolphinNoGUI/Platform.h"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <poll.h>
++
++#include <wayland-client.h>
++#include "xdg-shell-client-protocol.h"
++
++#include "Core/Core.h"
++#include "Core/System.h"
++
++namespace
++{
++class PlatformWayland : public Platform
++{
++public:
++  ~PlatformWayland() override;
++
++  bool Init() override;
++  void SetTitle(const std::string& title) override;
++  void MainLoop() override;
++
++  WindowSystemInfo GetWindowSystemInfo() const override;
++
++private:
++  void ProcessEvents(int timeout_ms);
++
++  static void RegistryGlobal(void* data, wl_registry* registry, uint32_t name,
++                             const char* interface, uint32_t version);
++  static void RegistryGlobalRemove(void* data, wl_registry* registry, uint32_t name);
++  static void WmBasePing(void* data, xdg_wm_base* wm_base, uint32_t serial);
++  static void SurfaceConfigure(void* data, xdg_surface* surface, uint32_t serial);
++  static void ToplevelConfigure(void* data, xdg_toplevel* toplevel, int32_t width,
++                                int32_t height, wl_array* states);
++  static void ToplevelClose(void* data, xdg_toplevel* toplevel);
++  static void ToplevelConfigureBounds(void* data, xdg_toplevel* toplevel, int32_t width,
++                                      int32_t height);
++  static void ToplevelWmCapabilities(void* data, xdg_toplevel* toplevel, wl_array* caps);
++  static void OutputGeometry(void* data, wl_output* output, int32_t x, int32_t y, int32_t pw,
++                             int32_t ph, int32_t subpixel, const char* make, const char* model,
++                             int32_t transform);
++  static void OutputMode(void* data, wl_output* output, uint32_t flags, int32_t width,
++                         int32_t height, int32_t refresh);
++
++  wl_display* m_display = nullptr;
++  wl_registry* m_registry = nullptr;
++  wl_compositor* m_compositor = nullptr;
++  xdg_wm_base* m_wm_base = nullptr;
++  wl_surface* m_surface = nullptr;
++  xdg_surface* m_xdg_surface = nullptr;
++  xdg_toplevel* m_toplevel = nullptr;
++  wl_output* m_output = nullptr;
++
++  bool m_configured = false;
++  int m_width = 0;
++  int m_height = 0;
++  // Current mode of the first output: the size of a fullscreen window there.
++  int m_output_width = 0;
++  int m_output_height = 0;
++};
++
++PlatformWayland::~PlatformWayland()
++{
++  if (m_toplevel)
++    xdg_toplevel_destroy(m_toplevel);
++  if (m_xdg_surface)
++    xdg_surface_destroy(m_xdg_surface);
++  if (m_surface)
++    wl_surface_destroy(m_surface);
++  if (m_wm_base)
++    xdg_wm_base_destroy(m_wm_base);
++  if (m_output)
++    wl_output_destroy(m_output);
++  if (m_compositor)
++    wl_compositor_destroy(m_compositor);
++  if (m_registry)
++    wl_registry_destroy(m_registry);
++  if (m_display)
++    wl_display_disconnect(m_display);
++}
++
++void PlatformWayland::RegistryGlobal(void* data, wl_registry* registry, uint32_t name,
++                                     const char* interface, uint32_t version)
++{
++  auto* platform = static_cast<PlatformWayland*>(data);
++  if (std::strcmp(interface, wl_compositor_interface.name) == 0)
++  {
++    platform->m_compositor = static_cast<wl_compositor*>(
++        wl_registry_bind(registry, name, &wl_compositor_interface, 1));
++  }
++  else if (std::strcmp(interface, xdg_wm_base_interface.name) == 0)
++  {
++    platform->m_wm_base =
++        static_cast<xdg_wm_base*>(wl_registry_bind(registry, name, &xdg_wm_base_interface, 1));
++  }
++  else if (std::strcmp(interface, wl_output_interface.name) == 0 && !platform->m_output)
++  {
++    platform->m_output =
++        static_cast<wl_output*>(wl_registry_bind(registry, name, &wl_output_interface, 1));
++    static const wl_output_listener output_listener = {OutputGeometry, OutputMode};
++    wl_output_add_listener(platform->m_output, &output_listener, platform);
++  }
++}
++
++void PlatformWayland::OutputGeometry(void*, wl_output*, int32_t, int32_t, int32_t, int32_t,
++                                     int32_t, const char*, const char*, int32_t)
++{
++}
++
++void PlatformWayland::OutputMode(void* data, wl_output*, uint32_t flags, int32_t width,
++                                 int32_t height, int32_t)
++{
++  if (!(flags & WL_OUTPUT_MODE_CURRENT))
++    return;
++  auto* platform = static_cast<PlatformWayland*>(data);
++  platform->m_output_width = width;
++  platform->m_output_height = height;
++}
++
++void PlatformWayland::RegistryGlobalRemove(void*, wl_registry*, uint32_t)
++{
++}
++
++void PlatformWayland::WmBasePing(void*, xdg_wm_base* wm_base, uint32_t serial)
++{
++  xdg_wm_base_pong(wm_base, serial);
++}
++
++void PlatformWayland::SurfaceConfigure(void* data, xdg_surface* surface, uint32_t serial)
++{
++  xdg_surface_ack_configure(surface, serial);
++  static_cast<PlatformWayland*>(data)->m_configured = true;
++}
++
++void PlatformWayland::ToplevelConfigure(void* data, xdg_toplevel*, int32_t width, int32_t height,
++                                        wl_array*)
++{
++  // Zero means the client picks; keep what we have.
++  if (width <= 0 || height <= 0)
++    return;
++  auto* platform = static_cast<PlatformWayland*>(data);
++  platform->m_width = width;
++  platform->m_height = height;
++}
++
++void PlatformWayland::ToplevelClose(void* data, xdg_toplevel*)
++{
++  static_cast<PlatformWayland*>(data)->RequestShutdown();
++}
++
++void PlatformWayland::ToplevelConfigureBounds(void*, xdg_toplevel*, int32_t, int32_t)
++{
++}
++
++void PlatformWayland::ToplevelWmCapabilities(void*, xdg_toplevel*, wl_array*)
++{
++}
++
++bool PlatformWayland::Init()
++{
++  m_display = wl_display_connect(nullptr);
++  if (!m_display)
++  {
++    std::fprintf(stderr, "Wayland: cannot connect to the display (WAYLAND_DISPLAY).\n");
++    return false;
++  }
++
++  static const wl_registry_listener registry_listener = {RegistryGlobal, RegistryGlobalRemove};
++  m_registry = wl_display_get_registry(m_display);
++  wl_registry_add_listener(m_registry, &registry_listener, this);
++  wl_display_roundtrip(m_display);
++  // Second roundtrip: the output's mode events.
++  wl_display_roundtrip(m_display);
++
++  if (!m_compositor || !m_wm_base)
++  {
++    std::fprintf(stderr, "Wayland: the compositor has no wl_compositor or xdg_wm_base.\n");
++    return false;
++  }
++
++  static const xdg_wm_base_listener wm_base_listener = {WmBasePing};
++  xdg_wm_base_add_listener(m_wm_base, &wm_base_listener, this);
++
++  m_surface = wl_compositor_create_surface(m_compositor);
++  m_xdg_surface = m_surface ? xdg_wm_base_get_xdg_surface(m_wm_base, m_surface) : nullptr;
++  m_toplevel = m_xdg_surface ? xdg_surface_get_toplevel(m_xdg_surface) : nullptr;
++  if (!m_toplevel)
++  {
++    std::fprintf(stderr, "Wayland: cannot create the window surface.\n");
++    return false;
++  }
++
++  static const xdg_surface_listener surface_listener = {SurfaceConfigure};
++  xdg_surface_add_listener(m_xdg_surface, &surface_listener, this);
++  static const xdg_toplevel_listener toplevel_listener = {
++      ToplevelConfigure, ToplevelClose, ToplevelConfigureBounds, ToplevelWmCapabilities};
++  xdg_toplevel_add_listener(m_toplevel, &toplevel_listener, this);
++
++  xdg_toplevel_set_app_id(m_toplevel, "dolphin-emu");
++  xdg_toplevel_set_title(m_toplevel, "Dolphin");
++  xdg_toplevel_set_fullscreen(m_toplevel, nullptr);
++  wl_surface_commit(m_surface);
++
++  // The first configure carries the fullscreen size; the swapchain needs it.
++  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++  while (!m_configured && std::chrono::steady_clock::now() < deadline)
++  {
++    if (wl_display_dispatch(m_display) < 0)
++      break;
++  }
++  if (!m_configured)
++  {
++    std::fprintf(stderr, "Wayland: the compositor never configured the window.\n");
++    return false;
++  }
++  // A fullscreen configure may come right after the first one.
++  wl_display_roundtrip(m_display);
++
++  // sway sizes a fullscreen window when it maps (the first frame), so the
++  // first configure is often 0x0: the output's mode is the size it will get.
++  if (m_width <= 0 || m_height <= 0)
++  {
++    m_width = m_output_width > 0 ? m_output_width : 640;
++    m_height = m_output_height > 0 ? m_output_height : 480;
++  }
++  m_window_fullscreen = true;
++  m_window_focus = true;
++  std::fprintf(stderr, "Wayland: fullscreen window %dx%d\n", m_width, m_height);
++  return true;
++}
++
++void PlatformWayland::SetTitle(const std::string& title)
++{
++  if (m_toplevel)
++    xdg_toplevel_set_title(m_toplevel, title.c_str());
++}
++
++void PlatformWayland::ProcessEvents(int timeout_ms)
++{
++  // prepare_read/read_events, so the video backend may read its own queue
++  // on this display from another thread.
++  while (wl_display_prepare_read(m_display) != 0)
++    wl_display_dispatch_pending(m_display);
++  wl_display_flush(m_display);
++
++  pollfd pfd = {wl_display_get_fd(m_display), POLLIN, 0};
++  if (poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLIN))
++    wl_display_read_events(m_display);
++  else
++    wl_display_cancel_read(m_display);
++
++  wl_display_dispatch_pending(m_display);
++}
++
++void PlatformWayland::MainLoop()
++{
++  while (IsRunning())
++  {
++    UpdateRunningFlag();
++    Core::HostDispatchJobs(Core::System::GetInstance());
++    ProcessEvents(1);
++  }
++}
++
++WindowSystemInfo PlatformWayland::GetWindowSystemInfo() const
++{
++  WindowSystemInfo wsi;
++  wsi.type = WindowSystemType::Wayland;
++  wsi.display_connection = static_cast<void*>(m_display);
++  wsi.render_window = static_cast<void*>(m_surface);
++  wsi.render_surface = static_cast<void*>(m_surface);
++  wsi.render_surface_width = m_width;
++  wsi.render_surface_height = m_height;
++  return wsi;
++}
++}  // namespace
++
++std::unique_ptr<Platform> Platform::CreateWaylandPlatform()
++{
++  return std::make_unique<PlatformWayland>();
++}
+diff --git a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+index 370e22d15c..d3b3fae3e2 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+@@ -84,6 +84,26 @@ VkSurfaceKHR SwapChain::CreateVulkanSurface(VkInstance instance, const WindowSys
+   }
+ #endif
+ 
++#if defined(VK_USE_PLATFORM_WAYLAND_KHR)
++  if (wsi.type == WindowSystemType::Wayland)
++  {
++    VkWaylandSurfaceCreateInfoKHR surface_create_info = {
++        VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, nullptr, 0,
++        static_cast<wl_display*>(wsi.display_connection),
++        static_cast<wl_surface*>(wsi.render_surface)};
++
++    VkSurfaceKHR surface;
++    VkResult res = vkCreateWaylandSurfaceKHR(instance, &surface_create_info, nullptr, &surface);
++    if (res != VK_SUCCESS)
++    {
++      LOG_VULKAN_ERROR(res, "vkCreateWaylandSurfaceKHR failed: ");
++      return VK_NULL_HANDLE;
++    }
++
++    return surface;
++  }
++#endif
++
+ #if defined(VK_USE_PLATFORM_ANDROID_KHR)
+   if (wsi.type == WindowSystemType::Android)
+   {
+@@ -299,8 +319,17 @@ bool SwapChain::CreateSwapChain()
+   VkExtent2D size = surface_capabilities.currentExtent;
+   if (size.width == UINT32_MAX)
+   {
+-    size.width = std::max(g_presenter->GetBackbufferWidth(), 1);
+-    size.height = std::max(g_presenter->GetBackbufferHeight(), 1);
++    // Wayland surfaces have no size: the window system tells it, or the last backbuffer.
++    if (m_wsi.render_surface_width > 0 && m_wsi.render_surface_height > 0)
++    {
++      size.width = m_wsi.render_surface_width;
++      size.height = m_wsi.render_surface_height;
++    }
++    else
++    {
++      size.width = std::max(g_presenter->GetBackbufferWidth(), 1);
++      size.height = std::max(g_presenter->GetBackbufferHeight(), 1);
++    }
+   }
+   size.width = std::clamp(size.width, surface_capabilities.minImageExtent.width,
+                           surface_capabilities.maxImageExtent.width);
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp b/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
+index d388300b6e..641b54216c 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
+@@ -362,6 +362,13 @@ bool VulkanContext::SelectInstanceExtensions(std::vector<const char*>* extension
+     return false;
+   }
+ #endif
++#if defined(VK_USE_PLATFORM_WAYLAND_KHR)
++  if (wstype == WindowSystemType::Wayland &&
++      !AddExtension(VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME, true))
++  {
++    return false;
++  }
++#endif
+ #if defined(VK_USE_PLATFORM_ANDROID_KHR)
+   if (wstype == WindowSystemType::Android &&
+       !AddExtension(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME, true))
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanEntryPoints.inl b/Source/Core/VideoBackends/Vulkan/VulkanEntryPoints.inl
+index d716ce49d2..7d58e112d8 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanEntryPoints.inl
++++ b/Source/Core/VideoBackends/Vulkan/VulkanEntryPoints.inl
+@@ -49,6 +49,10 @@ VULKAN_INSTANCE_ENTRY_POINT(vkCreateXlibSurfaceKHR, false)
+ VULKAN_INSTANCE_ENTRY_POINT(vkGetPhysicalDeviceXlibPresentationSupportKHR, false)
+ #endif
+ 
++#if defined(VK_USE_PLATFORM_WAYLAND_KHR)
++VULKAN_INSTANCE_ENTRY_POINT(vkCreateWaylandSurfaceKHR, false)
++#endif
++
+ #if defined(VK_USE_PLATFORM_ANDROID_KHR)
+ VULKAN_INSTANCE_ENTRY_POINT(vkCreateAndroidSurfaceKHR, false)
+ #endif
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanLoader.h b/Source/Core/VideoBackends/Vulkan/VulkanLoader.h
+index 33784d5d2e..af7427b9bd 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanLoader.h
++++ b/Source/Core/VideoBackends/Vulkan/VulkanLoader.h
+@@ -13,6 +13,10 @@
+ #define VK_USE_PLATFORM_XLIB_KHR
+ #endif
+ 
++#if defined(HAVE_WAYLAND)
++#define VK_USE_PLATFORM_WAYLAND_KHR
++#endif
++
+ #if defined(ANDROID)
+ #define VK_USE_PLATFORM_ANDROID_KHR
+ #endif

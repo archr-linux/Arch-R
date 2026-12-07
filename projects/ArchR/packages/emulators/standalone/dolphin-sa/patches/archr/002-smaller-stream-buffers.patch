@@ -1,0 +1,39 @@
+Arch R: smaller Vulkan stream buffers for 1 GB consoles (RK3562).
+Upstream sizes (vertex 48, index 8, uniform 64, texel 16, texture upload 32 MiB)
+are GPU memory that libmali pins; with them a Wii homebrew drove the GPU to
+~357 MB and the OOM killer ended Dolphin. Vertex must stay above
+MAXVBUFFERSIZE (16 MiB, reserved whole per batch): at 16 MiB it stalls and
+crashes, so it is halved only to 32 MiB.
+
+diff --git a/Source/Core/VideoBackends/Vulkan/Constants.h b/Source/Core/VideoBackends/Vulkan/Constants.h
+index afb70e0875..189dc79fd8 100644
+--- a/Source/Core/VideoBackends/Vulkan/Constants.h
++++ b/Source/Core/VideoBackends/Vulkan/Constants.h
+@@ -85,7 +85,7 @@ constexpr u32 NUM_UTILITY_PIXEL_SAMPLERS = 8;
+ constexpr u32 NUM_COMPUTE_TEXEL_BUFFERS = 2;
+ 
+ // Textures that don't fit into this buffer will be uploaded with a separate buffer (see below).
+-constexpr u32 TEXTURE_UPLOAD_BUFFER_SIZE = 32 * 1024 * 1024;
++constexpr u32 TEXTURE_UPLOAD_BUFFER_SIZE = 16 * 1024 * 1024;
+ 
+ // Textures greater than 1024*1024 will be put in staging textures that are released after
+ // execution instead. A 2048x2048 texture is 16MB, and we'd only fit four of these in our
+diff --git a/Source/Core/VideoCommon/VertexManagerBase.h b/Source/Core/VideoCommon/VertexManagerBase.h
+index 715dbee692..6a6aa2eceb 100644
+--- a/Source/Core/VideoCommon/VertexManagerBase.h
++++ b/Source/Core/VideoCommon/VertexManagerBase.h
+@@ -96,10 +96,10 @@ public:
+ 
+   // Streaming buffer sizes.
+   // Texel buffer will fit the maximum size of an encoded GX texture. 1024x1024, RGBA8 = 4MB.
+-  static constexpr u32 VERTEX_STREAM_BUFFER_SIZE = 48 * 1024 * 1024;
+-  static constexpr u32 INDEX_STREAM_BUFFER_SIZE = 8 * 1024 * 1024;
+-  static constexpr u32 UNIFORM_STREAM_BUFFER_SIZE = 64 * 1024 * 1024;
+-  static constexpr u32 TEXEL_STREAM_BUFFER_SIZE = 16 * 1024 * 1024;
++  static constexpr u32 VERTEX_STREAM_BUFFER_SIZE = 32 * 1024 * 1024;
++  static constexpr u32 INDEX_STREAM_BUFFER_SIZE = 4 * 1024 * 1024;
++  static constexpr u32 UNIFORM_STREAM_BUFFER_SIZE = 16 * 1024 * 1024;
++  static constexpr u32 TEXEL_STREAM_BUFFER_SIZE = 8 * 1024 * 1024;
+ 
+   VertexManagerBase();
+   virtual ~VertexManagerBase();

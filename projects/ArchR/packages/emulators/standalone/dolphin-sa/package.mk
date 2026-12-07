@@ -2,121 +2,73 @@
 # Copyright (C) 2022-present JELOS (https://github.com/JustEnoughLinuxOS)
 # Copyright (C) 2024-present ArchR (https://github.com/archr-linux/Arch-R)
 
+# Dolphin (GameCube / Wii), NoGUI only, rendering with Vulkan on the sway
+# session: patches/archr adds a Wayland window to NoGUI and the Wayland
+# surface to the Vulkan backend (upstream has neither). With libmali the
+# surface comes from Arm's WSI layer (vulkan-wsi-layer), with panfrost from
+# PanVK. No Qt, no X11, no EGL: the OpenGL backend has no window here.
+
 PKG_NAME="dolphin-sa"
+PKG_VERSION="f84df02055ab9610feec48e65648cac5a3c098fa" # release 2609
+PKG_REV="1"
 PKG_LICENSE="GPLv2"
-PKG_DEPENDS_TARGET="toolchain libevdev libdrm ffmpeg zlib libpng lzo libusb zstd ecm openal-soft pulseaudio alsa-lib libfmt hidapi curl"
-PKG_LONGDESC="Dolphin is a GameCube / Wii / Triforce emulator, allowing you to play games for these two platforms on PC with improvements. "
+PKG_SITE="https://github.com/dolphin-emu/dolphin"
+PKG_URL="${PKG_SITE}.git"
+# What the build finds in the sysroot and links (readelf NEEDED); the rest
+# (cubeb, fmt, hidapi, mbedtls, minizip-ng, pugixml, SFML, spng, xxhash)
+# comes static from Externals.
+PKG_DEPENDS_TARGET="toolchain libevdev systemd alsa-lib pulseaudio wayland wayland:host wayland-protocols \
+                    ${VULKAN} glslang enet bluez curl lz4 libusb zstd xz bzip2 zlib lzo"
+PKG_LONGDESC="Dolphin is a GameCube / Wii emulator (standalone, NoGUI, Vulkan on Wayland)."
 PKG_TOOLCHAIN="cmake"
-
-case ${DEVICE} in
-  SM8250|SM8550|SDM845|RK3399|SM8650)
-    PKG_VERSION="9323074ada4b1d372809dc71ed092efe8d0e4c8e"
-    PKG_SITE="https://github.com/dolphin-emu/dolphin"
-    PKG_URL="${PKG_SITE}.git"
-    PKG_DEPENDS_TARGET+=" qt6"
-    PKG_PATCH_DIRS+=" qt6"
-    PKG_CMAKE_OPTS_TARGET+=" -DENABLE_QT=ON \
-                             -DUSE_RETRO_ACHIEVEMENTS=ON \
-                             -DENABLE_HEADLESS=OFF \
-                             -DCMAKE_EXE_LINKER_FLAGS=-flto=$(nproc)"
-  ;;
-  *)
-    PKG_VERSION="e6583f8bec814d8f3748f1d7738457600ce0de56"
-    PKG_SITE="https://github.com/dolphin-emu/dolphin"
-    PKG_URL="${PKG_SITE}.git"
-    PKG_PATCH_DIRS+=" wayland"
-    PKG_CMAKE_OPTS_TARGET+=" -DENABLE_QT=OFF \
-                             -DENABLE_WAYLAND=ON \
-                             -DUSE_RETRO_ACHIEVEMENTS=OFF \
-                             -DENABLE_HEADLESS=ON"
-  ;;
-esac
-
-if [ "${OPENGL_SUPPORT}" = "yes" ]; then
-  PKG_DEPENDS_TARGET+=" ${OPENGL} glu libglvnd"
-  PKG_CMAKE_OPTS_TARGET+=" -DENABLE_EGL=ON"
-elif [ "${OPENGLES_SUPPORT}" = yes ]; then
-  PKG_DEPENDS_TARGET+=" ${OPENGLES}"
-  PKG_CMAKE_OPTS_TARGET+=" -DENABLE_EGL=ON"
-fi
-
-if [ "${DISPLAYSERVER}" = "wl" ]; then
-  PKG_DEPENDS_TARGET+=" wayland ${WINDOWMANAGER} xwayland xrandr libXi"
-  PKG_CMAKE_OPTS_TARGET+="       -DENABLE_X11=ON"
-else
-    PKG_CMAKE_OPTS_TARGET+="     -DENABLE_X11=OFF"
-fi
-
-if [ "${VULKAN_SUPPORT}" = "yes" ]
-then
-  PKG_DEPENDS_TARGET+=" ${VULKAN}"
-  PKG_CMAKE_OPTS_TARGET+=" -DENABLE_VULKAN=ON"
-  GRENDERER="Vulkan"
-else
-  PKG_CMAKE_OPTS_TARGET+=" -DENABLE_VULKAN=OFF"
-  GRENDERER="OGL"
-fi
+PKG_PATCH_DIRS="archr"
 
 pre_configure_target() {
-  PKG_CMAKE_OPTS_TARGET+=" -DCMAKE_BUILD_TYPE=Release \
-                           -DDISTRIBUTOR="ArchR" \
-                           -DENABLE_NOGUI=ON \
-                           -DENABLE_EVDEV=ON \
-                           -DUSE_DISCORD_PRESENCE=OFF \
-                           -DBUILD_SHARED_LIBS=OFF \
-                           -DLINUX_LOCAL_DEV=OFF \
-                           -DENABLE_PULSEAUDIO=ON \
-                           -DENABLE_ALSA=ON \
-                           -DENABLE_TESTS=OFF \
-                           -DENABLE_LLVM=OFF \
-                           -DENABLE_ANALYTICS=OFF \
-                           -DENABLE_LTO=ON \
-                           -DENCODE_FRAMEDUMPS=OFF \
-                           -DENABLE_AUTOUPDATE=OFF \
-                           -DUSE_MGBA=OFF \
-                           -DENABLE_CLI_TOOL=OFF \
-                           -DCMAKE_POLICY_VERSION_MINIMUM=3.5"
-
-  sed -i 's~#include <cstdlib>~#include <cstdlib>\n#include <cstdint>~g' ${PKG_BUILD}/Externals/VulkanMemoryAllocator/include/vk_mem_alloc.h
-  sed -i 's~#include <cstdint>~#include <cstdint>\n#include <string>~g' ${PKG_BUILD}/Externals/VulkanMemoryAllocator/include/vk_mem_alloc.h
+  PKG_CMAKE_OPTS_TARGET="-DCMAKE_BUILD_TYPE=Release \
+                         -DDISTRIBUTOR=ArchR \
+                         -DENABLE_QT=OFF \
+                         -DENABLE_NOGUI=ON \
+                         -DENABLE_WAYLAND=ON \
+                         -DWAYLAND_SCANNER_EXECUTABLE=${TOOLCHAIN}/bin/wayland-scanner \
+                         -DWAYLAND_PROTOCOLS_DIR=${SYSROOT_PREFIX}/usr/share/wayland-protocols \
+                         -DENABLE_X11=OFF \
+                         -DENABLE_EGL=OFF \
+                         -DENABLE_VULKAN=ON \
+                         -DENABLE_EVDEV=ON \
+                         -DENABLE_SDL=OFF \
+                         -DENABLE_CUBEB=ON \
+                         -DENABLE_PULSEAUDIO=ON \
+                         -DENABLE_ALSA=ON \
+                         -DENABLE_LLVM=OFF \
+                         -DENABLE_TESTS=OFF \
+                         -DENABLE_ANALYTICS=OFF \
+                         -DENABLE_AUTOUPDATE=OFF \
+                         -DENABLE_CLI_TOOL=OFF \
+                         -DENCODE_FRAMEDUMPS=OFF \
+                         -DUSE_DISCORD_PRESENCE=OFF \
+                         -DUSE_MGBA=OFF \
+                         -DUSE_UPNP=OFF \
+                         -DUSE_RETRO_ACHIEVEMENTS=OFF \
+                         -DENABLE_LTO=ON \
+                         -DLINUX_LOCAL_DEV=OFF \
+                         -DCMAKE_POLICY_VERSION_MINIMUM=3.5"
 }
 
 makeinstall_target() {
   mkdir -p ${INSTALL}/usr/bin
-  cp -rf ${PKG_BUILD}/.${TARGET_NAME}/Binaries/dolphin* ${INSTALL}/usr/bin
-  cp -rf ${PKG_DIR}/scripts/* ${INSTALL}/usr/bin
+  cp ${PKG_BUILD}/.${TARGET_NAME}/Binaries/dolphin-emu-nogui ${INSTALL}/usr/bin/
+  for f in start_dolphin.sh start_dolphin_gc.sh start_dolphin_wii.sh; do
+    cp ${PKG_DIR}/scripts/${f} ${INSTALL}/usr/bin/
+  done
+  chmod 0755 ${INSTALL}/usr/bin/*
 
-  chmod +x ${INSTALL}/usr/bin/*
+  # Dolphin's Sys data (game fixes, DSP and font ROMs) where the binary
+  # looks for it (DATA_DIR, from the /usr prefix). Themes are Qt's.
+  mkdir -p ${INSTALL}/usr/share/dolphin-emu
+  cp -r ${PKG_BUILD}/Data/Sys ${INSTALL}/usr/share/dolphin-emu/Sys
+  rm -rf ${INSTALL}/usr/share/dolphin-emu/Sys/Themes
 
+  # Defaults for the user folder, copied by start_dolphin.sh.
   mkdir -p ${INSTALL}/usr/config/dolphin-emu
-  cp -rf ${PKG_BUILD}/Data/Sys/* ${INSTALL}/usr/config/dolphin-emu
-  cp -rfH ${PKG_DIR}/config/${DEVICE}/* ${INSTALL}/usr/config/dolphin-emu
-  cp -rf ${PKG_DIR}/triforce ${INSTALL}/usr/config/dolphin-emu/triforce_gecko_codes
-}
-
-post_install() {
-    case ${DEVICE} in
-      RK3588)
-        DOLPHIN_BACKEND="\${DOLPHIN_BACKEND}"
-        EXPORTS="if [ ! -z 'lsmod | grep panthor' ]; then LD_LIBRARY_PATH='\/usr\/lib\/libmali-valhall-g610-g13p0-x11-gbm.so' DOLPHIN_BACKEND='wayland'; else DOLPHIN_BACKEND='x11'; fi"
-      ;;
-      SM8250|SM8550|RK3399|SM8650)
-        DOLPHIN_BACKEND="x11"
-        EXPORTS="export QT_QPA_PLATFORM=xcb"
-      ;;
-      *)
-        DOLPHIN_BACKEND="wayland"
-        EXPORTS=""
-      ;;
-    esac
-    sed -e "s/@DOLPHIN_BACKEND@/${DOLPHIN_BACKEND}/g" -i ${INSTALL}/usr/bin/start_dolphin_gc.sh
-    sed -e "s/@DOLPHIN_BACKEND@/${DOLPHIN_BACKEND}/g" -i  ${INSTALL}/usr/bin/start_dolphin_wii.sh
-
-    sed -e "s/@GRENDERER@/${GRENDERER}/g" -i ${INSTALL}/usr/bin/start_dolphin_gc.sh
-    sed -e "s/@GRENDERER@/${GRENDERER}/g" -i ${INSTALL}/usr/bin/start_dolphin_wii.sh
-
-    sed -e "s/@EXPORTS@/${EXPORTS}/g" \
-        -i  ${INSTALL}/usr/bin/start_dolphin_gc.sh
-    sed -e "s/@EXPORTS@/${EXPORTS}/g" \
-        -i  ${INSTALL}/usr/bin/start_dolphin_wii.sh
+  cp -rH ${PKG_DIR}/config/${DEVICE}/* ${INSTALL}/usr/config/dolphin-emu/
 }
