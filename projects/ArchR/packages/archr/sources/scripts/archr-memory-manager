@@ -353,11 +353,16 @@ apply_vm_tuning() {
         fi
 
         # Budget vs Flagship Defrag Logic
-        # On Budget devices (e.g. H700, RK3326), we use 'defer' so the system 
-        # never stalls while trying to find a contiguous 2MB block.
+        # On budget 1 GB devices (RK3326, RK3562) 'never': a huge page that
+        # no free 2 MB block can serve falls back to normal pages at once.
+        # With 'defer', ordinary file reading left no 2 MB block free and a
+        # process asking for huge pages (Stockfish 19) was OOM-killed with
+        # 590 MB free, bystanders too (Arch-R#87, with MGLRU min_ttl_ms).
+        # Games and the launcher do not ask for huge pages (thp_fault_alloc
+        # stays 0), so nothing they do changes.
         if [ "$IS_LOW_RAM" = true ] && [ "$IS_HIGH_PERF_SOC" = false ]; then
-            echo defer > /sys/kernel/mm/transparent_hugepage/defrag
-            logger -t memory-manager "THP: Budget mode enabled (defrag=defer)"
+            echo never > /sys/kernel/mm/transparent_hugepage/defrag
+            logger -t memory-manager "THP: Budget mode enabled (defrag=never)"
         else
             # Flagship (RK3588, SM8x) or powerful Mid-range (RK3399)
             # Use defer+madvise to allow some synchronous compaction for 

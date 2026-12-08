@@ -1,0 +1,129 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
+#
+# archr-update-repair: finishes an update a power cut interrupted.
+#
+# A console that lost power while pacman replaced files (memory pressure
+# while installing sway, a flat battery) kept them truncated or full of
+# zeros: sway.service "Exec format error" at every boot, a black screen for
+# good (report f64ee7212629), or a library that crashes sway in ld-linux
+# (ec7a802f9aea). archr-update records each install before pacman runs, in
+# /var/lib/archr-update/pending-install, one "name version package-file"
+# line per package, and removes it once the install ends.
+#
+# archr-update-repair.service runs this at boot, before sway and the
+# autostart, only while that record exists (ConditionPathExists: a boot
+# with nothing pending runs nothing). It reinstalls the recorded packages
+# from the cache with pacman -U --overwrite '*'. Each file is tested first
+# (zstd -t): a corrupt one is removed and, like a missing one, its package
+# goes to pending-online, which the next update reinstalls from the
+# repository. A recorded package whose local db entry lacks desc or files
+# (pacman was writing it) loses that entry and is installed again.
+#
+# One attempt per boot; after 3 boots that failed, it gives up (the
+# packages go to pending-online) and says so in the journal.
+
+: "${UPDATE_STATE:=/var/lib/archr-update}"
+: "${PACMAN_DB:=/var/lib/pacman}"
+: "${UPDATE_LOG:=/storage/.config/archr-update.log}"
+: "${ARCHR_FUNCTIONS:=/etc/profile.d/001-functions}"
+: "${REPAIR_TRIES:=3}"
+
+PENDING="${UPDATE_STATE}/pending-install"
+TRIES_FILE="${PENDING}.tries"
+ONLINE="${UPDATE_STATE}/pending-online"
+
+[ -f "${PENDING}" ] || exit 0
+
+say() {
+    echo "$*"
+    mkdir -p "${UPDATE_LOG%/*}" 2>/dev/null
+    printf '%s repair: %s\n' "$(date '+%F %T')" "$*" >>"${UPDATE_LOG}" 2>/dev/null
+}
+
+# For the next online update: lines on stdin, appended once each by name.
+to_online() {
+    local line name
+    while IFS= read -r line; do
+        name="${line%% *}"
+        [ -n "${name}" ] || continue
+        grep -q "^${name} " "${ONLINE}" 2>/dev/null || echo "${line}" >>"${ONLINE}"
+    done
+}
+
+done_with_marker() {
+    rm -f "${PENDING}" "${TRIES_FILE}"
+    sync
+}
+
+tries=$(($(cat "${TRIES_FILE}" 2>/dev/null || echo 0) + 0))
+tries=$((tries + 1))
+# Counted before anything runs: a repair that itself hangs or crashes the
+# boot still counts.
+echo "${tries}" >"${TRIES_FILE}"
+sync "${TRIES_FILE}" 2>/dev/null
+
+# The boot screen (archr-splash) shows the step.
+# shellcheck disable=SC1090
+. "${ARCHR_FUNCTIONS}" 2>/dev/null
+declare -F tocon >/dev/null && tocon "Repairing an interrupted update..."
+say "an update was interrupted; repairing (boot ${tries} of ${REPAIR_TRIES})"
+
+# The power cut left pacman's lock; nothing else runs pacman this early.
+if [ -e "${PACMAN_DB}/db.lck" ] && ! pidof pacman >/dev/null 2>&1; then
+    rm -f "${PACMAN_DB}/db.lck"
+fi
+
+files=()
+skipped=""
+while read -r name version file; do
+    [ -n "${name}" ] || continue
+    # A half-written db entry: pacman fails on it until it goes.
+    for entry in "${PACMAN_DB}/local/${name}"-*; do
+        [ -d "${entry}" ] || continue
+        base="${entry##*/}"
+        base="${base%-*}"
+        [ "${base%-*}" = "${name}" ] || continue
+        if [ ! -s "${entry}/desc" ] || [ ! -e "${entry}/files" ]; then
+            rm -rf -- "${entry:?}"
+            say "removed the half-written db entry ${entry##*/}"
+        fi
+    done
+    if [ "${file}" = - ] || [ ! -f "${file}" ]; then
+        say "${name} ${version}: package file missing; left for the next update"
+        skipped="${skipped}${name} ${version} ${file}"$'\n'
+        continue
+    fi
+    if ! zstd -q -t -- "${file}" >/dev/null 2>&1; then
+        rm -f -- "${file}"
+        say "${name} ${version}: ${file} is corrupt; removed, left for the next update"
+        skipped="${skipped}${name} ${version} ${file}"$'\n'
+        continue
+    fi
+    files+=("${file}")
+done <"${PENDING}"
+
+if [ "${#files[@]}" -gt 0 ]; then
+    # -dd: the record is the transaction pacman had already resolved; a
+    # package left for the next update must not stop the rest.
+    out="$(LC_ALL=C pacman -U --noconfirm --noprogressbar --color never --overwrite '*' -dd "${files[@]}" 2>&1)"
+    rc=$?
+    printf '%s\n' "${out}" >>"${UPDATE_LOG}" 2>/dev/null
+    sync
+    if [ "${rc}" -ne 0 ]; then
+        say "pacman failed: $(printf '%s\n' "${out}" | grep '^error:' | tail -n 1)"
+        if [ "${tries}" -ge "${REPAIR_TRIES}" ]; then
+            to_online <"${PENDING}"
+            done_with_marker
+            say "giving up after ${REPAIR_TRIES} boots; the next update reinstalls: $(cut -d' ' -f1 "${ONLINE}" | tr '\n' ' ')"
+            exit 1
+        fi
+        say "trying again at the next boot"
+        exit 0
+    fi
+    say "reinstalled ${#files[@]} package(s) from the cache"
+fi
+[ -n "${skipped}" ] && to_online <<<"${skipped}"
+done_with_marker
+exit 0
