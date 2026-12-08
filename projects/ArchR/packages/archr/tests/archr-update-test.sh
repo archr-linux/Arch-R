@@ -956,4 +956,30 @@ mv "${TMP}/os-release.saved" "${TMP}/os-release"
 ARGS=(info)
 check "info: the release before the version" "$(run RELEASES="${TMP}/releases" | head -n 1)" "OS:         ArchR v3.0.3 · 2.1.1"
 
+### ensure_key: a broken keyring (corrupt trustdb) loads nothing with
+### --populate; with the clock right it is set aside and made again.
+KR="${TMP}/keyring"
+mkdir -p "${KR}/bin" "${KR}/gnupg"
+echo broken >"${KR}/gnupg/trustdb.gpg"
+cat >"${KR}/bin/pacman-key" <<EOF
+#!/bin/bash
+g="${KR}/gnupg"
+case "\$1" in
+  --init) mkdir -p "\$g"; [ -e "\$g/trustdb.gpg" ] || echo ok >"\$g/trustdb.gpg" ;;
+  --populate) [ "\$(cat "\$g/trustdb.gpg" 2>/dev/null)" = ok ] && touch "\$g/key" ;;
+  --list-keys) [ -e "\$g/key" ] ;;
+esac
+EOF
+chmod +x "${KR}/bin/pacman-key"
+printf '#!/bin/sh\nexit 0\n' >"${KR}/bin/gpgconf"
+chmod +x "${KR}/bin/gpgconf"
+ensure_out=$(
+  PATH="${KR}/bin:${PATH}" PACMAN_GNUPG="${KR}/gnupg" UPDATE_LOG="${KR}/log"
+  logf() { :; }
+  fail() { echo "fail:$1"; exit 1; }
+  eval "$(sed -n '/^ARCHR_KEY=/p;/^ARCHR_KEY_SINCE=/p;/^ensure_key()/,/^}/p' "${HERE}/../sources/scripts/archr-update")"
+  ensure_key && echo loaded)
+check "ensure_key: a broken keyring is made again" "${ensure_out}" loaded
+check "ensure_key: the broken one is kept aside" "$(cat "${KR}/gnupg.broken/trustdb.gpg" 2>/dev/null)" broken
+
 exit ${FAILED}

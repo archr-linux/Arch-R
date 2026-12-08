@@ -488,6 +488,21 @@ ensure_key() {
     if [ "$(date +%s)" -lt "${ARCHR_KEY_SINCE}" ]; then
         fail clock "The date is wrong ($(date +%F)). Set the date and time in Settings > Region and language, then try again."
     fi
+    # The clock is right and the key still does not load: the keyring itself
+    # is broken (made while the clock was in the past, or cut by a power
+    # loss), and populating it again changes nothing; such consoles never saw
+    # an update again. Set it aside, make a new one, load the key into it.
+    local gnupg="${PACMAN_GNUPG:-/etc/pacman.d/gnupg}"
+    logf "keyring: the key does not load with the clock right, making a new keyring"
+    gpgconf --homedir "${gnupg}" --kill all >/dev/null 2>&1
+    rm -rf "${gnupg:?}".broken
+    if mv "${gnupg}" "${gnupg}.broken" &&
+       pacman-key --init >>"${UPDATE_LOG}" 2>&1 &&
+       pacman-key --populate archr >>"${UPDATE_LOG}" 2>&1 &&
+       LC_ALL=C pacman-key --list-keys "${ARCHR_KEY}" >/dev/null 2>&1; then
+        logf "keyring: new keyring made, Arch R key loaded (old one in ${gnupg}.broken)"
+        return 0
+    fi
     fail keyring "The Arch R package key could not be loaded."
 }
 
