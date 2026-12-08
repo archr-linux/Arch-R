@@ -59,10 +59,18 @@ SectionDevice."Speaker" {
 }
 EOF
 
+# mux_for <device tree model> [card device]: the card device is the
+# platform device the sound card hangs off (its device tree node name),
+# seen as the link /sys/class/sound/card<N>/device. The virtual card has
+# no number, so its link is class/sound/card/device.
 mux_for() {
   local sys="${TMP}/sys-${RANDOM}"
   mkdir -p "${sys}/firmware/devicetree/base"
   [ -n "${1}" ] && printf '%s\0' "${1}" >"${sys}/firmware/devicetree/base/model"
+  if [ -n "${2:-}" ]; then
+    mkdir -p "${sys}/devices/platform/${2}" "${sys}/class/sound/card"
+    ln -s "../../../devices/platform/${2}" "${sys}/class/sound/card/device"
+  fi
   ALSA_CONFIG_UCM2="${UCM}" SYSFS_PATH="${sys}" timeout 10 \
     alsaucm -c archr-rk817-test set _verb HiFi get ArchrSpeakerMux/Speaker 2>&1 |
     sed -n 's/^ *ArchrSpeakerMux\/Speaker=//p'
@@ -87,6 +95,28 @@ got=$(mux_for "R36S Clone")
 [ "${got}" = "SPK" ] || fail "R36S Clone: '${got}', expected the default (its card has the Internal Speakers Switch)"
 got=$(mux_for "")
 [ "${got}" = "SPK" ] || fail "no device tree model: '${got}', expected SPK"
+
+# The card decides where the model alone cannot: the eeclone DTB ("R36S
+# Clone") has two cards. rk817-sound-amplified feeds the external amp
+# from HPOL/HPOR (HP, as the quirk sets it); rk817-sound-simple drives
+# the speaker from the class-D (SPK).
+got=$(mux_for "R36S Clone" rk817-sound-amplified)
+[ "${got}" = "HP" ] || fail "R36S Clone + rk817-sound-amplified: '${got}', expected HP"
+got=$(mux_for "R36S Clone" rk817-sound-simple)
+[ "${got}" = "SPK" ] || fail "R36S Clone + rk817-sound-simple: '${got}', expected SPK"
+got=$(mux_for "R36S Clone" rk817-sound)
+[ "${got}" = "SPK" ] || fail "R36S Clone + rk817-sound: '${got}', expected SPK"
+# The amplified card is HP whatever the model string says.
+got=$(mux_for "" rk817-sound-amplified)
+[ "${got}" = "HP" ] || fail "no model + rk817-sound-amplified: '${got}', expected HP"
+# Exact node name only.
+got=$(mux_for "R36S Clone" rk817-sound-amplified-x)
+[ "${got}" = "SPK" ] || fail "R36S Clone + rk817-sound-amplified-x: '${got}', expected SPK"
+# The model list still wins with any card.
+got=$(mux_for "Game Console R36S" rk817-sound)
+[ "${got}" = "HP" ] || fail "Game Console R36S + rk817-sound: '${got}', expected HP"
+got=$(mux_for "Game Console R36S Soysauce" rk817-sound)
+[ "${got}" = "SPK" ] || fail "Soysauce + rk817-sound: '${got}', expected SPK"
 
 # HiFi.conf: the include comes after the default and before the cards
 # with an Internal Speakers Switch, and the speaker writes the variable.

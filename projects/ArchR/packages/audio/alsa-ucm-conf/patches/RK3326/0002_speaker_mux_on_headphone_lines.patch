@@ -1,16 +1,16 @@
-diff --color '--color=never' -ruN a/ucm2/Rockchip/rk817-sound/HiFi.conf b/ucm2/Rockchip/rk817-sound/HiFi.conf
---- a/ucm2/Rockchip/rk817-sound/HiFi.conf	2026-11-04 14:56:34.728041163 -0300
-+++ b/ucm2/Rockchip/rk817-sound/HiFi.conf	2026-11-04 14:56:41.797629348 -0300
+diff --color -ruN a/ucm2/Rockchip/rk817-sound/HiFi.conf b/ucm2/Rockchip/rk817-sound/HiFi.conf
+--- a/ucm2/Rockchip/rk817-sound/HiFi.conf	2026-12-08 14:21:46.615439426 -0300
++++ b/ucm2/Rockchip/rk817-sound/HiFi.conf	2026-12-08 14:21:46.622362489 -0300
 @@ -1,4 +1,5 @@
  Define.pbk_mux "SPK"
 +Include.archr_speaker_path.File "/Rockchip/rk817-sound/speaker-path.conf"
  
  If.1 {
  	Condition {
-diff --color '--color=never' -ruN a/ucm2/Rockchip/rk817-sound/speaker-path.conf b/ucm2/Rockchip/rk817-sound/speaker-path.conf
+diff --color -ruN a/ucm2/Rockchip/rk817-sound/speaker-path.conf b/ucm2/Rockchip/rk817-sound/speaker-path.conf
 --- a/ucm2/Rockchip/rk817-sound/speaker-path.conf	1969-12-31 21:00:00.000000000 -0300
-+++ b/ucm2/Rockchip/rk817-sound/speaker-path.conf	2026-11-04 14:56:41.784948123 -0300
-@@ -0,0 +1,14 @@
++++ b/ucm2/Rockchip/rk817-sound/speaker-path.conf	2026-12-08 14:21:52.834503831 -0300
+@@ -0,0 +1,32 @@
 +# Boards whose loudspeaker is fed from the headphone lines (HPOL/HPOR),
 +# with no "Internal Speakers Switch" to gate it: the Playback Mux
 +# position that reaches the speaker is "HP", and "SPK" (the class-D
@@ -22,6 +22,24 @@ diff --color '--color=never' -ruN a/ucm2/Rockchip/rk817-sound/speaker-path.conf 
 +		Type RegexMatch
 +		String "$${sys:firmware/devicetree/base/model}"
 +		Regex "^(Anbernic RG351M|Game Console R33S|Game Console R36S|Gameforce CHI|MagicX XU Mini M|Powkiddy RGB10X|Powkiddy RGB20S)$"
++	}
++	True.Define.pbk_mux "HP"
++}
++
++# One model can carry more than one card: the eeclone DTB ("R36S
++# Clone") has rk817-sound-amplified, whose external amp takes its input
++# from HPOL/HPOR (so "HP", as the R36S Clone quirk sets it), and
++# rk817-sound-simple, whose speaker is on the class-D ("SPK"). The card
++# is told by the platform device it hangs off: the last component of the
++# /sys/class/sound/card<N>/device link, which UCM's sys reader returns
++# for a link. The path goes through a variable because a ${sys:} argument
++# can only be a literal or a $variable.
++Define.archr_card_device "class/sound/card${CardNumber}/device"
++If.archr_speaker_amplified_card {
++	Condition {
++		Type RegexMatch
++		String "$${sys:$archr_card_device}"
++		Regex "^rk817-sound-amplified$"
 +	}
 +	True.Define.pbk_mux "HP"
 +}
