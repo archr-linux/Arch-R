@@ -4,7 +4,7 @@
 
 PKG_NAME="mpv"
 PKG_VERSION="02254b92dd237f03aa0a151c2a68778c4ea848f9" # 0.38.0
-PKG_REV="3"
+PKG_REV="4"
 PKG_LICENSE="GPLv2+"
 PKG_SITE="https://github.com/mpv-player/mpv"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"
@@ -32,6 +32,8 @@ else
 fi
 
 PKG_MESON_OPTS_TARGET+=" -Dsdl2=enabled"
+# libmpv: Arch Player plays through it (render API, hardware decoding).
+PKG_MESON_OPTS_TARGET+=" -Dlibmpv=true"
 
 post_makeinstall_target() {
   cp ${PKG_DIR}/scripts/* ${INSTALL}/usr/bin
