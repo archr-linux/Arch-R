@@ -14,33 +14,42 @@
 # old file. The window where a power cut leaves a torn file is the
 # rename itself, the smallest FAT allows. Anything user-owned on the
 # FAT is never touched: /flash/overlays (the user's mipi-panel.dtbo),
-# extlinux/, boot.scr, boot.ini.
+# extlinux/extlinux.conf, boot.scr, boot.ini. The one addition is for the
+# original image layout: the eeclone DTB and an extlinux.conf.eeclone next
+# to the active file (R36 Ultra), created only when missing.
 #
 # u-boot/TPL (idbloader) stays OUT of scope on purpose: it lives in raw
 # sectors before the first partition and a torn write there bricks the
 # card with no recovery besides a reflash. Bootloader updates remain
 # image-flash only.
 
-SRC="/usr/share/bootloader"
-BOOT="/flash"
+# ARCHR_FLASH_SYNC_ROOT: a scratch root for the host tests (no mounts).
+ROOT="${ARCHR_FLASH_SYNC_ROOT:-}"
+SRC="${ROOT}/usr/share/bootloader"
+BOOT="${ROOT}/flash"
 
 log() { echo "flash-sync: $*"; }
 
-if [ ! -d "${BOOT}" ] || ! grep -q " ${BOOT} " /proc/mounts; then
-  log "no boot partition mounted at ${BOOT}, nothing to do"
+if [ -z "${ROOT}" ]; then
+  if [ ! -d "${BOOT}" ] || ! grep -q " ${BOOT} " /proc/mounts; then
+    log "no boot partition mounted at ${BOOT}, nothing to do"
+    exit 0
+  fi
+
+  if ! mount -o remount,rw "${BOOT}" 2>/dev/null; then
+    log "WARN: could not remount ${BOOT} read-write, skipping"
+    exit 0
+  fi
+
+  finish() {
+    sync
+    mount -o remount,ro "${BOOT}" 2>/dev/null
+  }
+  trap finish EXIT
+elif [ ! -d "${BOOT}" ]; then
+  log "no ${BOOT}, nothing to do"
   exit 0
 fi
-
-if ! mount -o remount,rw "${BOOT}" 2>/dev/null; then
-  log "WARN: could not remount ${BOOT} read-write, skipping"
-  exit 0
-fi
-
-finish() {
-  sync
-  mount -o remount,ro "${BOOT}" 2>/dev/null
-}
-trap finish EXIT
 
 CHANGED=0
 DTBS_CHANGED=0
@@ -107,6 +116,40 @@ if [ -d "${SRC}/device_trees" ] && [ -d "${BOOT}/dtbs" ]; then
       DTBS_CHANGED=1
     sync_file "${dtb}" "${BOOT}/dtbs/$(basename "${dtb}")"
   done
+fi
+
+# Original image layout (it ships the R36S DTB, the clone image does not):
+# images before eeclone joined its DTB list lack what the R36 Ultra boots
+# with. Add the DTB and extlinux.conf.eeclone, derived from the active
+# extlinux.conf the way the u-boot package builds it (minus the voltage
+# tuning overlay), only when missing.
+# The active extlinux.conf is never changed; the user switches to the new
+# file by hand (or the flasher does).
+EECLONE=rk3326-gameconsole-eeclone
+if [ -f "${BOOT}/dtbs/rk3326-gameconsole-r36s.dtb" ]; then
+  if [ ! -f "${BOOT}/dtbs/${EECLONE}.dtb" ] &&
+     [ -f "${SRC}/device_trees/${EECLONE}.dtb" ]; then
+    sync_file "${SRC}/device_trees/${EECLONE}.dtb" "${BOOT}/dtbs/${EECLONE}.dtb"
+  fi
+  conf="${BOOT}/extlinux/extlinux.conf"
+  if [ -f "${conf}" ] && [ ! -e "${conf}.eeclone" ] &&
+     [ -f "${BOOT}/dtbs/${EECLONE}.dtb" ]; then
+    # The voltage tuning overlay (archr-boot-tuning) was made for the
+    # running DTB's tables, so the new file leaves it out.
+    if sed '/##/d;s|^.* FDT .*$|  FDT /dtbs/'"${EECLONE}"'.dtb|
+            s| /overlays/tuning\.dtbo||;/^[[:space:]]*FDTOVERLAYS[[:space:]]*$/d' "${conf}" \
+         >"${conf}.eeclone.new" 2>/dev/null &&
+       grep -q "^  FDT /dtbs/${EECLONE}.dtb$" "${conf}.eeclone.new"; then
+      sync
+      mv -f "${conf}.eeclone.new" "${conf}.eeclone"
+      sync
+      log "created ${conf}.eeclone"
+      CHANGED=1
+    else
+      rm -f "${conf}.eeclone.new" 2>/dev/null
+      log "WARN: ${conf} has no FDT line, ${conf}.eeclone not created"
+    fi
+  fi
 fi
 
 # The voltage tuning overlay (archr-boot-tuning) was made against the old

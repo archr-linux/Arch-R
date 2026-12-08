@@ -61,21 +61,23 @@ make_target() {
 }
 
 generate_custom_extlinux_conf_files() {
-  INI_FILES=""
-  for SUBDEVICE in ${SUBDEVICES}; do
-    if find_file_path config/${SUBDEVICE}_boot.ini; then
-      INI_FILES="${INI_FILES} ${FOUND_PATH}"
-    fi
-  done
   EXTLCONF0=${INSTALL}/usr/share/bootloader/extlinux/extlinux.conf
 
-  echo "INI_FILES ${INI_FILES}"
-  for dtbase in $(xmlstarlet sel -t -v "//archr/${DEVICE}/*" ${CONFIGXML}); do
-    if ! grep -q "\<${dtbase}.dtb" ${INI_FILES}; then
-      EXTLCONF=${EXTLCONF0}.${dtbase##*-}
-      echo "Generating ${EXTLCONF} for ${dtbase}"
-      sed '/##/d;s|^.* FDT .*$|  FDT /dtbs/'${dtbase}'.dtb|' ${EXTLCONF0} > ${EXTLCONF0}.${dtbase##*-}
-    fi
+  # A DTB gets its own extlinux.conf.<suffix> when an image variant ships it
+  # but that variant's boot.ini never selects it on its own. Checked per
+  # variant: eeclone is picked by clone_boot.ini, yet the original image
+  # (R36 Ultra) needs extlinux.conf.eeclone to boot it.
+  for SUBDEVICE in ${SUBDEVICES}; do
+    INI_FILE=/dev/null
+    find_file_path config/${SUBDEVICE}_boot.ini && INI_FILE=${FOUND_PATH}
+    echo "${SUBDEVICE}: boot.ini ${INI_FILE}"
+    for dtbase in $(xmlstarlet sel -t -m "//archr/${DEVICE}/${SUBDEVICE}/file" -v . -n ${CONFIGXML}); do
+      if ! grep -q "\<${dtbase}.dtb" ${INI_FILE}; then
+        EXTLCONF=${EXTLCONF0}.${dtbase##*-}
+        echo "Generating ${EXTLCONF} for ${dtbase}"
+        sed '/##/d;s|^.* FDT .*$|  FDT /dtbs/'${dtbase}'.dtb|' ${EXTLCONF0} > ${EXTLCONF}
+      fi
+    done
   done
 }
 
