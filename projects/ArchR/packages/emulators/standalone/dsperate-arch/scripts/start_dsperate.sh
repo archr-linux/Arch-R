@@ -30,6 +30,69 @@ for spec in "bios9 bios9.bin nds_bios_arm9.bin" "bios7 bios7.bin nds_bios_arm7.b
   done
 done
 
+# DSperate's pad hotkeys all hold the pad's "guide" button (FUNC BTN; the
+# pause menu is FN + Start). On the R36S family that button is FN
+# (BTN_MODE), but the SDL mapping leaves it out, so no hotkey ever fired
+# (issue #85). For DSperate only, the pad's mapping gains guide on FN.
+# FN alone keeps the launcher's switcher (input_sense: a tap with no other
+# button).
+pad_guide_mapping() {
+  local db="${SDL_GAMECONTROLLERCONFIG_FILE:-/storage/.config/SDL-GameControllerDB/gamecontrollerdb.txt}"
+  [ -r "${db}" ] || db=/usr/config/SDL-GameControllerDB/gamecontrollerdb.txt
+  python3 -I - "${db}" <<'EOF' 2>/dev/null
+import glob, sys
+db = sys.argv[1]
+for ev in sorted(glob.glob("/sys/class/input/event*/device")):
+    if not glob.glob(ev + "/js*"):
+        continue
+    name = open(ev + "/name").read().strip()
+    words = open(ev + "/capabilities/key").read().split()
+    bits = int("".join(w.rjust(16, "0") for w in words), 16)
+    has = lambda code: bits >> code & 1
+    BTN_JOYSTICK, KEY_MAX, BTN_MODE = 0x120, 0x2FF, 0x13C
+    if not has(BTN_MODE):
+        break
+    # SDL numbers the buttons from BTN_JOYSTICK up, then the rest.
+    order = [c for c in range(BTN_JOYSTICK, KEY_MAX + 1) if has(c)]
+    order += [c for c in range(0, BTN_JOYSTICK) if has(c)]
+    index = order.index(BTN_MODE)
+    for line in open(db, errors="replace"):
+        fields = line.strip().split(",")
+        if len(fields) > 2 and fields[1] == name and "platform:Linux" in fields:
+            if any(f.startswith("guide:") for f in fields):
+                continue
+            if any(f.endswith(":b%d" % index) for f in fields[2:]):
+                continue
+            print(line.strip().rstrip(",") + ",guide:b%d," % index)
+    break
+EOF
+}
+# Worked out once per pad and mapping file (~0.4 s), then read back.
+guide_cached() {
+  local db="${SDL_GAMECONTROLLERCONFIG_FILE:-/storage/.config/SDL-GameControllerDB/gamecontrollerdb.txt}"
+  local cache=/storage/.cache/dsperate/guide-mapping key
+  [ -r "${db}" ] || db=/usr/config/SDL-GameControllerDB/gamecontrollerdb.txt
+  local pad="" first="" mapping
+  read -r pad 2>/dev/null </sys/class/input/js0/device/name
+  key="v1 ${pad} $(stat -c %Y:%s "${db}" 2>/dev/null)"
+  if [ -f "${cache}" ]; then
+    { read -r first; mapping=$(cat); } <"${cache}"
+    if [ "${first}" = "${key}" ]; then
+      printf '%s\n' "${mapping}"
+      return
+    fi
+  fi
+  mapping=$(pad_guide_mapping)
+  mkdir -p "${cache%/*}"
+  printf '%s\n%s\n' "${key}" "${mapping}" >"${cache}.tmp" && mv -f "${cache}.tmp" "${cache}"
+  printf '%s\n' "${mapping}"
+}
+MAPPING=$(guide_cached | sed '/^$/d')
+if [ -n "${MAPPING}" ]; then
+  export SDL_GAMECONTROLLERCONFIG="${MAPPING}${SDL_GAMECONTROLLERCONFIG:+
+${SDL_GAMECONTROLLERCONFIG}}"
+fi
+
 export HOME=/storage
 cd "${CONF}" || exit 1
 ${EMUPERF} dsperate "${ARGS[@]}" "${ROM}"
