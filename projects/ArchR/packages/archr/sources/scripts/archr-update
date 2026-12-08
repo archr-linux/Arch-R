@@ -148,6 +148,19 @@
 #     unpacked, the sha256 of the db and of every package. Any failure
 #     leaves the system as it was.
 #
+#   An install a power cut interrupts: before pacman runs, the transaction
+#   is recorded in /var/lib/archr-update/pending-install ("name version
+#   package-file" per line, written whole: fsync, then rename). It goes once
+#   the install ends, or once pacman stopped without replacing files.
+#   archr-update-repair.service finds it at the next boot, before the UI,
+#   and reinstalls those packages from the cache; what it cannot (a corrupt
+#   or missing package file) goes to pending-online, which the next update
+#   reinstalls from the repository (pacman -S --overwrite '*'), with every
+#   package whose local db entry lacks desc or files (the entry is set
+#   aside in MOVED_DIR). A cached package pacman cannot read ("Unrecognized
+#   archive format", a power cut while it was written) is removed and
+#   downloaded once more before the install gives up.
+#
 #   Everything, pacman's output included, is appended to
 #   /storage/.config/archr-update.log. Check and update hold
 #   /run/archr-update.lock (flock) while they run: a second run fails with
@@ -178,6 +191,8 @@
 : "${PACMAN_GNUPG:=/etc/pacman.d/gnupg}"
 # Extra pacman options: the offline path's temporary config; empty online.
 PACMAN_ARGS=()
+# Packages the update reinstalls (collect_repairs): online only.
+REPAIR=""
 # The install transaction run_install runs: the whole upgrade, or one package.
 INSTALL_ARGS=(-Su)
 REPO="https://github.com/archr-linux/archr-repo/releases/download"
@@ -823,17 +838,27 @@ run_install() {
     done
     wait "${PID}"
     rc=$?
+    # What pacman wrote reaches the card before anything else happens.
+    sync
     [ -n "${holder}" ] && kill "${holder}" 2>/dev/null
     install_lines
     cat "${WORK}/install" >>"${UPDATE_LOG}" 2>/dev/null
     [ "${rc}" -eq 0 ] && return 0
+    # A cached package pacman could not read: downloaded once more.
+    if [ "${TX_CHANGED}" = false ] && [ -z "${OFFLINE}" ] && [ -z "${CORRUPT_ONCE:-}" ] &&
+       drop_corrupt "${WORK}/install"; then
+        CORRUPT_ONCE=1
+        run_download
+        run_install
+        return
+    fi
     line="$(last_error "${WORK}/install")"
     case "${line}" in
         *"too full"*|*"not enough free disk space"*)
-            fail space "Not enough free space to install." "${line}" ;;
+            install_fail space "Not enough free space to install." "${line}" ;;
         *"failed retrieving file"*|*"invalid url for server"*)
-            [ -n "${OFFLINE}" ] && fail offline-incomplete "${INCOMPLETE_MESSAGE}" "${line}"
-            net_lost "${WORK}/install" && fail network "Network connection lost." "${line}" ;;
+            [ -n "${OFFLINE}" ] && install_fail offline-incomplete "${INCOMPLETE_MESSAGE}" "${line}"
+            net_lost "${WORK}/install" && install_fail network "Network connection lost." "${line}" ;;
         *"conflicting files"*)
             if [ "${TX_CHANGED}" = false ] && [ -z "${MOVED_ONCE:-}" ] && move_unowned "${WORK}/install"; then
                 MOVED_ONCE=1
@@ -844,21 +869,106 @@ run_install() {
             conflict="$(grep -m 1 ' exists in \| are in conflict' "${WORK}/install")"
             line="${line}${conflict:+: ${conflict}}" ;;
     esac
-    fail install "Install failed." "${line}"
+    install_fail install "Install failed." "${line}"
 }
 
-# Installs the upgrade listed in $1 (list_targets). The kernel goes first,
-# alone, in a short transaction: a console that fails during the long one
-# (often what the new kernel fixes) then boots the new kernel and the next
-# run finishes the rest. The linux package depends on nothing.
+# fail, for an install pacman ended: one that stopped before replacing any
+# file leaves nothing for a repair at boot to do.
+install_fail() {
+    [ "${TX_CHANGED}" = false ] && clear_pending
+    fail "$@"
+}
+
+# record_pending: the transaction about to run, "name version file" lines
+# on stdin, as UPDATE_STATE/pending-install for archr-update-repair. Written
+# whole or not at all: a power cut leaves the old record or the new one.
+record_pending() {
+    local tmp="${UPDATE_STATE}/.pending-install.$$"
+    mkdir -p "${UPDATE_STATE}" || return 1
+    rm -f "${UPDATE_STATE}/pending-install.tries"
+    cat >"${tmp}" && sync "${tmp}" && mv -f "${tmp}" "${UPDATE_STATE}/pending-install" &&
+        sync "${UPDATE_STATE}" || { rm -f "${tmp}"; return 1; }
+}
+
+clear_pending() {
+    [ -e "${UPDATE_STATE}/pending-install" ] || return 0
+    rm -f "${UPDATE_STATE}/pending-install" "${UPDATE_STATE}/pending-install.tries"
+    sync "${UPDATE_STATE}" 2>/dev/null
+}
+
+# A package file pacman could not read (report 1ad5a5b49a74: "could not open
+# file .../tinyxml2-so10-10.0.0-1-aarch64.pkg.tar.zst: Unrecognized archive
+# format", every update after a power cut stopped there). pacman may have
+# removed it itself (a bad checksum). True when $1 names one.
+CORRUPT_RE="Unrecognized archive format|invalid or corrupted package|failed to read file|is corrupted"
+drop_corrupt() {
+    local file found=1
+    while IFS= read -r file; do
+        found=0
+        rm -f "${PACMAN_CACHE}/${file}"
+        logf "removed the corrupt ${PACMAN_CACHE}/${file}; downloading it again"
+    done < <(grep -E "${CORRUPT_RE}" "$1" | grep -oE '[A-Za-z0-9@._+-]+\.pkg\.tar\.[a-z0-9]+' | sort -u)
+    return ${found}
+}
+
+# What this update reinstalls besides the upgrade, in REPAIR: the packages a
+# repair at boot could not bring back (pending-online) or never ran for
+# (pending-install), and every package whose local db entry lacks desc or
+# files (a power cut while pacman wrote it; pacman fails on it each time).
+# Such an entry is set aside in MOVED_DIR. Only names the repository has.
+collect_repairs() {
+    local entry name names dest
+    names="$(cat "${UPDATE_STATE}/pending-online" "${UPDATE_STATE}/pending-install" 2>/dev/null | awk '{ print $1 }')"
+    for entry in "${PACMAN_DB}"/local/*/; do
+        entry="${entry%/}"
+        [ -d "${entry}" ] || continue
+        [ -s "${entry}/desc" ] && [ -e "${entry}/files" ] && continue
+        name="${entry##*/}"
+        name="${name%-*}"
+        name="${name%-*}"
+        dest="${MOVED_DIR}/$(date '+%Y%m%d-%H%M%S')/db-local"
+        mkdir -p "${dest}" && mv -- "${entry}" "${dest}/" || continue
+        logf "the db entry ${entry##*/} was half-written: set aside in ${dest}; ${name} is reinstalled"
+        names="${names}"$'\n'"${name}"
+    done
+    REPAIRS_READ=1
+    REPAIR=""
+    for name in $(printf '%s\n' "${names}" | awk 'NF' | sort -u); do
+        if LC_ALL=C pacman -Si -- "${name}" >/dev/null 2>&1; then
+            REPAIR="${REPAIR:+${REPAIR} }${name}"
+        else
+            logf "${name}: not in the repository; not reinstalled"
+        fi
+    done
+}
+
+# Installs the upgrade listed in $1 (list_targets) from CACHE_DIR. The
+# kernel goes first, alone, in a short transaction: a console that fails
+# during the long one (often what the new kernel fixes) then boots the new
+# kernel and the next run finishes the rest. The linux package depends on
+# nothing. The packages to reinstall (REPAIR) go before both.
 install_upgrade() {
     restore_links || fail install "Install failed." "could not restore the /roms link"
+    {
+        awk -v cache="${CACHE_DIR:-${PACMAN_CACHE}}" 'NF >= 5 { print $1, $3, cache "/" $5 }' <<<"$1"
+        for name in ${REPAIR}; do echo "${name} - -"; done
+    } | record_pending || logf "could not record the install for a repair at boot"
+    if [ -n "${REPAIR}" ]; then
+        # shellcheck disable=SC2206
+        INSTALL_ARGS=(-S --overwrite '*' ${REPAIR})
+        run_install
+    fi
     if [ "${COUNT}" -gt 1 ] && grep -q '^linux ' <<<"$1"; then
         INSTALL_ARGS=(-S --needed linux)
         run_install
     fi
-    INSTALL_ARGS=(-Su)
-    run_install
+    if grep -q . <<<"$1"; then
+        INSTALL_ARGS=(-Su)
+        run_install
+    fi
+    clear_pending
+    [ -n "${REPAIRS_READ:-}" ] && rm -f "${UPDATE_STATE}/pending-online"
+    return 0
 }
 
 cmd_update_progress() {
@@ -876,7 +986,8 @@ cmd_update_progress() {
     targets="$(list_targets)" ||
         fail sync "Cannot list the upgrade." "$(last_error "${WORK}/targets")"
     fetch_notes
-    if [ -z "${targets}" ]; then
+    collect_repairs
+    if [ -z "${targets}" ] && [ -z "${REPAIR}" ]; then
         logf "update: nothing to do on ${BRANCH}"
         # Up to date is the release's state too: an update installed some
         # other way (archr-update update, pacman -Syu) gets its id here.
@@ -884,18 +995,18 @@ cmd_update_progress() {
         emit "\"phase\":\"done\",\"count\":0,$(reboot_fields ""),\"old_version\":$(json "${old}"),\"new_version\":$(json "$(os_version)")"
         return 0
     fi
-    COUNT=$(wc -l <<<"${targets}")
+    COUNT=$(($(grep -c . <<<"${targets}") + $(wc -w <<<"${REPAIR}")))
     TOTAL=$(awk '{ sum += $4 } END { printf "%d", sum }' <<<"${targets}")
-    awk '{ print $5, $4, $1 }' <<<"${targets}" >"${WORK}/files"
+    awk 'NF { print $5, $4, $1 }' <<<"${targets}" >"${WORK}/files"
     reason="$(reboot_reason <<<"${targets}")"
-    logf "update: ${COUNT} package(s), ${TOTAL} bytes on ${BRANCH}"
+    logf "update: ${COUNT} package(s), ${TOTAL} bytes on ${BRANCH}${REPAIR:+ (reinstalling ${REPAIR})}"
     mkdir -p "${PACMAN_CACHE}"
     space=$(df -Pk "${PACMAN_CACHE}" 2>/dev/null | awk 'NR == 2 { print $4 }')
     cached="$(cached_bytes)"
     if [ -n "${space}" ] && [ $((space * 1024)) -lt $((TOTAL - ${cached%% *} + SPACE_MARGIN)) ]; then
         fail space "Not enough free space to download $((TOTAL / 1048576)) MiB."
     fi
-    run_download
+    [ -n "${targets}" ] && run_download
     low="$(battery_low)" &&
         fail battery "Battery at ${low}%; connect the charger (needs ${MIN_BATTERY}%)."
     install_upgrade "${targets}"
@@ -1218,6 +1329,7 @@ cmd_update_offline() {
     [ -n "${B_BASE}" ] && check_delta_sums
     offline_conf || fail sync "No [archr] repository in ${PACMAN_CONF}."
     PACMAN_ARGS=(--config "${WORK}/pacman.conf")
+    CACHE_DIR="${OFFLINE_WORK}"
     seed_local_db >>"${UPDATE_LOG}" 2>&1 ||
         fail seed "No package database for this image; reflash to update."
     emit '"phase":"sync"'

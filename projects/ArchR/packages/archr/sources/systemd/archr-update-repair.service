@@ -1,0 +1,19 @@
+[Unit]
+Description=ArchR: finish an update a power cut interrupted
+Documentation=file:///usr/bin/archr-update-repair
+# archr-update records an install before pacman runs and removes the record
+# when it ends: a boot with nothing pending skips this unit at once.
+ConditionPathExists=/var/lib/archr-update/pending-install
+RequiresMountsFor=/storage
+After=local-fs.target archr-automount.service
+# Before the UI and the autostart: the files they run may be the broken ones.
+Before=sway.service archr-autostart.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/archr-update-repair
+# Reinstalling a few big packages on a slow card.
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=multi-user.target

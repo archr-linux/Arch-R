@@ -31,6 +31,7 @@ mkdir -p "${TMP}/bin" "${TMP}/db/local/x-1" "${TMP}/storage-cache" "${TMP}/power
 # As on the device: the cache is a symlink into the storage partition.
 ln -s "${TMP}/storage-cache" "${TMP}/cache"
 echo 1 >"${TMP}/db/local/x-1/desc"
+echo 1 >"${TMP}/db/local/x-1/files"
 printf 'VERSION="2.1.1"\nBUILD_ID="abc"\n' >"${TMP}/os-release"
 echo "updates.branch=next" >"${TMP}/system.cfg"
 cat >"${TMP}/profile" <<EOF
@@ -121,7 +122,17 @@ case "$1" in
       mv "${PACMAN_CACHE}/download-XyZ/$f.part" "${PACMAN_CACHE}/$f"
     done <"${FAKE}/offered"
     rmdir "${PACMAN_CACHE}/download-XyZ" ;;
+  -Si) grep -q "^${!#} " "${FAKE}/installed" "${FAKE}/offered" 2>/dev/null ;;
   -S)
+    # A reinstall of named packages (a repair): each one, nothing else.
+    if [ "$2" = --overwrite ]; then
+      for n in "${@:4}"; do
+        case "$n" in -*) break ;; esac
+        echo "reinstalling $n..."
+        echo "$n" >>"${FAKE}/repaired"
+      done
+      exit 0
+    fi
     # One named package of the upgrade (the kernel first): as -Su, only it.
     echo "resolving dependencies..."
     CACHE=$([ -n "${CONF}" ] && sed -n 's#^CacheDir = ##p' "${CONF}")
@@ -154,6 +165,19 @@ case "$1" in
       echo "Errors occurred, no packages were upgraded."
       exit 1; }
     CACHE=$([ -n "${CONF}" ] && sed -n 's#^CacheDir = ##p' "${CONF}")
+    # What the update recorded before installing (archr-update-repair's).
+    cp "${UPDATE_STATE}/pending-install" "${FAKE}/marker-seen" 2>/dev/null
+    # A cached package that is not one (a power cut while it was written):
+    # pacman cannot open it and stops before changing anything.
+    while read -r n v s; do
+      [ "$n" = "${FAKE_CORRUPT:-}" ] || continue
+      [ "$(cat "${FAKE}/corrupt-count" 2>/dev/null || echo 0)" -lt "${FAKE_CORRUPT_TIMES:-1}" ] || continue
+      echo $(($(cat "${FAKE}/corrupt-count" 2>/dev/null || echo 0) + 1)) >"${FAKE}/corrupt-count"
+      echo "error: could not open file ${PACMAN_CACHE}/$n-$v-aarch64.pkg.tar.zst: Unrecognized archive format"
+      echo "error: failed to commit transaction (cannot open package file)"
+      echo "Errors occurred, no packages were upgraded."
+      exit 1
+    done <"${FAKE}/offered"
     while read -r n v s; do
       [ -n "${CACHE}" ] && [ ! -f "${CACHE}/$n-$v-aarch64.pkg.tar.zst" ] &&
         { echo "error: failed retrieving file '$n-$v-aarch64.pkg.tar.zst' from file:///x : Couldn't open file"; exit 1; }
@@ -240,7 +264,8 @@ wait_for() {
   done
 }
 reset() {
-  rm -rf "${TMP}/cache"/* "${TMP}/state" "${TMP}/calls" "${TMP}/done-S" "${TMP}/installed-ok" "${TMP}/inhibit" "${TMP}/failed-once" "${TMP}/drops"
+  rm -rf "${TMP}/cache"/* "${TMP}/state" "${TMP}/calls" "${TMP}/done-S" "${TMP}/installed-ok" "${TMP}/inhibit" "${TMP}/failed-once" "${TMP}/drops" \
+    "${TMP}/marker-seen" "${TMP}/corrupt-count" "${TMP}/repaired"
 }
 
 ### check --json
@@ -474,6 +499,56 @@ wait_for '"install"' "${TMP}/out"
 for PID in $(pgrep -f "${SCRIPT}"); do kill -TERM "${PID}" 2>/dev/null; done
 wait "${RUN}"
 check "TERM during the install is ignored" "$(field phase <"${TMP}/out") $([ -e "${TMP}/installed-ok" ] && echo installed)" "done installed"
+
+### An install a power cut may interrupt: recorded for archr-update-repair
+reset
+OUT=$(run)
+check "the install is recorded before pacman runs" "$(cat "${TMP}/marker-seen" 2>/dev/null)" \
+  "linux 6.12.95-1 ${TMP}/cache/linux-6.12.95-1-aarch64.pkg.tar.zst
+retroarch 1.22.0-1 ${TMP}/cache/retroarch-1.22.0-1-aarch64.pkg.tar.zst"
+check "a finished install leaves no record" "$(field phase <<<"${OUT}")|$(ls -A "${TMP}/state" | grep -c pending)" "done|0"
+reset
+OUT=$(FAKE_INSTALL_FAIL=1 run)
+check "an install that failed after changing files stays recorded" "$(field reason <<<"${OUT}")|$(cut -d' ' -f1 "${TMP}/state/pending-install" 2>/dev/null | tr '\n' ' ')" \
+  "install|linux retroarch "
+reset
+OUT=$(FAKE_CONFLICT_OWNED=1 run MOVED_DIR="${TMP}/moved4")
+check "an install refused before changing files leaves no record" "$(field reason <<<"${OUT}")|$([ -e "${TMP}/state/pending-install" ] && echo left || echo gone)" "install|gone"
+
+# A cached package a power cut left corrupt: removed, downloaded again, installed.
+reset
+OUT=$(FAKE_CORRUPT=retroarch run)
+check "a corrupt cached package: downloaded again and installed" \
+  "$?|$(field phase <<<"${OUT}")|$(grep -c 'pacman -Suw' "${TMP}/calls")|$(grep -c "removed the corrupt ${TMP}/cache/retroarch-1.22.0-1-aarch64.pkg.tar.zst" "${TMP}/log/archr-update.log")" \
+  "0|done|2|1"
+reset
+OUT=$(FAKE_CORRUPT=retroarch FAKE_CORRUPT_TIMES=2 run)
+check "corrupt twice: one retry only, then the error" "$(field reason <<<"${OUT}")|$(grep -c 'pacman -Suw' "${TMP}/calls")|$(field line <<<"${OUT}")" \
+  "install|2|error: failed to commit transaction (cannot open package file)"
+
+# What a repair at boot could not bring back, and a half-written db entry
+# (report 1ad5a5b49a74): reinstalled by the next update, also with nothing
+# else to install.
+reset
+cp "${TMP}/offered" "${TMP}/offered.keep"
+: >"${TMP}/offered"
+printf 'linux 6.12.94-3\nretroarch 1.21.0-3\nmesa 26.2.1-1\ntinyxml2-so10 10.0.0-1\n' >"${TMP}/installed"
+mkdir -p "${TMP}/state" "${TMP}/db/local/tinyxml2-so10-10.0.0-1" "${TMP}/db/local/gone-1-1"
+echo desc >"${TMP}/db/local/tinyxml2-so10-10.0.0-1/desc"
+echo "mesa 26.2.1-1 ${TMP}/cache/mesa-26.2.1-1-aarch64.pkg.tar.zst" >"${TMP}/state/pending-online"
+OUT=$(run MOVED_DIR="${TMP}/moved5")
+check "pending and half-written packages reinstalled" "$?|$(field phase <<<"${OUT}")|$(sort "${TMP}/repaired" 2>/dev/null | tr '\n' ' ')" \
+  "0|done|mesa tinyxml2-so10 "
+check "the reinstall overwrites" "$(grep -c -- "^pacman -S --overwrite \* " "${TMP}/calls")" 1
+check "half-written db entries set aside" \
+  "$([ -e "${TMP}/db/local/tinyxml2-so10-10.0.0-1" ] && echo left || echo gone)|$(ls "${TMP}"/moved5/*/db-local 2>/dev/null | tr '\n' ' ')" \
+  "gone|gone-1-1 tinyxml2-so10-10.0.0-1 "
+check "a package no longer in the repo is dropped, logged" "$(grep -c 'gone: not in the repository' "${TMP}/log/archr-update.log")" 1
+check "nothing pending afterwards" "$(ls -A "${TMP}/state" | grep -c pending)" 0
+rm -rf "${TMP}/db/local"/*-1
+mkdir -p "${TMP}/db/local/x-1"; echo 1 >"${TMP}/db/local/x-1/desc"; echo 1 >"${TMP}/db/local/x-1/files"
+mv "${TMP}/offered.keep" "${TMP}/offered"
+printf 'linux 6.12.94-3\nretroarch 1.21.0-3\n' >"${TMP}/installed"
 
 ### Update without network: a bundle on the card
 cp "${HERE}/../../sysutils/pacman/config/pacman.conf" "${TMP}/pacman.conf"

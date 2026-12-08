@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="128"
+PKG_REV="129"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -312,6 +312,11 @@ EOF
   # initramfs guard that the voltages held.
   cp ${PKG_DIR}/sources/systemd/archr-boot-tuning.service ${units}
   ln -sf ../archr-boot-tuning.service ${units}/multi-user.target.wants/archr-boot-tuning.service
+  # An update a power cut interrupted is finished at the next boot, before
+  # the UI (archr-update-repair); it runs only while archr-update's record
+  # of the install exists.
+  cp ${PKG_DIR}/sources/systemd/archr-update-repair.service ${units}
+  ln -sf ../archr-update-repair.service ${units}/multi-user.target.wants/archr-update-repair.service
   for dir in archr- iwd connman sway; do
     mkdir -p ${units}/${dir}.service.d
     cp ${PKG_DIR}/sources/systemd/10-error-report.conf ${units}/${dir}.service.d
