@@ -91,6 +91,8 @@ progress() {
   if test "${PROGRESS}" = "yes"; then
     echo "### $1 ###" >&2
   fi
+  # The boot screen shows the step (silent when it is not running).
+  /usr/bin/archr-splash msg "$1" 2>/dev/null
 }
 
 debug_msg() {
@@ -98,6 +100,8 @@ debug_msg() {
 }
 
 debug_shell() {
+  # The boot screen gives the display back to the text console.
+  /usr/bin/archr-splash quit 2>/dev/null
   echo "### Starting debugging shell for boot step: ${BOOT_STEP}... type  exit  to quit ###"
   showcursor
   setsid cttyhack sh
@@ -108,6 +112,7 @@ error() {
   # $1:action which caused error, $2:message
   # Send debug_shell output to stderr, in case caller is redirecting/consuming stdout
   # Return exitcode=1 so that called may detect when an error has occurred
+  /usr/bin/archr-splash quit 2>/dev/null
   echo "*** Error in ${BOOT_STEP}: $1: $2 ***" >&2
   debug_shell >&2
   return 1
@@ -574,14 +579,15 @@ hdmi_con() {
 }
 
 load_splash() {
-  /usr/bin/archr-splash
-
-  echo -en "\033[1000H\033[2K$(cat /sysroot/etc/issue)\n\n" >/dev/console
-  if [ -f "/storage/.configured" ]
-  then
-    echo -ne "\033[1000H\033[2K==> Loading, please wait..." >/dev/console
-  else
-    echo -ne "\033[1000H\033[2K==> Initializing, please wait..." >/dev/console
+  # Pixel Odyssey: plays until sway takes the display; the boot steps reach
+  # it through progress() and, after switch_root, tocon. Its animations live
+  # on the system partition. Without it the boot goes on as text.
+  if /usr/bin/archr-splash start --data /sysroot/usr/share/archr-splash; then
+    if [ -f "/storage/.configured" ]; then
+      /usr/bin/archr-splash msg "Loading, please wait..."
+    else
+      /usr/bin/archr-splash msg "Initializing, please wait..."
+    fi
   fi
 }
 

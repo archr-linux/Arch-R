@@ -19,6 +19,8 @@ EnvironmentFile=/usr/share/sway/sway-daemon.conf
 EnvironmentFile=-/run/sway/sway-daemon.conf
 WorkingDirectory=/storage
 ExecStartPre=-/usr/lib/sway/sway-config
+# The boot screen (archr-splash) stops before sway takes the display.
+ExecStartPre=-/bin/sh -c '/usr/bin/archr-splash quit; touch /run/archr-splash.done'
 ExecStart=/usr/bin/sway.sh
 Restart=always
 RestartSec=5
