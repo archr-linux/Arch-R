@@ -1,0 +1,59 @@
+From: doster00 <doster00@users.noreply.github.com>
+Subject: [PATCH] aic8800 SDIO: enable Bluetooth over SDIO (hci0 on v14 boards)
+
+The AIC8800D80 on the v14 AISLPC boards (RG43V PRO, RG52 MINI) carries
+Bluetooth on SDIO function 2 (c8a1:0182), not on a UART. The vendor
+driver supports it (aic_btsdio.c + btsdio.c in aic8800_fdrv), but the
+radxa-pkg tree ships CONFIG_SDIO_BT=n, so no hci0 is ever registered.
+The dArkOS kernel for the same boards builds it with CONFIG_SDIO_BT=y.
+
+Enable it in both modules, and drop hdev->dev_type, which Linux 6.10
+removed together with AMP support (HCI_PRIMARY no longer exists).
+
+Tested on an RG43V PRO v14 with Arch R 20261125 (Linux 7.3.6): hci0
+registers at boot, bluetoothd powers it on and a scan finds nearby
+devices; Wi-Fi keeps working. aic8800_fdrv now depends on bluetooth.ko.
+
+---
+--- a/src/SDIO/driver_fw/driver/aic8800/aic8800_bsp/Makefile
++++ b/src/SDIO/driver_fw/driver/aic8800/aic8800_bsp/Makefile
+@@ -30,7 +30,7 @@
+ CONFIG_RESV_MEM_SUPPORT ?= y
+ CONFIG_AMSDU_RX = y
+ CONFIG_IRQ_FALL ?= n
+-CONFIG_SDIO_BT = n
++CONFIG_SDIO_BT = y
+ CONFIG_RADAR_OR_IR_DETECT =n
+ CONFIG_FOR_IPCAM = n
+ CONFIG_BAND_STEERING = n
+--- a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/Makefile
++++ b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/Makefile
+@@ -73,7 +73,7 @@
+ CONFIG_DOWNLOAD_FW =n
+ CONFIG_RFTEST=y
+ CONFIG_USB_BT =y
+-CONFIG_SDIO_BT=n
++CONFIG_SDIO_BT=y
+ CONFIG_USE_5G ?= y
+ CONFIG_CREATE_TRACE_POINTS = n
+ CONFIG_TXRX_THREAD_PRIO = y
+--- a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/btsdio.c
++++ b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/btsdio.c
+@@ -22,6 +22,7 @@
+  *
+  */
+ 
++#include <linux/version.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/init.h>
+@@ -254,7 +255,9 @@
+ 	hdev->bus = HCI_SDIO;
+ 	hci_set_drvdata(hdev, data);
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)
+ 	hdev->dev_type = HCI_PRIMARY;
++#endif
+ 
+ 	data->hdev = hdev;
+ 
