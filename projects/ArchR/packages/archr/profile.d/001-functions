@@ -13,6 +13,10 @@ J_CONF="${J_DIR}/configs/system.cfg"
 J_CONF_LOCK="/tmp/.system.cfg.lock"
 
 function tocon() {
+  # The boot screen shows the step; the text console only without it,
+  # and never after the boot screen handed the display to sway.
+  /usr/bin/archr-splash msg "${*}" 2>/dev/null && return
+  [ -e /run/archr-splash.done ] && return
   echo -ne "\033[1000H\033[2K==> ${*}" >/dev/console
 }
 
