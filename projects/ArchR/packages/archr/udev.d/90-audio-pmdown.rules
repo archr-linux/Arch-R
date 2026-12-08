@@ -1,0 +1,7 @@
+# Keep the rk817 codec path powered once it is up (issue #80). After a
+# sound, WirePlumber closes an idle output 5 s later and ASoC powers the
+# codec down 5 s after that (pmdown_time); on the R36S that power-down pops
+# the speaker and the headphones, and the next sound pops again as it comes
+# back. The outputs stay open (51-audio-no-suspend.conf), so the path never
+# needs to go down. Same as the RK3562 consoles. Set as the card appears.
+ACTION=="add", SUBSYSTEM=="sound", KERNEL=="card*", RUN+="/bin/sh -c 'for f in /sys/devices/platform/*sound*/*/pmdown_time; do [ -w \"$$f\" ] && echo 3600000 > \"$$f\"; done; exit 0'"

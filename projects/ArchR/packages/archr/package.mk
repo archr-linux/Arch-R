@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="126"
+PKG_REV="127"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -269,6 +269,17 @@ EOF
     printf '[Service]\nOOMScoreAdjust=%s\n' "${unit#*:}" \
       >${INSTALL}/usr/lib/systemd/system/${unit%%:*}.service.d/10-oom.conf
   done
+  # The rk817 outputs stay open (issue #80): an idle output closing powers
+  # the codec down and the speaker pops; see udev.d/90-audio-pmdown.rules.
+  mkdir -p ${INSTALL}/usr/share/wireplumber/wireplumber.conf.d
+  cat >${INSTALL}/usr/share/wireplumber/wireplumber.conf.d/51-audio-no-suspend.conf <<EOF
+monitor.alsa.rules = [
+  {
+    matches = [ { node.name = "~alsa_output.*rk817.*" } ]
+    actions = { update-props = { session.suspend-timeout-seconds = 0 } }
+  }
+]
+EOF
   # pipewire-pulse talks to one pipewire: when that one goes, it goes too,
   # and its socket starts a new one for the next client.
   printf '[Unit]\nBindsTo=pipewire.service\nAfter=pipewire.service\n' \
