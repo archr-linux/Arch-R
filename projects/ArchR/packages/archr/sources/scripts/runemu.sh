@@ -668,28 +668,16 @@ function port_runtime_ready() {
 }
 
 # dArkOS compatibility mode (archr-compat-debian): a port made for dArkOS
-# that needs Debian itself runs inside a Debian runtime. system.cfg decides
-# first (ports["X.sh"].compat=debian|native, ports.compat=off), then: our
-# list, a mark left by an earlier run that failed for want of Debian, or a
-# script that installs with apt-get/dpkg. After a run, port_compat_learn
-# leaves or takes back that mark.
+# that needs Debian itself runs inside a Debian runtime. The tool decides
+# which (would-use: system.cfg, the marks below, our list, an apt-get in the
+# script), the same answer the launcher asks for before its notice. After a
+# run, port_compat_learn leaves or takes back the mark.
 COMPAT_STATE=${COMPAT_STATE:-/storage/.cache/compat-debian}
 COMPAT=${COMPAT:-/usr/bin/archr-compat-debian}
 COMPAT_SHARE=${ARCHR_COMPAT_SHARE:-/usr/share/archr/compat-debian}
 PORT_COMPAT=0
 function port_compat_wanted() {
-        local script=$1 base=${1##*/}
-        case "$(get_setting compat ports "${base}")" in
-        debian | on | 1) return 0 ;;
-        native | off | 0) return 1 ;;
-        esac
-        [ -e "${COMPAT_STATE}/no/${base}" ] && return 1
-        [ -e "${COMPAT_STATE}/wanted/${base}" ] && return 0
-        "${COMPAT}" listed "${base}" && return 0
-        # A command, not a word in a message: at the start of a line or
-        # after ; && || then do, maybe behind sudo or $ESUDO.
-        grep -qE '(^|;|&&|\|\||\bthen|\bdo)[[:space:]]*((sudo|\$\{?ESUDO\}?)[[:space:]]+)?(apt-get|apt|dpkg)[[:space:]]+(-[-A-Za-z=]+[[:space:]]+)*(install|update|--configure|-i)([[:space:]]|$)' \
-                "${script}" 2>/dev/null
+        ARCHR_COMPAT_STATE="${COMPAT_STATE}" "${COMPAT}" would-use "$1"
 }
 function port_compat_toast() { # KIND CATEGORY NAME pt|es|ru|de|zh|en texts...
         local kind=$1 cat=$2

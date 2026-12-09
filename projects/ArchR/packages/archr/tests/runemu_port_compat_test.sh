@@ -62,13 +62,73 @@ check "install: and not kept" "$(ls "${ARCHR_COMPAT_STATE}" | grep -c rt2)" 0
 # Back to the good image: the other images and layers go.
 sed -i "s/^SIZE=.*/SIZE=${size}/; s/^FILE=.*/FILE=rt.squashfs/" "${ARCHR_COMPAT_SHARE}/manifest"
 rm -f "${ARCHR_COMPAT_STATE}/rt.squashfs"
+# A port the old image did not help gets another try with the new one.
+mkdir -p "${ARCHR_COMPAT_STATE}/no" "${ARCHR_COMPAT_STATE}/wanted"
+: >"${ARCHR_COMPAT_STATE}/no/Failed.sh"
+: >"${ARCHR_COMPAT_STATE}/wanted/Wanted.sh"
 "${TOOL}" install "${TMP}/img" 2>/dev/null
+check "install: a new image forgets the ports the old one did not help" "$(ls "${ARCHR_COMPAT_STATE}/no" 2>/dev/null | wc -l)" 0
+check "install: and keeps the ports that want it" "$(ls "${ARCHR_COMPAT_STATE}/wanted")" "Wanted.sh"
+rm -rf "${ARCHR_COMPAT_STATE:?}/no" "${ARCHR_COMPAT_STATE:?}/wanted"
 check "install: one image and its layer stay" "$(ls "${ARCHR_COMPAT_STATE}" | tr '\n' ' ')" "rt.squashfs rt.squashfs.sha256 upper-${sha:0:12} "
 AMIONLINE=false "${TOOL}" ensure; check "ensure: installed and intact" "$?" 0
 printf 'other image\n' >"${ARCHR_COMPAT_STATE}/rt.squashfs"
 AMIONLINE=false "${TOOL}" ensure; check "ensure: an image of another size is not taken" "$?" 2
 rm -f "${ARCHR_COMPAT_STATE}/rt.squashfs"
 AMIONLINE=false "${TOOL}" ensure; check "ensure: missing and offline" "$?" 2
+
+# would-use: the one answer to "does this port run in compatibility mode",
+# asked by runemu.sh at the launch and by the launcher before its notice.
+# get_setting comes from the profile; here a stand-in reads a file.
+cat >"${TMP}/profile" <<'PROFILE'
+get_setting() {
+  [ "$1" = compat ] || return 0
+  local value
+  value=$(grep -F -- "port:$3=" "${COMPAT_TEST_SETTINGS}" 2>/dev/null | head -1)
+  value=${value#*=}
+  [ -n "${value}" ] || { value=$(grep '^global=' "${COMPAT_TEST_SETTINGS}" 2>/dev/null); value=${value#*=}; }
+  echo "${value}"
+}
+PROFILE
+export ARCHR_COMPAT_PROFILE="${TMP}/profile" COMPAT_TEST_SETTINGS="${TMP}/settings"
+: >"${COMPAT_TEST_SETTINGS}"
+WU="${TMP}/wu"
+mkdir -p "${WU}"
+printf '#!/bin/bash\n./game\n' >"${WU}/Plain.sh"
+printf '#!/bin/bash\nsudo apt-get install -y libfoo\n' >"${WU}/Apt.sh"
+printf '#!/bin/bash\n./halo\n' >"${WU}/Halo.sh"
+would() { "${TOOL}" would-use "${WU}/$1" && echo yes || echo no; }
+check "would-use: a plain port" "$(would Plain.sh)" no
+check "would-use: a script that installs with apt-get" "$(would Apt.sh)" yes
+check "would-use: on our list" "$(would Halo.sh)" yes
+check "would-use: no script given" "$("${TOOL}" would-use && echo yes || echo no)" no
+"${TOOL}" would-use "${WU}/Missing.sh"; check "would-use: a missing script is a plain no (1)" "$?" 1
+mkdir -p "${ARCHR_COMPAT_STATE}/wanted" "${ARCHR_COMPAT_STATE}/no"
+: >"${ARCHR_COMPAT_STATE}/wanted/Plain.sh"
+check "would-use: marked after a failed run" "$(would Plain.sh)" yes
+: >"${ARCHR_COMPAT_STATE}/no/Apt.sh"
+check "would-use: marked as failing there too" "$(would Apt.sh)" no
+rm -rf "${ARCHR_COMPAT_STATE}/wanted" "${ARCHR_COMPAT_STATE}/no"
+# A mark left before the image now installed (one put there before
+# drop_old forgot them) gives the port another try, and goes.
+cp "${TMP}/img" "${ARCHR_COMPAT_STATE}/rt.squashfs"
+mkdir -p "${ARCHR_COMPAT_STATE}/no"
+: >"${ARCHR_COMPAT_STATE}/no/Apt.sh"
+touch -d '-1 hour' "${ARCHR_COMPAT_STATE}/no/Apt.sh"
+check "would-use: a mark older than the image is not taken" "$(would Apt.sh)" yes
+check "would-use: and is dropped" "$(ls "${ARCHR_COMPAT_STATE}/no")" ""
+: >"${ARCHR_COMPAT_STATE}/no/Apt.sh"
+check "would-use: a mark newer than the image is" "$(would Apt.sh)" no
+rm -rf "${ARCHR_COMPAT_STATE:?}/no" "${ARCHR_COMPAT_STATE}/rt.squashfs"
+echo 'port:Halo.sh=native' >"${COMPAT_TEST_SETTINGS}"
+check "would-use: system.cfg native wins over the list" "$(would Halo.sh)" no
+echo 'port:Plain.sh=debian' >"${COMPAT_TEST_SETTINGS}"
+check "would-use: system.cfg debian forces it" "$(would Plain.sh)" yes
+echo 'global=off' >"${COMPAT_TEST_SETTINGS}"
+check "would-use: ports.compat=off turns it off" "$(would Apt.sh)" no
+echo 'global=auto' >"${COMPAT_TEST_SETTINGS}"
+check "would-use: ports.compat=auto decides per port" "$(would Apt.sh)" yes
+: >"${COMPAT_TEST_SETTINGS}"
 
 # --- runemu.sh --------------------------------------------------------------
 eval "$(sed -n '/^function port_dir() {/,/^}/p; /^function port_title() {/,/^}/p;
@@ -97,7 +157,18 @@ printf '#!/bin/bash\n$ESUDO apt-get install -y python3-pygame\n' >"${PORTS}/Apt.
 printf '#!/bin/bash\necho "use apt-get install to get it"\n' >"${PORTS}/Echo.sh"
 printf '#!/bin/bash\n./halo\n' >"${PORTS}/Halo.sh"
 
-wanted() { port_compat_wanted "${PORTS}/$1" && echo yes || echo no; }
+# runemu.sh asks the tool: its settings go through the profile stand-in.
+wanted() {
+  local key
+  for key in "${!SETTINGS[@]}"; do
+    case "${key}" in
+    lang) ;;
+    global) echo "global=${SETTINGS[${key}]}" ;;
+    *) echo "port:${key}=${SETTINGS[${key}]}" ;;
+    esac
+  done >"${COMPAT_TEST_SETTINGS}"
+  port_compat_wanted "${PORTS}/$1" && echo yes || echo no
+}
 check "wanted: a plain port" "$(wanted Plain.sh)" no
 check "wanted: a script that installs with apt-get" "$(wanted Apt.sh)" yes
 check "wanted: apt-get only in a message is not an install" "$(wanted Echo.sh)" no
