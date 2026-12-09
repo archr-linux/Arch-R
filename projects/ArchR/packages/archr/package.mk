@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="133"
+PKG_REV="134"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -317,6 +317,11 @@ EOF
   # of the install exists.
   cp ${PKG_DIR}/sources/systemd/archr-update-repair.service ${units}
   ln -sf ../archr-update-repair.service ${units}/multi-user.target.wants/archr-update-repair.service
+  # The clock chip of the RK809/RK817 moves forward once when the kernel
+  # stops counting a November 31st on it (archr-rtc-gregorian, #89).
+  cp ${PKG_DIR}/sources/systemd/archr-rtc-gregorian.service ${units}
+  mkdir -p ${units}/sysinit.target.wants
+  ln -sf ../archr-rtc-gregorian.service ${units}/sysinit.target.wants/archr-rtc-gregorian.service
   for dir in archr- iwd connman sway; do
     mkdir -p ${units}/${dir}.service.d
     cp ${PKG_DIR}/sources/systemd/10-error-report.conf ${units}/${dir}.service.d

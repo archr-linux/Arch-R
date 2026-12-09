@@ -1,0 +1,88 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
+#
+# archr-rtc-gregorian: once per console, the clock chip moves forward (#89).
+#
+# Kernels built before 2026-12-09 counted a November 31st on the RK809 and
+# RK817 too, so they wrote the chip 1 day behind for every year since 2016
+# (2026-12-09 was written as 2026-11-29). The kernel now reads the chip as the Gregorian
+# calendar it is, like Rockchip's own kernel and other systems on the card.
+# On the first boot of such a kernel, a chip still behind the last moment
+# of the previous boot holds the old value: it is moved forward by the days
+# the old kernel took off, and the clock with it. A chip that is not behind
+# (another system wrote it, or a new card) is left alone. Either way this
+# runs once: the marker records it.
+
+set -u
+
+MARKER=${ARCHR_RTC_MARKER:-/storage/.config/archr/rtc-gregorian}
+RTC=${ARCHR_RTC_SYS:-/sys/class/rtc/rtc0}
+COMPATIBLE=${ARCHR_RTC_COMPATIBLE:-${RTC}/device/../of_node/compatible}
+# The first kernels that read the RK809/RK817 as Gregorian were built on
+# 2026-12-09 (UTC); every later one does too.
+FIXED_SINCE=1796774400
+
+log() { echo "archr-rtc-gregorian: $*"; }
+done_once() { mkdir -p "$(dirname "${MARKER}")" && : >"${MARKER}"; }
+
+set_clock() {
+  date -u -s "$1" >/dev/null && hwclock --systohc --utc
+}
+
+[ -e "${MARKER}" ] && exit 0
+
+# The running kernel's build time, the last six fields of `uname -v`.
+kernel=${ARCHR_RTC_KERNEL:-$(uname -v)}
+built=$(date -u -d "$(echo "${kernel}" | awk '{print $(NF-4), $(NF-3), $(NF-2), $(NF-1), $NF}')" +%s 2>/dev/null)
+if [ -z "${built}" ] || [ "${built}" -lt "${FIXED_SINCE}" ]; then
+  log "kernel built before the fix; trying again at the next boot"
+  exit 0
+fi
+
+if ! tr '\0' '\n' <"${COMPATIBLE}" 2>/dev/null | grep -qxE 'rockchip,rk8(09|17)'; then
+  log "not an RK809/RK817: nothing to move"
+  done_once
+  exit 0
+fi
+
+rtc=$(cat "${RTC}/since_epoch" 2>/dev/null)
+case "${rtc}" in '' | *[!0-9]*) log "the chip cannot be read"; exit 0 ;; esac
+
+if [ -n "${ARCHR_RTC_LAST_SEEN+set}" ]; then
+  last=${ARCHR_RTC_LAST_SEEN}
+else
+  last=$(journalctl -b -1 -n 1 -o short-unix --no-pager -q 2>/dev/null | awk 'NR == 1 {print int($1)}')
+fi
+case "${last}" in '' | *[!0-9]*)
+  log "no previous boot in the journal: nothing to compare"
+  done_once
+  exit 0 ;;
+esac
+
+if [ "${rtc}" -ge "${last}" ]; then
+  log "the chip is not behind the previous boot: left as is"
+  done_once
+  exit 0
+fi
+
+# The days the old kernel took off: one per year since 2016, and one more
+# after November (nov2dec_transitions in drivers/rtc/rtc-rk808.c).
+year=$(date -u -d "@${rtc}" +%Y)
+month=$(date -u -d "@${rtc}" +%-m)
+days=$((year - 2016 + (month > 11 ? 1 : 0)))
+fixed=$((rtc + days * 86400))
+if [ "${fixed}" -lt "${last}" ]; then
+  log "the chip is behind by more than the old kernel's days: left as is"
+  done_once
+  exit 0
+fi
+
+log "the chip held the old kernel's value: forward ${days} days, to $(date -u -d "@${fixed}" '+%F %T') UTC"
+if [ -n "${ARCHR_RTC_SET:-}" ]; then
+  eval "${ARCHR_RTC_SET} @${fixed}"
+else
+  set_clock "@${fixed}"
+fi || { log "could not set the clock; trying again at the next boot"; exit 0; }
+done_once
+exit 0
