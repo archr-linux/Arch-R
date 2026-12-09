@@ -14,6 +14,7 @@
 #   archr-compat-debian run [--] CMD...   run CMD inside the runtime
 #   archr-compat-debian shell             a shell inside it (SSH)
 #   archr-compat-debian listed NAME       0 when NAME (a port script) is on our list
+#   archr-compat-debian would-use SCRIPT  0 when the port SCRIPT runs in here, 1 when not
 #   archr-compat-debian reset             forget what was installed inside (apt)
 #   archr-compat-debian remove            delete the image and that layer
 #
@@ -70,12 +71,14 @@ checksum_ok() { # FILE
 }
 
 # The image and the layers of other versions go: one runtime at a time.
+# The ports an older image did not help (no/) get another try with this one.
 drop_old() {
   local keep f
   keep=$(manifest FILE)
   for f in "${STATE}"/*.squashfs "${STATE}"/*.part "${STATE}"/*.sha256; do
     [ -e "${f}" ] && [ "${f##*/}" != "${keep}" ] && [ "${f##*/}" != "${keep}.sha256" ] && rm -f "${f}"
   done
+  rm -rf "${STATE:?}/no"
   for f in "${STATE}"/upper-*; do
     [ -d "${f}" ] && [ "${f}" != "$(upper)" ] && rm -rf "${f:?}"
   done
@@ -135,6 +138,34 @@ cmd_listed() {
     [[ "${name,,}" == ${pattern,,} ]] && return 0
   done <"${SHARE}/ports.list"
   return 1
+}
+
+# Whether a port runs in compatibility mode: runemu.sh asks at the launch,
+# the launcher before it opens the port. system.cfg decides first
+# (ports["X.sh"].compat=debian|native, ports.compat=off), then the mark an
+# earlier run left (no/, wanted/; a no/ older than the image does not
+# count), our list, and last a script that installs with apt-get/dpkg.
+cmd_would_use() {
+  local script=$1 base=${1##*/} img
+  [ -n "${base}" ] || return 1
+  # shellcheck source=/dev/null
+  . "${ARCHR_COMPAT_PROFILE:-/etc/profile.d/001-functions}" || return 1
+  case "$(get_setting compat ports "${base}")" in
+  debian | on | 1) return 0 ;;
+  native | off | 0) return 1 ;;
+  esac
+  # A mark older than the image installed now was left by an older image
+  # (before drop_old forgot them): the port gets another try, and it goes.
+  if [ -e "${STATE}/no/${base}" ]; then
+    img=$(image) && [ "${img}" -nt "${STATE}/no/${base}" ] && rm -f "${STATE}/no/${base}"
+    [ -e "${STATE}/no/${base}" ] && return 1
+  fi
+  [ -e "${STATE}/wanted/${base}" ] && return 0
+  cmd_listed "${base}" && return 0
+  # A command, not a word in a message: at the start of a line or
+  # after ; && || then do, maybe behind sudo or $ESUDO.
+  grep -qE '(^|;|&&|\|\||\bthen|\bdo)[[:space:]]*((sudo|\$\{?ESUDO\}?)[[:space:]]+)?(apt-get|apt|dpkg)[[:space:]]+(-[-A-Za-z=]+[[:space:]]+)*(install|update|--configure|-i)([[:space:]]|$)' \
+    "${script}" 2>/dev/null || return 1
 }
 
 # Inside the new namespaces, as their PID 1: mount, then run CMD as a
@@ -308,8 +339,9 @@ case "$1" in
   run) shift; cmd_run "$@" ;;
   shell) cmd_run /bin/bash -l ;;
   listed) cmd_listed "$2" ;;
+  would-use) cmd_would_use "${2:-}" ;;
   reset) layer=$(upper); rm -rf "${layer:?}" ;;
   remove) rm -rf "${STATE:?}" ;;
   __enter) shift; enter "$@" ;;
-  *) sed -n '9,18p' "$0" >&2; exit 2 ;;
+  *) sed -n '9,19p' "$0" >&2; exit 2 ;;
 esac
