@@ -683,4 +683,30 @@ report unit archr-update.service
 check "a failed update brings the end of its log" \
   "$(cat "${Q}"/*.txt 2>/dev/null | grep -A2 -- '--- archr-update.log' | grep -c 'archr.gpg not found')" "1"
 
+# --- the launcher's black box: its last lines in a section of their own ---
+rm -f "${Q:?}"/*.txt "${R:?}/storage/.cache/error-reports/seen" "${R:?}/storage/.cache/error-reports/today"
+fake systemctl 'printf "Result=exit-code\nExecMainCode=1\nExecMainStatus=1\nNRestarts=0\nFragmentPath=/usr/lib/systemd/system/archr-x.service\n"'
+{
+  for i in $(seq 1 250); do echo "[ ${i}.0] host archr-launcher-session[9]: archr-launcher: line ${i}"; done
+  echo "[ 300.0] host archr-launcher-session[9]: archr-launcher: Cover x: cannot open"
+  echo "[ 301.0] host archr-launcher-session[9]: archr-launcher: blackbox: launcher 0.13.1 | Mali-G31 | up 400 s, launcher 300 s"
+  for i in $(seq 1 15); do
+    echo "[ $((301 + i)).0] host archr-launcher-session[9]: archr-launcher: blackbox: anon $((200 + i * 35)) MB | Settings failed page ${i}"
+  done
+} >"${TMP}/journal"
+report launcher 137
+F=$(find "${Q}" -name '*.txt' | head -n 1)
+check "black box: the header and the last 12 lines" \
+  "$(sed -n '/^--- launcher black box/,/^--- /p' "${F}" | grep -c 'archr-launcher: blackbox')" "13"
+check "black box: the newest line is there" "$(grep -c 'anon 725 MB' "${F}")" "1"
+check "black box: before the journal (the size cap cuts the end)" \
+  "$(grep -n '^--- launcher' "${F}" | head -n 1 | grep -c 'black box')" "1"
+check "black box: not in the journal's 200 lines" \
+  "$(sed -n '/^--- launcher journal/,/^--- session/p' "${F}" | grep -c 'blackbox')" "0"
+check "black box: the journal keeps 200 other lines" \
+  "$(sed -n '/^--- launcher journal/,/^--- session/p' "${F}" | grep -c 'archr-launcher: ')" "200"
+grep -v blackbox "${TMP}/journal" >"${TMP}/journal.plain" && mv "${TMP}/journal.plain" "${TMP}/journal"
+report launcher 137
+check "black box: not in the signature (same crash without it: one report)" "$(count "${Q}")" "1"
+
 exit ${FAILED}
