@@ -864,7 +864,16 @@ display_comes() {
 launcher() {
   local rc=$1 NODISPLAY=
   external "${rc}" && return 0
-  JOURNAL=$(run journalctl -u archr-launcher-session -n 200 --no-pager -q -o short-monotonic)
+  # The launcher's black box (0.13.1): while its memory is high, a line
+  # every 10 s with what it holds. Those lines get a section of their own,
+  # first, so the size cap never cuts them, and stay out of
+  # the journal's 200 lines and of the signature.
+  JOURNAL=$(run journalctl -u archr-launcher-session -n 2000 --no-pager -q -o short-monotonic)
+  BLACKBOX=$( {
+    grep -a 'archr-launcher: blackbox: launcher' <<<"${JOURNAL}" | tail -n 1
+    grep -a 'archr-launcher: blackbox' <<<"${JOURNAL}" | grep -av 'blackbox: launcher' | tail -n 12
+  })
+  JOURNAL=$(grep -av 'archr-launcher: blackbox' <<<"${JOURNAL}" | tail -n 200)
   # No screen yet: at boot the panel can come after the session's 10 s
   # wait (seen on R36S consoles), and the launcher fails until it is
   # there. A screen that comes is no failure; one reporter waits for it,
@@ -880,6 +889,10 @@ launcher() {
     echo "what: archr-launcher"
     echo "exit: $(describe "${rc}")"
     echo "signature: ${SIGNATURE}"
+    if [ -n "${BLACKBOX}" ]; then
+      section "launcher black box (memory over 200 MB: header and last 12 lines)"
+      printf '%s\n' "${BLACKBOX}"
+    fi
     common
     if [ -n "${NODISPLAY:-}" ]; then
       section "display (sway outputs, DRM connectors)"
