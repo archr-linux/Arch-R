@@ -1,5 +1,5 @@
-VERSION=20261127
-FILE=debian-trixie-arm64-20261127.squashfs
-URL=https://github.com/archr-linux/archr-repo/releases/download/compat-debian/debian-trixie-arm64-20261127.squashfs
-SHA256=f4ad92aaeedc9226cdc0f3af933efaf0b449ee6017dfafaa6c17b27033f638e2
-SIZE=72839168
+VERSION=20261209
+FILE=debian-trixie-arm64-20261209.squashfs
+URL=https://github.com/archr-linux/archr-repo/releases/download/compat-debian/debian-trixie-arm64-20261209.squashfs
+SHA256=b8e24a64cd3bfcac77b4b1bd4b60ed5be2fcc10578d37d3c532eb0cc202043fe
+SIZE=227057664
