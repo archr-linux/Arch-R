@@ -1,0 +1,19 @@
+--- a/src/rtnl.c
++++ b/src/rtnl.c
+@@ -1285,6 +1285,16 @@
+ 	if (index < 0)
+ 		return;
+ 
++	/*
++	 * Router advertisements reach every link, including the ones other
++	 * daemons own (Wi-Fi through iwd, the USB gadget). With the
++	 * systemd-resolved backend each server added here replaces that
++	 * link's whole DNS list in resolved, and its expiry empties it, so
++	 * take RDNSS/DNSSL only on links connman has a service for.
++	 */
++	if (!__connman_service_lookup_from_index(index))
++		return;
++
+ 	for (opt = (void *)&msg[1];
+ 			msglen > 0;
+ 			msglen -= opt->nd_opt_len * 8,
