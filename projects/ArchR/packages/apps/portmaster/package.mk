@@ -3,7 +3,7 @@
 
 PKG_NAME="portmaster"
 PKG_VERSION="2026.11.17-0700"
-PKG_REV="20"
+PKG_REV="21"
 PKG_ARCH="arm aarch64"
 PKG_LICENSE="MIT"
 PKG_SITE="https://github.com/PortsMaster/PortMaster-GUI"
@@ -11,8 +11,9 @@ PKG_URL="https://github.com/PortsMaster/PortMaster-GUI/releases/download/${PKG_V
 PKG_DEPENDS_TARGET="toolchain archr-hotkey gamecontrollerdb oga_controls control-gen xmlstarlet list-guid gst-plugins-base Python3 xz portmaster-compat-libs openssl11 SDL3 lib32-openssl11 lib32-libzip physfs tinyxml2-so10"
 PKG_LONGDESC="Portmaster - a simple tool that allows you to download various game ports"
 PKG_TOOLCHAIN="manual"
-# Consoles updated with pacman get libssl 1.1 (64 and 32-bit) and SDL3 too.
-PKG_PACMAN_DEPENDS="openssl11 SDL3 lib32-openssl11 lib32-libzip physfs tinyxml2-so10"
+# Consoles updated with pacman get libssl 1.1 (64 and 32-bit), SDL3 and the
+# libsndio/libbsd/libmd that ports built on Debian link too.
+PKG_PACMAN_DEPENDS="openssl11 SDL3 lib32-openssl11 lib32-libzip physfs tinyxml2-so10 compat-sndio compat-libbsd compat-libmd"
 
 COMPAT_URL="https://github.com/archr-linux/packages/raw/main/compat.zip"
 
