@@ -17,10 +17,28 @@
   fi
 
 
-# switch resolv.conf management to connman and use current contents
-# as a fallback
-if [ -f /run/archr/resolv.conf ]; then
-  cat /run/archr/resolv.conf > /run/connman/resolv.conf
+# resolv.conf: connman pushes its DNS servers to systemd-resolved (built
+# with the systemd-resolved backend), like iwd and the USB gadget do, so
+# /run/archr/resolv.conf points at resolved's stub, as network-base-setup
+# sets it; a link left on connman's file by an older connman goes back to
+# the stub here. A user /storage/.config/resolv.conf is left alone. Only
+# with resolved not running does a static file take over: the current
+# contents if there are any, public servers otherwise (connman writes no
+# file of its own with this backend).
+STUB=/run/systemd/resolve/stub-resolv.conf
+if [ -f /storage/.config/resolv.conf ]; then
+  :
+elif systemctl -q is-active systemd-resolved.service; then
+  if [ "$(readlink /run/archr/resolv.conf)" != "${STUB}" ]; then
+    rm -f /run/archr/resolv.conf
+    ln -s "${STUB}" /run/archr/resolv.conf
+  fi
+else
+  if grep -qs '^nameserver' /run/archr/resolv.conf; then
+    cat /run/archr/resolv.conf > /run/connman/resolv.conf
+  else
+    printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /run/connman/resolv.conf
+  fi
+  rm -f /run/archr/resolv.conf
+  ln -s /run/connman/resolv.conf /run/archr/resolv.conf
 fi
-rm -f /run/archr/resolv.conf
-ln -s /run/connman/resolv.conf /run/archr/resolv.conf
