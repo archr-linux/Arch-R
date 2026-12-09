@@ -1,0 +1,4 @@
+# A USB interface with no driver 5 s after it appeared: if its driver is a
+# Wi-Fi one, load it and probe again (/usr/bin/archr-wifi-rebind). Off
+# udev's thread; nothing happens for interfaces a driver took.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", RUN+="/usr/bin/systemd-run --no-block --collect --on-active=5 /usr/bin/archr-wifi-rebind $devpath"
