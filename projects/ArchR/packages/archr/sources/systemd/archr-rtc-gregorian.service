@@ -1,0 +1,15 @@
+[Unit]
+Description=ArchR clock chip read as the Gregorian calendar, once (#89)
+DefaultDependencies=no
+RequiresMountsFor=/storage /var/log
+After=systemd-journald.service systemd-journal-flush.service
+Before=systemd-timesyncd.service time-set.target sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=!/storage/.config/archr/rtc-gregorian
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/archr-rtc-gregorian
+
+[Install]
+WantedBy=sysinit.target

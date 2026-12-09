@@ -1,0 +1,100 @@
+From: Arch R <archr@arch-r.io>
+Subject: [PATCH] rtc: rk808: count a November 31st only on the RK808 and RK818
+
+The RK809 and RK817 calendars are Gregorian: written 2026-11-30 23:59:50,
+they roll to December 1st (#89). Translating them as RK808 dates kept the
+clock 11 days apart from the vendor kernel and any other OS on the card,
+which read and write the chip without the translation, as Rockchip's own
+driver does (RTC_NEED_TRANSITIONS for RK808_ID and RK818_ID only).
+
+---
+--- a/drivers/rtc/rtc-rk808.c
++++ b/drivers/rtc/rtc-rk808.c
+@@ -53,6 +53,8 @@
+ 	struct regmap *regmap;
+ 	struct rtc_device *rtc;
+ 	struct rk_rtc_compat_reg *creg;
++	/* The RK808 and RK818 count a November 31st; the RK809/RK817 do not */
++	bool nov31;
+ 	int irq;
+ };
+ 
+@@ -70,17 +72,29 @@
+ 	return (tm->tm_year + 1900) - 2016 + (tm->tm_mon + 1 > 11 ? 1 : 0);
+ }
+ 
+-static void rockchip_to_gregorian(struct rtc_time *tm)
++static void rockchip_to_gregorian(struct rk808_rtc *rk808_rtc,
++				  struct rtc_time *tm)
+ {
++	time64_t time;
++
++	if (!rk808_rtc->nov31)
++		return;
++
+ 	/* If it's Nov 31st, rtc_tm_to_time64() will count that like Dec 1st */
+-	time64_t time = rtc_tm_to_time64(tm);
++	time = rtc_tm_to_time64(tm);
+ 	rtc_time64_to_tm(time + nov2dec_transitions(tm) * 86400, tm);
+ }
+ 
+-static void gregorian_to_rockchip(struct rtc_time *tm)
++static void gregorian_to_rockchip(struct rk808_rtc *rk808_rtc,
++				  struct rtc_time *tm)
+ {
+-	time64_t extra_days = nov2dec_transitions(tm);
+-	time64_t time = rtc_tm_to_time64(tm);
++	time64_t extra_days, time;
++
++	if (!rk808_rtc->nov31)
++		return;
++
++	extra_days = nov2dec_transitions(tm);
++	time = rtc_tm_to_time64(tm);
+ 	rtc_time64_to_tm(time - extra_days * 86400, tm);
+ 
+ 	/* Compensate if we went back over Nov 31st (will work up to 2381) */
+@@ -136,7 +150,7 @@
+ 	tm->tm_mon = (bcd2bin(rtc_data[4] & MONTHS_REG_MSK)) - 1;
+ 	tm->tm_year = (bcd2bin(rtc_data[5] & YEARS_REG_MSK)) + 100;
+ 	tm->tm_wday = bcd2bin(rtc_data[6] & WEEKS_REG_MSK);
+-	rockchip_to_gregorian(tm);
++	rockchip_to_gregorian(rk808_rtc, tm);
+ 	dev_dbg(dev, "RTC date/time %ptRd(%d) %ptRt\n", tm, tm->tm_wday, tm);
+ 
+ 	return ret;
+@@ -150,7 +164,7 @@
+ 	int ret;
+ 
+ 	dev_dbg(dev, "set RTC date/time %ptRd(%d) %ptRt\n", tm, tm->tm_wday, tm);
+-	gregorian_to_rockchip(tm);
++	gregorian_to_rockchip(rk808_rtc, tm);
+ 	rtc_data[0] = bin2bcd(tm->tm_sec);
+ 	rtc_data[1] = bin2bcd(tm->tm_min);
+ 	rtc_data[2] = bin2bcd(tm->tm_hour);
+@@ -206,7 +220,7 @@
+ 	alrm->time.tm_mday = bcd2bin(alrm_data[3] & DAYS_REG_MSK);
+ 	alrm->time.tm_mon = (bcd2bin(alrm_data[4] & MONTHS_REG_MSK)) - 1;
+ 	alrm->time.tm_year = (bcd2bin(alrm_data[5] & YEARS_REG_MSK)) + 100;
+-	rockchip_to_gregorian(&alrm->time);
++	rockchip_to_gregorian(rk808_rtc, &alrm->time);
+ 
+ 	ret = regmap_read(rk808_rtc->regmap, rk808_rtc->creg->int_reg, &int_reg);
+ 	if (ret) {
+@@ -257,7 +271,7 @@
+ 	dev_dbg(dev, "alrm set RTC date/time %ptRd(%d) %ptRt\n",
+ 		&alrm->time, alrm->time.tm_wday, &alrm->time);
+ 
+-	gregorian_to_rockchip(&alrm->time);
++	gregorian_to_rockchip(rk808_rtc, &alrm->time);
+ 	alrm_data[0] = bin2bcd(alrm->time.tm_sec);
+ 	alrm_data[1] = bin2bcd(alrm->time.tm_min);
+ 	alrm_data[2] = bin2bcd(alrm->time.tm_hour);
+@@ -392,6 +406,7 @@
+ 		break;
+ 	default:
+ 		rk808_rtc->creg = &rk808_creg;
++		rk808_rtc->nov31 = true;
+ 		break;
+ 	}
+ 	platform_set_drvdata(pdev, rk808_rtc);
