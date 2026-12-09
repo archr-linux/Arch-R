@@ -9,7 +9,8 @@ Type = Path
 Target = usr/share/bootloader/Image
 Target = usr/share/bootloader/device_trees/*
 # A new flash-sync can add files (the eeclone DTB of the R36 Ultra on the
-# original image), so it runs when it changes too.
+# original image) or fix the boot command line (nowatchdog off), so it
+# runs when it changes too.
 Target = usr/bin/archr-flash-sync
 
 [Action]

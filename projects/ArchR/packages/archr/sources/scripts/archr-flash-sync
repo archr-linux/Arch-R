@@ -14,9 +14,11 @@
 # old file. The window where a power cut leaves a torn file is the
 # rename itself, the smallest FAT allows. Anything user-owned on the
 # FAT is never touched: /flash/overlays (the user's mipi-panel.dtbo),
-# extlinux/extlinux.conf, boot.scr, boot.ini. The one addition is for the
-# original image layout: the eeclone DTB and an extlinux.conf.eeclone next
-# to the active file (R36 Ultra), created only when missing.
+# extlinux/extlinux.conf, boot.scr, boot.ini. The additions: for the
+# original image layout, the eeclone DTB and an extlinux.conf.eeclone next
+# to the active file (R36 Ultra), created only when missing; and the word
+# "nowatchdog" taken off the kernel command line of every extlinux.conf*
+# (the rest of each file stays byte for byte).
 #
 # u-boot/TPL (idbloader) stays OUT of scope on purpose: it lives in raw
 # sectors before the first partition and a torn write there bricks the
@@ -123,7 +125,7 @@ fi
 # with. Add the DTB and extlinux.conf.eeclone, derived from the active
 # extlinux.conf the way the u-boot package builds it (minus the voltage
 # tuning overlay), only when missing.
-# The active extlinux.conf is never changed; the user switches to the new
+# The active extlinux.conf is not switched; the user switches to the new
 # file by hand (or the flasher does).
 EECLONE=rk3326-gameconsole-eeclone
 if [ -f "${BOOT}/dtbs/rk3326-gameconsole-r36s.dtb" ]; then
@@ -151,6 +153,37 @@ if [ -f "${BOOT}/dtbs/rk3326-gameconsole-r36s.dtb" ]; then
     fi
   fi
 fi
+
+# Kernel command line: images until 2026-12 carry "nowatchdog", which keeps
+# the soft and hard lockup detectors off until the sysctl turns them on
+# (zz-archr-lockup.conf); a lockup in that window never panics, and only a
+# panic restarts through the PMIC (a clone with a 1.8 V card stays black
+# after a reset of the SoC alone). The word goes from the APPEND line of
+# every extlinux.conf* (the active file and the per-board ones the user
+# may switch to); nothing else on any line changes.
+for conf in "${BOOT}/extlinux/extlinux.conf"*; do
+  [ -f "${conf}" ] || continue
+  case "${conf}" in *.new) continue ;; esac
+  grep -Eq '^[[:space:]]*APPEND([[:space:]].*)?[[:space:]]nowatchdog([[:space:]]|$)' "${conf}" ||
+    continue
+  if sed -E '/^[[:space:]]*APPEND[[:space:]]/{
+               :a
+               s/[[:space:]]nowatchdog([[:space:]]|$)/\1/
+               ta
+             }' "${conf}" >"${conf}.new" 2>/dev/null &&
+     [ "$(wc -l <"${conf}.new")" = "$(wc -l <"${conf}")" ] &&
+     ! grep -Eq '^[[:space:]]*APPEND([[:space:]].*)?[[:space:]]nowatchdog([[:space:]]|$)' "${conf}.new"; then
+    sync
+    mv -f "${conf}.new" "${conf}"
+    sync
+    log "nowatchdog off in ${conf}"
+    CHANGED=1
+  else
+    rm -f "${conf}.new" 2>/dev/null
+    log "ERROR: rewriting ${conf} failed, kept as it was"
+    FAILED=1
+  fi
+done
 
 # The voltage tuning overlay (archr-boot-tuning) was made against the old
 # tables: back to the neutral one, so a step the new DTB lacks cannot break
