@@ -35,6 +35,11 @@ makeinstall_target() {
   for dtbase in $(xmlstarlet sel -t -v "//archr/${DEVICE}//file" "${CONFIGXML}"); do
     sed -e '/##/d' -e "s|^ *FDT .*$|  FDT /dtbs/${dtbase}.dtb|" "${extl}" \
       > "${extl}.${dtbase#rk3562-aislpc-}"
+    # The RG52 MINI panel is portrait: sway turns the UI by fbcon's
+    # rotation (111-sway-init), so its kernel line asks for 90 degrees.
+    case "${dtbase}" in
+      *rg52-mini*) sed -i '/^ *APPEND /s/$/ fbcon=rotate:1/' "${extl}.${dtbase#rk3562-aislpc-}" ;;
+    esac
     echo "extlinux: ${extl##*/}.${dtbase#rk3562-aislpc-} -> ${dtbase}.dtb"
   done
 }

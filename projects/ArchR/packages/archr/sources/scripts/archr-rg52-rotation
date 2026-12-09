@@ -1,0 +1,34 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
+#
+# archr-rg52-rotation: the RG52 MINI's panel is portrait (720x1280) and
+# sway turns the UI by fbcon's rotation (111-sway-init), which is 0 unless
+# the kernel line says fbcon=rotate:1. Before sway starts, on a card that
+# boots the RG52 MINI's device tree with no fbcon rotation of its own:
+# fbcon turns now (this boot), and the kernel line gets the setting for
+# the next boots. Images made since then already carry it.
+
+set -u
+
+EXTLINUX=${ARCHR_EXTLINUX:-/flash/extlinux/extlinux.conf}
+CMDLINE=${ARCHR_CMDLINE:-/proc/cmdline}
+FBCON=${ARCHR_FBCON_ROTATE:-/sys/class/graphics/fbcon/rotate}
+REMOUNT=${ARCHR_REMOUNT:-mount}
+
+grep -q '^ *FDT .*rg52-mini' "${EXTLINUX}" 2>/dev/null || exit 0
+# The user's own rotation (or one already set) wins.
+grep -q 'fbcon=rotate' "${CMDLINE}" 2>/dev/null && exit 0
+
+if [ "$(cat "${FBCON}" 2>/dev/null)" = 0 ]; then
+  echo 1 >"${FBCON}" && echo "archr-rg52-rotation: fbcon turned 90 degrees for this boot"
+fi
+
+if ! grep -q 'fbcon=rotate' "${EXTLINUX}"; then
+  ${REMOUNT} -o remount,rw /flash || exit 0
+  sed -i '/^ *APPEND /s/$/ fbcon=rotate:1/' "${EXTLINUX}" &&
+    echo "archr-rg52-rotation: fbcon=rotate:1 added to ${EXTLINUX}"
+  sync
+  ${REMOUNT} -o remount,ro /flash
+fi
+exit 0

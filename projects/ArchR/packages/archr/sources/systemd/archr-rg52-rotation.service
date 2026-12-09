@@ -1,0 +1,14 @@
+[Unit]
+Description=ArchR RG52 MINI: the portrait panel turned for the UI
+DefaultDependencies=no
+RequiresMountsFor=/flash
+After=local-fs.target
+Before=sway.service sysinit.target
+ConditionPathExists=/flash/extlinux/extlinux.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/archr-rg52-rotation
+
+[Install]
+WantedBy=sysinit.target
