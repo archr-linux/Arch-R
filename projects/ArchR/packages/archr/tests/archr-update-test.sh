@@ -113,7 +113,7 @@ case "$1" in
       if [ "$n" = "${FAKE_DOWNLOAD_FAIL:-}" ] ||
          { [ "$n" = "${FAKE_DOWNLOAD_FAIL_ONCE:-}" ] && [ ! -e "${FAKE}/failed-once" ]; }; then
         touch "${FAKE}/failed-once"
-        echo "error: failed retrieving file '$f' from example.invalid : Could not resolve host"
+        echo "error: failed retrieving file '$f' from example.invalid : ${FAKE_DOWNLOAD_MSG:-Could not resolve host}"
         exit 1
       fi
       head -c $((s / 2)) /dev/zero >"${PACMAN_CACHE}/download-XyZ/$f.part"
@@ -401,6 +401,11 @@ check "download failure installs nothing" "$(grep -c 'pacman -Su ' "${TMP}/calls
 check "an interrupted download stays for the next run" "$(find "${TMP}/storage-cache" -name '*.pkg.tar*' | wc -l | tr -d ' ')" 1
 # linux came on the first try, which does not count: three more without a byte.
 check "download failure: three tries in a row without progress" "$(grep -c 'pacman -Suw' "${TMP}/calls")" 4
+
+reset
+OUT=$(FAKE_DOWNLOAD_FAIL=retroarch FAKE_DOWNLOAD_MSG="Resolving timed out after 10000 milliseconds" run)
+# curl's DNS timeout (an R36S Clone on 09/12): the network too, not a fault.
+check "download with a DNS timeout: exit 75, reason network" "$?|$(field reason <<<"${OUT}")" "75|network"
 
 reset
 OUT=$(FAKE_DOWNLOAD_DROPS_PKG=retroarch FAKE_DOWNLOAD_DROPS=5 run)
