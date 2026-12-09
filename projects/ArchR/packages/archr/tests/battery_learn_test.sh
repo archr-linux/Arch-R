@@ -6,7 +6,8 @@
 # cycle from a full charge to the power off teaches the capacity, a cycle
 # without a full start teaches nothing, the counter goes to 0 at the power
 # off, the current added up wins over a counter stopped at 0, the mean
-# of the last cycles, and a counter that moved while off drops the cycle.
+# of the last cycles, a counter that moved while off drops the cycle, and
+# a counter set down by the kernel near empty is not taken as given.
 #   bash projects/ArchR/packages/archr/tests/battery_learn_test.sh
 
 set -u
@@ -40,11 +41,13 @@ gauge() {
   echo 3200000 >"${BAT}/charge_full_design"
 }
 
-# The clock moves 10 seconds per wait, or what the jump file says once.
+# The clock moves 10 seconds per wait, or what the jump file says once; the
+# counter takes what the next_now file says, once.
 cat >"${TMP}/tick" <<TICK
 #!/bin/bash
 step=10
 [ -s "${TMP}/jump" ] && { step=\$(cat "${TMP}/jump"); rm -f "${TMP}/jump"; }
+[ -s "${TMP}/next_now" ] && { cat "${TMP}/next_now" >"${BAT}/charge_now"; rm -f "${TMP}/next_now"; }
 echo \$((\$(cat "${TMP}/clock") + step)) >"${TMP}/clock"
 TICK
 chmod +x "${TMP}/tick"
@@ -107,7 +110,20 @@ check "a suspend adds nothing" "$(state used)" 0
 ROUNDS=2 run
 check "10 s at 1 A after it" "$(state used)" 2777
 
-# 7. A counter that cannot be set (the RK3562 kernel) or no counter at all
+# 7. The kernel sets a worn pack's counter down near empty (patch 070):
+# 1200000 -> 100000 in one 10 s reading at 0.5 A, 1388 of it the current.
+# The counter's drop is 2476450 - 100000 - 1098612 = 1277838, not 2376450.
+gauge Charging 2476450 2476450 0
+run
+gauge Discharging 1200000 2476450 -500000
+echo 100000 >"${TMP}/next_now"
+ROUNDS=3 run
+check "set down kept apart" "$(state jumped)" 1098612
+run empty
+check "a counter set down is not given" "$(state history)" "2453000 2499900 1277838"
+check "cycle closed, set down cleared" "$(state jumped)" 0
+
+# 8. A counter that cannot be set (the RK3562 kernel) or no counter at all
 # (another gauge): the service does nothing.
 cp "${TMP}/state" "${TMP}/state.before"
 echo 500000 >"${BAT}/charge_now"

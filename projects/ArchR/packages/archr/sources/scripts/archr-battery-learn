@@ -21,7 +21,10 @@
 # sets the counter to 0: the pack is empty there, whatever it held.
 #
 # The state survives a reboot; a counter that moved while the console was
-# off (charged off, a pack swapped) ends the cycle.
+# off (charged off, a pack swapped) ends the cycle. A counter that falls
+# faster than the current explains was set from outside (the kernel pulls
+# a worn pack's counter down to its voltage near empty, patch 070): that
+# fall is no charge the pack gave, and stays out of the counter's drop.
 # Needs the rk817 driver with a writable charge_now (patch 064).
 
 : "${BATTERY:=/sys/class/power_supply/battery}"
@@ -51,7 +54,7 @@ read_int() {
 
 # key=value state; unknown keys are dropped.
 load() {
-  FCC="" ANCHOR="" USED=0 LAST="" BOOT="" HISTORY=""
+  FCC="" ANCHOR="" USED=0 JUMPED=0 LAST="" BOOT="" HISTORY=""
   [ -r "${STATE}" ] || return 0
   local key value
   while IFS='=' read -r key value; do
@@ -59,6 +62,7 @@ load() {
       fcc) [[ "${value}" =~ ^[0-9]+$ ]] && FCC=${value} ;;
       anchor) [[ "${value}" =~ ^[0-9]+$ ]] && ANCHOR=${value} ;;
       used) [[ "${value}" =~ ^-?[0-9]+$ ]] && USED=${value} ;;
+      jumped) [[ "${value}" =~ ^[0-9]+$ ]] && JUMPED=${value} ;;
       last) [[ "${value}" =~ ^[0-9]+$ ]] && LAST=${value} ;;
       boot) BOOT=${value} ;;
       history) [[ "${value}" =~ ^[0-9\ ]*$ ]] && HISTORY=${value} ;;
@@ -68,8 +72,8 @@ load() {
 
 save() {
   mkdir -p "${STATE%/*}" || return 1
-  printf 'fcc=%s\nanchor=%s\nused=%s\nlast=%s\nboot=%s\nhistory=%s\n' \
-    "${FCC}" "${ANCHOR}" "${USED}" "${LAST}" "${BOOT}" "${HISTORY}" >"${STATE}.new" &&
+  printf 'fcc=%s\nanchor=%s\nused=%s\njumped=%s\nlast=%s\nboot=%s\nhistory=%s\n' \
+    "${FCC}" "${ANCHOR}" "${USED}" "${JUMPED}" "${LAST}" "${BOOT}" "${HISTORY}" >"${STATE}.new" &&
     mv -f "${STATE}.new" "${STATE}"
 }
 
@@ -100,24 +104,33 @@ check_boot() {
   if [ -z "${now}" ] || [ -z "${LAST}" ] || [ $((now - LAST)) -gt "${DRIFT}" ] ||
      [ $((LAST - now)) -gt "${DRIFT}" ]; then
     say "the counter moved while off (${LAST:-?} -> ${now:-?} uAh): cycle dropped"
-    ANCHOR="" USED=0
+    ANCHOR="" USED=0 JUMPED=0
   fi
   BOOT=${id}
 }
 
 # One reading: a full counter starts a cycle, the current adds up.
 step() {
-  local status now full current
+  local status now full current fall
   status=$(cat "${BATTERY}/status" 2>/dev/null)
   now=$(read_int charge_now)
   full=$(read_int charge_full)
   current=$(read_int current_avg)
+  # A fall the current does not explain: the counter was set down.
+  if [ -n "${ANCHOR}" ] && [ -n "${now}" ] && [ -n "${LAST}" ] && [ -n "${current}" ] &&
+     [ -n "${GAP}" ] && [ "${GAP}" -gt 0 ] && [ "${GAP}" -le "${MAX_GAP}" ]; then
+    fall=$((LAST - now + current * GAP / 3600))
+    if [ "${fall}" -gt "${DRIFT}" ]; then
+      JUMPED=$((JUMPED + fall))
+      say "the counter was set down by ${fall} uAh (${LAST} -> ${now}): not counted as given"
+    fi
+  fi
   [ -n "${now}" ] && LAST=${now}
   # Full: the counter at the full charge, on a charger.
   if [ "${status}" != Discharging ] && [ -n "${now}" ] && [ -n "${full}" ] &&
      [ "${now}" -ge $((full - full / 100)) ]; then
     [ -z "${ANCHOR}" ] && say "full charge: cycle started at ${now} uAh"
-    ANCHOR=${now} USED=0
+    ANCHOR=${now} USED=0 JUMPED=0
     return 0
   fi
   if [ -n "${ANCHOR}" ] && [ -n "${current}" ] && [ -n "${GAP}" ] &&
@@ -141,7 +154,7 @@ empty() {
   now=$(read_int charge_now)
   design=$(read_int charge_full_design)
   if [ -n "${ANCHOR}" ] && [ -n "${now}" ] && [ -n "${design}" ]; then
-    dropped=$((ANCHOR - now))
+    dropped=$((ANCHOR - now - JUMPED))
     given=${dropped}
     [ "${USED}" -gt "${given}" ] && given=${USED}
     if [ "${given}" -ge "${MIN_UAH}" ] && [ "${given}" -le $((design * 2)) ]; then
@@ -149,7 +162,7 @@ empty() {
       keep=$(printf '%s\n' ${HISTORY} "${given}" | tail -n "${SAMPLES}" | tr '\n' ' ')
       HISTORY=${keep% }
       FCC=$(mean "${HISTORY}")
-      say "empty: the pack gave ${given} uAh (counter ${dropped}, current ${USED}); capacity ${FCC} uAh (${HISTORY})"
+      say "empty: the pack gave ${given} uAh (counter ${dropped}, current ${USED}, set down ${JUMPED}); capacity ${FCC} uAh (${HISTORY})"
       apply
     else
       say "empty: ${given} uAh is no measure (counter ${dropped}, current ${USED}); capacity kept"
@@ -157,7 +170,7 @@ empty() {
   else
     say "empty: no full charge before it; capacity kept"
   fi
-  ANCHOR="" USED=0
+  ANCHOR="" USED=0 JUMPED=0
   if echo 0 >"${BATTERY}/charge_now" 2>/dev/null; then
     LAST=0
     say "counter set to 0"
@@ -187,14 +200,16 @@ while :; do
   [ -n "${THEN}" ] && GAP=$((T - THEN))
   THEN=${T}
   # The power off writes the state too: read it again before writing, and
-  # keep the current added up here while the cycle is the same.
-  OLD_ANCHOR=${ANCHOR} OLD_USED=${USED}
+  # keep what was added up here, and the last reading, while the cycle is
+  # the same.
+  OLD_ANCHOR=${ANCHOR} OLD_USED=${USED} OLD_JUMPED=${JUMPED} OLD_LAST=${LAST}
   load
-  [ "${ANCHOR}" = "${OLD_ANCHOR}" ] && USED=${OLD_USED}
+  [ "${ANCHOR}" = "${OLD_ANCHOR}" ] && USED=${OLD_USED} JUMPED=${OLD_JUMPED} LAST=${OLD_LAST}
   step
   # Every reading in memory, on the card once a minute and on a change
   # (the power off reads the card: it misses at most a minute of current).
-  if [ "${ANCHOR}" != "${OLD_ANCHOR}" ] || [ $((T - SAVED)) -ge 60 ]; then
+  if [ "${ANCHOR}" != "${OLD_ANCHOR}" ] || [ "${JUMPED}" != "${OLD_JUMPED}" ] ||
+     [ $((T - SAVED)) -ge 60 ]; then
     save && SAVED=${T}
   fi
   ROUND=$((ROUND + 1))

@@ -1,0 +1,50 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# archr-wifi-rebind DEVPATH: a USB interface came up and, seconds later,
+# still has no driver. When the port's 5 V dips (an R36S as the charger
+# comes out), a Wi-Fi adapter can drop off the bus several times in a row
+# and its driver's probe fail on the last return (an RTL8188ETV left with
+# no driver, the Wi-Fi gone until a reboot). If one of the interface's
+# modules is a Wi-Fi driver (usb-advisor-chips.tsv), load it and ask the
+# bus to probe the interface again, a few times. iwd takes the new wiphy
+# by itself. Run by udev (85-wifi-rebind.rules) through systemd-run.
+
+set -u
+ROOT=${ARCHR_WIFI_REBIND_ROOT:-}
+CHIPS=${ARCHR_WIFI_REBIND_CHIPS:-/usr/share/archr/usb-advisor-chips.tsv}
+MODPROBE=${ARCHR_WIFI_REBIND_MODPROBE:-modprobe}
+TRIES=${ARCHR_WIFI_REBIND_TRIES:-3}
+WAIT=${ARCHR_WIFI_REBIND_WAIT:-3}
+
+log() { echo "archr-wifi-rebind: $*"; }
+
+dev="${ROOT}/sys${1:-/nonexistent}"
+[ -d "${dev}" ] || exit 0
+[ -e "${dev}/driver" ] && exit 0
+alias=$(cat "${dev}/modalias" 2>/dev/null) || exit 0
+[ -n "${alias}" ] || exit 0
+
+wifi=$(awk -F'\t' '$1 == "mod" && $4 == "wifi" { print $2 }' "${CHIPS}" 2>/dev/null)
+module=""
+for m in $("${MODPROBE}" -R "${alias}" 2>/dev/null); do
+  if printf '%s\n' "${wifi}" | grep -qx "${m}"; then
+    module=${m}
+    break
+  fi
+done
+[ -n "${module}" ] || exit 0
+
+name=${dev##*/}
+for i in $(seq 1 "${TRIES}"); do
+  "${MODPROBE}" "${module}" 2>/dev/null
+  echo "${name}" >"${ROOT}/sys/bus/usb/drivers_probe" 2>/dev/null
+  sleep "${WAIT}"
+  if [ -e "${dev}/driver" ]; then
+    log "${name}: ${module} took it on try ${i}"
+    exit 0
+  fi
+done
+log "${name}: ${module} did not take it after ${TRIES} tries"
+exit 0
