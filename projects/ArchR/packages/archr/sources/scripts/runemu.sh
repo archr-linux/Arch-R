@@ -837,6 +837,22 @@ case $(get_setting system.loglevel) in
   ;;
 esac
 
+### A playlist saved by Windows Notepad starts with a UTF-8 BOM, which the
+### cores read as part of the first disc's name, so that disc is "not
+### found" and the game does not start. The BOM is taken out of the file.
+m3u_strip_bom() {
+  case "${ROMNAME,,}" in *.m3u) ;; *) return 0 ;; esac
+  [ "$(head -c 3 -- "${ROMNAME}" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = efbbbf ] || return 0
+  if tail -c +4 -- "${ROMNAME}" >"${ROMNAME}.nobom" 2>/dev/null &&
+     mv -f -- "${ROMNAME}.nobom" "${ROMNAME}"; then
+    log $0 "Playlist: UTF-8 BOM taken out of ${ROMNAME}"
+  else
+    rm -f -- "${ROMNAME}.nobom"
+  fi
+  return 0
+}
+m3u_strip_bom
+
 ### A disc kept in an archive (.zip or .7z holding a .gdi, .cdi, .chd or
 ### .cue) on the systems flycast runs. flycast opens any archive as an
 ### arcade cartridge, so the disc fails ("Unknown game"; the Atomiswave
