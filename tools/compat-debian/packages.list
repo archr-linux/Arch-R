@@ -39,6 +39,79 @@ libstdc++6 libgcc-s1 libc6
 # GL and GBM are Arch R's at run time (libmali or its Mesa, which needs no
 # LLVM): Debian's Mesa would add ~180 MB of LLVM for nothing.
 =mesa-libgallium =libgbm1 =libegl-mesa0 =libgl1-mesa-dri =libglx-mesa0
-# ffmpeg comes only with an ALSA resampler plugin nobody uses here (the
-# pulse plugin needs none of it), numpy only with pygame's optional arrays.
-!libavcodec61 !libavutil59 !libswresample5 !python3-numpy
+# numpy only comes with pygame's optional arrays.
+!python3-numpy
+# Mesa (gallium, Vulkan drivers) and LLVM stay out: GL, GBM and Vulkan are
+# Arch R's at run time (libmali or its Mesa). libz3 only comes with LLVM.
+!mesa-vulkan-drivers !libllvm19 !libz3-4
+#
+# ---- dArkOSen 11112026 (Debian 13.7): every shared library it ships from
+# Debian main, so ports made for it find them. 64 bits (arm64). Generated
+# from the image's dpkg database (owner of each lib in /usr/lib/<triplet>);
+# libfdk-aac2t64 (non-free) and the GL/LLVM packages above left out.
+# Also libsdl-image1.2 and libwavpack1: dArkOSen has their sonames as loose
+# files (not from a package), Debian trixie has the same sonames.
+libsdl-image1.2 libwavpack1
+liba52-0.7.4 libaacs0 libabsl20240722 libaom3 libapparmor1 libarchive13t64
+libaribb24-0t64 libass9 libassuan9 libatk-bridge2.0-0t64 libatk1.0-0t64
+libatspi2.0-0t64 libavahi-client3 libavahi-common3 libavc1394-0
+libavcodec61 libavdevice61 libavfilter10 libavformat61 libavutil59
+libbabeltrace1 libbdplus0 libbinutils libbluetooth3 libbluray2
+libboost-filesystem1.83.0 libboost-filesystem1.88.0 libbs2b0 libbsd0
+libcaca0 libcairo-gobject2 libcbor0.10 libcddb2 libcdio-cdda2t64
+libcdio-paranoia2t64 libcdio19t64 libcec7 libchromaprint1 libcjson1
+libcloudproviders0 libcodec2-1.2 libcolord2 libctf-nobfd0 libctf0
+libcups2t64 libcurl3t64-gnutls libdatrie1 libdav1d7 libdc1394-25 libdconf1
+libde265-0 libdebuginfod1t64 libdevmapper1.02.1 libdisplay-info2
+libdrm-amdgpu1 libdrm-etnaviv1 libdrm-freedreno1 libdrm-nouveau2
+libdrm-radeon1 libdrm-tegra0 libduktape207 libdvbpsi10 libdvdnav4
+libdvdread8t64 libdw1t64 libeatmydata1 libebml5 libebur128-1 libedit2
+libenet7 libepoxy0 libespeak-ng1 libevemu3t64 libext2fs2t64 libfaad2
+libfdisk1 libfdt1 libfftw3-double3 libfido2-1 libflite1 libfluidsynth3
+libfmt10 libfreeaptx0 libfreeimage3 libfstrcmp0 libfuse3-4
+libgdbm-compat4t64 libgdbm6t64 libgdk-pixbuf-2.0-0 libgfortran5 libgif7
+libgirepository-1.0-1 libgirepository-2.0-0 libgles1 libglfw3 libgme0
+libgpgme11t64 libgpm2 libgprofng0 libgsm1 libgtk-3-0t64 libgudev-1.0-0
+libharfbuzz-cairo0 libharfbuzz-gobject0 libharfbuzz-icu0
+libharfbuzz-subset0 libheif1 libhiredis1.1.0 libhwy1t64 libi2c0
+libibus-1.0-5 libice6 libicu76 libidn12 libiec61883-0 libimath-3-1-29t64
+libimobiledevice-1.0-6 libimobiledevice-glue-1.0-0 libinih1 libinireader0
+libinput10 libinstpatch-1.0-2 libisl23 libixml11t64 libjansson4 libjim0.83
+libjson-c5 libjsoncpp26 libjxl0.11 libjxr0t64 libkate1 libksba8 liblc3-1
+libldacbt-abr2 libldacbt-enc2 libldb2 liblilv-0-0 liblirc-client0t64
+liblmdb0 liblqr-1-0 libltdl7 liblua5.1-0 liblua5.2-0 libluajit-5.1-2
+liblzo2-2 libmad0 libmagickcore-7.q16-10 libmagickwand-7.q16-10 libmariadb3
+libmatroska7 libmbedcrypto16 libmbedtls21 libmbedx509-7 libmbim-glib4
+libmicrohttpd12t64 libmm-glib0 libmpc3 libmpcdec6 libmpeg2-4 libmtdev1t64
+libmtp9t64 libmysofa1 libncurses6 libndp0 libnetfilter-conntrack3
+libnewt0.52 libnfnetlink0 libnfs14 libnftables1 libnftnl11 libngtcp2-16
+libngtcp2-crypto-gnutls8 libnl-3-200 libnl-genl-3-200 libnl-route-3-200
+libnm0 libnorm1t64 libnpth0t64 libnspr4 libnss-winbind libnss3
+libntfs-3g89t64 libnuma1 libopenaptx0 libopenexr-3-1-30 libopenmpt-modplug1
+libopenmpt0t64 libp8-platform2 libpango-1.0-0 libpangocairo-1.0-0
+libpangoft2-1.0-0 libpcap0.8t64 libpcaudio0 libpciaccess0 libpcre2-16-0
+libpcre2-32-0 libpcre2-posix3 libpcsclite1 libperl5.40 libpgm-5.3-0t64
+libphysfs1 libpipewire-0.3-0t64 libpkgconf3 libplacebo349 libplist-2.0-4
+libpocketsphinx3 libpolkit-agent-1-0 libpolkit-gobject-1-0 libpostproc58
+libprotobuf-lite32t64 libproxy1v5 libpulse-mainloop-glib0 libpython3.13
+libqmi-glib5 libqrtr-glib0 librabbitmq4 librav1e0.7 libraw1394-11
+libraw23t64 libreiserfscore0t64 libresid-builder0c2a librhash1 librist4
+librsvg2-2 librubberband2 libsbc1 libsecret-1-0 libsemanage2 libsensors5
+libsepol2 libserd-0-0 libsframe1 libshaderc1 libshairplay0 libshine3
+libshout3 libsidplay2 libslang2 libslirp0 libsm6 libsmbclient0 libsnappy1v5
+libsndio7.0 libsodium23 libsonic0 libsord-0-0 libsource-highlight4t64
+libsoxr0 libspatialaudio0t64 libspdlog1.15 libspeechd2 libspeex1
+libsphinxbase3t64 libsratom-0-0 libsrt1.5-gnutls libss2 libssh-4
+libsvtav1enc2 libswresample5 libswscale8 libtag2 libtalloc2 libtcl8.6
+libtdb1 libteamdctl0 libtevent0t64 libthai0 libtinyxml2-11
+libtinyxml2.6.2v5 libtwolame0 libuchardet0 libudfread0 libunibreak6
+libupnp17t64 libupower-glib3 liburcu8t64 liburing2 libusbmuxd-2.0-7
+libutf8proc3 libuv1t64 libva-drm2 libva-x11-2 libva2 libvdpau1
+libvidstab1.1 libvlc5 libvlccore9 libvorbisidec1 libvpx9 libvulkan1
+libwacom9 libwbclient0 libwebrtc-audio-processing-1-3 libwrap0 libwtmpdb0
+libx264-164 libx265-215 libxaw7 libxcb-dri3-0 libxcb-glx0 libxcb-keysyms1
+libxcb-present0 libxcb-randr0 libxcb-shape0 libxcb-sync1 libxcb-xfixes0
+libxcomposite1 libxdamage1 libxft2 libxinerama1 libxkbfile1 libxml2 libxmu6
+libxmuu1 libxpm4 libxshmfence1 libxslt1.1 libxt6t64 libxtst6 libxv1
+libxvidcore4 libxxf86dga1 libxxf86vm1 libyaml-0-2 libzimg2 libzix-0-0
+libzmq5 libzvbi0t64 ocl-icd-libopencl1 python3-talloc samba-libs xfsprogs
