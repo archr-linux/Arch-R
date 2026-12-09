@@ -446,8 +446,9 @@ system_release() {
 # The link went away mid-way (DNS lost, no route, a stalled server): pacman
 # fails, but the console's network is the cause, not the update. Three R36S
 # on 03/12 lost DNS between the download and the install ("Could not resolve
-# host: github.com") and reported "install failed" as an error.
-NET_LOST_RE="Could not resolve host|Couldn't resolve host|Could not connect to server|Couldn't connect to server|Failed to connect to|Connection timed out|Operation too slow|Network is unreachable"
+# host: github.com") and reported "install failed" as an error. curl also
+# says "Resolving timed out after N milliseconds" when DNS is slow (09/12).
+NET_LOST_RE="Could not resolve host|Couldn't resolve host|Resolving timed out|Could not connect to server|Couldn't connect to server|Failed to connect to|Connection timed out|Operation too slow|Network is unreachable"
 net_lost() {
     grep -qE "${NET_LOST_RE}" "$1" 2>/dev/null
 }
