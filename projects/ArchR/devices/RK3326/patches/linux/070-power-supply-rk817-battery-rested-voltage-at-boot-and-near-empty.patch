@@ -1,0 +1,292 @@
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Wed, 9 Dec 2026 12:00:00 -0300
+Subject: [PATCH] power: supply: rk817-battery: read the pack at rest at boot
+ and pull a worn pack's counter down near empty
+
+Two places where the gauge trusts a voltage read with current flowing,
+or does not look at the voltage at all.
+
+At boot (041) the soc is picked from the counter, the saved soc and an
+ocv lookup of the battery voltage. That voltage is read with the SoC
+already drawing, and under 50% the ocv tables are flat (3 mV a
+point on the R36S's), so a 0.5 A load reads tens of points low and
+drags the pick down wherever the three disagree. Take the drop across
+the pack's internal resistance (simple-battery
+factory-internal-resistance-micro-ohms, 180 mOhm on the R36S) out of
+the read first, and the same for PWRON_VOL with PWRON_CUR on a battery
+new to the gauge. When the console came on with a charger (ON_SOURCE
+ON_PLUG_IN, VBUS on the RK817, or more than 100 mA going into the pack)
+the voltage is the charger's: leave it out and keep the counter and the
+saved soc. On boards that charge through a separate IC (R36S and clones)
+the RK817 never sees VBUS, so the current into the pack is the sign
+there. One line at boot says what was read and what was picked.
+
+On battery, a worn pack holds less than the full charge capacity and
+the counter reads high to the end: a worn R36S (2460 of 3200 mAh) was
+at 23% when the low voltage power off took it, with no low battery
+warning before. Every 8 s (one in four polls), estimate the rested
+voltage the same way; when the ocv table puts it at 5% or less while
+the counter says 20 points more, on three checks in a row, set the
+counter to the voltage's level. The percentage then falls to the pack,
+and the warning, the save and the power off follow it. Thresholds are
+in points of the table, not volts: the boards' tables put 0% anywhere
+from 3.30 to 3.57 V. Replayed over two logged full discharges on R36S
+boards: with a right counter the gap reached 9 points on a good pack
+(0.9 A at 5%) and 14 on the worn one, so 20 leaves room; with its
+counter high the worn one would have been set from 35% to 2% half an
+hour before its power off. Only downwards, never on a charger, and
+nothing without a resistance in the device tree.
+
+archr-battery-learn keeps such a fall out of the capacity it learns.
+
+Neither touches 046 (raise a counter left low, upwards only, once per
+boot) or the relax pair recalibration: they act on opposite sides of
+the counter and use the same estimate.
+
+The near-empty correction follows an idea described by ZyperOS; this is
+a separate implementation.
+
+---
+diff --git a/drivers/power/supply/rk817_charger.c b/drivers/power/supply/rk817_charger.c
+index 78ea62753..7fd83b46f 100644
+--- a/drivers/power/supply/rk817_charger.c
++++ b/drivers/power/supply/rk817_charger.c
+@@ -113,6 +113,10 @@ struct rk817_charger {
+ 	int low_ctr_ocv_uv;
+ 	bool low_ctr_done;
+ 
++	/* Near-empty check: polls since the last check, checks in a row. */
++	int empty_polls;
++	int empty_hits;
++
+ 	/* Stamped at system suspend to correct the gauge across sleep. */
+ 	time64_t slp_boottime;
+ 	int slp_charge_uah;
+@@ -373,6 +377,37 @@ static int rk817_bat_voltage_uv(struct rk817_charger *charger, unsigned int reg)
+ 		1000 * charger->voltage_b;
+ }
+ 
++/* Microamps from one of the gas gauge's signed 16 bit current registers. */
++static int rk817_bat_current_ua(struct rk817_charger *charger, unsigned int reg)
++{
++	u8 bulk_reg[2];
++	int tmp;
++
++	regmap_bulk_read(charger->rk808->regmap, reg, bulk_reg, 2);
++	tmp = (s16)get_unaligned_be16(bulk_reg);
++
++	return ADC_TO_CURRENT(tmp, charger->res_div);
++}
++
++/*
++ * The voltage the pack would rest at, from one read with current flowing
++ * (positive into the pack): the drop across the pack's internal resistance
++ * (simple-battery factory-internal-resistance-micro-ohms) taken out. The
++ * ocv table is for a resting pack, and under 50% it is flat enough that
++ * the drop of a few hundred mA reads as tens of points. Without a
++ * resistance in the device tree the read is returned as it is.
++ */
++static int rk817_bat_rest_uv(struct power_supply_battery_info *info,
++			     int uv, int ua)
++{
++	int res_uohm = info->factory_internal_resistance_uohm;
++
++	if (res_uohm <= 0)
++		return uv;
++
++	return uv - (int)div_s64((s64)ua * res_uohm, 1000000);
++}
++
+ /*
+  * Voltage the gauge latched while the battery was resting. Relax mode only
+  * samples below RELAX_THRE_CUR, so this is a true open circuit voltage with
+@@ -1082,11 +1117,96 @@ static void rk817_bat_low_counter(struct rk817_charger *charger)
+ 	rk817_record_battery_nvram_values(charger);
+ }
+ 
++/* Every 4th 2 s poll: one check each 8 s. */
++#define RK817_EMPTY_POLLS		4
++/* Checks in a row, 16 s from the first to the last, so a sag is ignored. */
++#define RK817_EMPTY_CHECKS		3
++/* The pack is near empty when its rested voltage reads this low... */
++#define RK817_EMPTY_SOC			5000
++/* ...and a counter this far above that is counting charge that is gone. */
++#define RK817_EMPTY_GAP			20000
++
++/*
++ * A worn pack holds less than the full charge capacity, so the counter
++ * reads high all the way down and the pack gives out while it still says
++ * 20-35% (a worn R36S: 23% at the low voltage power off, 35% at 15% real).
++ * User space then has only the loaded voltage to go by: no low battery
++ * warning, and a power off decided in the last minute, under a game's load,
++ * racing the PMIC's own cut. Once the capacity is learned the counter is
++ * right again, but only after such a discharge.
++ *
++ * Every 8 s on battery, estimate the rested voltage from the loaded one and
++ * the pack's internal resistance. Where the ocv table puts it at 5% or
++ * less while the counter says 20 points more, three checks in a row, set
++ * the counter to the voltage's level, so the percentage falls to the pack
++ * and the warning and the save before the power off follow it.
++ *
++ * The thresholds are in points of the ocv table, not in volts: the boards'
++ * tables put 0% anywhere from 3.30 to 3.57 V. Checked against two full
++ * discharges on R36S boards with the 180 mOhm of their device tree: a pack
++ * whose counter was right came 9 points short of that at the most (0.9 A at
++ * 5%), and the worn one, had its counter been right, 14; with its counter
++ * high it would have been set from 35% to 2% about half an hour before its
++ * power off. Only downwards, and never on a charger; without a resistance
++ * in the device tree it does nothing, as the raw loaded voltage alone would
++ * read every heavy load as empty.
++ */
++static void rk817_bat_near_empty(struct rk817_charger *charger)
++{
++	struct power_supply_battery_info *info = charger->bat_info;
++	int rest_uv, ocv_soc;
++
++	if (++charger->empty_polls < RK817_EMPTY_POLLS)
++		return;
++	charger->empty_polls = 0;
++
++	if (!info || info->factory_internal_resistance_uohm <= 0 ||
++	    !charger->battery_present || charger->plugged_in ||
++	    charger->cur_avg_ua >= 0 ||
++	    charger->volt_avg_uv < 2700000 || charger->volt_avg_uv > 4450000) {
++		charger->empty_hits = 0;
++		return;
++	}
++
++	rest_uv = rk817_bat_rest_uv(info, charger->volt_avg_uv,
++				    charger->cur_avg_ua);
++	ocv_soc = power_supply_batinfo_ocv2cap(info, rest_uv, 20);
++	if (ocv_soc < 0 || ocv_soc * 1000 > RK817_EMPTY_SOC ||
++	    charger->soc - ocv_soc * 1000 < RK817_EMPTY_GAP) {
++		charger->empty_hits = 0;
++		return;
++	}
++	ocv_soc *= 1000;
++
++	if (++charger->empty_hits < RK817_EMPTY_CHECKS)
++		return;
++	charger->empty_hits = 0;
++
++	dev_info(charger->dev,
++		 "near empty: %d uV at %d uA rests at %d uV, soc %d, counter %d: lowered\n",
++		 charger->volt_avg_uv, charger->cur_avg_ua, rest_uv, ocv_soc,
++		 charger->soc);
++	charger->soc = ocv_soc;
++	charger->charge_now_uah = ocv_soc * charger->fcc_mah / 100;
++	rk817_initialize_coulumb_counter(charger,
++					 ocv_soc * charger->fcc_mah / 100000);
++	rk817_record_battery_nvram_values(charger);
++	power_supply_changed(charger->bat_ps);
++}
++
++/* Taking this much at boot, the pack's voltage is a charger's, not its own. */
++#define RK817_BOOT_CHRG_UA		100000
++/* ON_SOURCE: the PMIC was switched on by a charger plugged in. */
++#define RK817_ON_PLUG_IN		BIT(6)
++
+ static int
+ rk817_read_or_set_full_charge_on_boot(struct rk817_charger *charger,
+ 				struct power_supply_battery_info *bat_info)
+ {
+ 	int ret, reg, tmp, off_cnt, bat_uv, boot_soc, table_soc;
++	int bat_ua, rest_uv, saved_soc;
++	unsigned int on_src;
++	bool on_charger;
+ 	struct rk808 *rk808 = charger->rk808;
+ 	u32 boot_charge_mah;
+ 	bool first_boot;
+@@ -1110,12 +1230,15 @@ rk817_read_or_set_full_charge_on_boot(struct rk817_charger *charger,
+ 	if (first_boot) {
+ 		/*
+ 		 * Nothing has been saved yet, so estimate from the boot
+-		 * voltage with an ocv lookup. Since only implementation has
+-		 * no working thermistor, assume 20C for that lookup.
++		 * voltage with an ocv lookup, the drop of the current the
++		 * PMIC sampled with it taken out. Since only implementation
++		 * has no working thermistor, assume 20C for that lookup.
+ 		 */
+-		charger->soc = power_supply_batinfo_ocv2cap(bat_info,
+-						charger->boot_voltage_uv,
+-						20) * 1000;
++		rest_uv = rk817_bat_rest_uv(bat_info, charger->boot_voltage_uv,
++				rk817_bat_current_ua(charger,
++						     RK817_GAS_GAUGE_PWRON_CUR_H));
++		charger->soc = power_supply_batinfo_ocv2cap(bat_info, rest_uv,
++							    20) * 1000;
+ 		if (charger->soc < 0)
+ 			charger->soc = 0;
+ 
+@@ -1148,6 +1271,24 @@ rk817_read_or_set_full_charge_on_boot(struct rk817_charger *charger,
+ 		tmp = get_unaligned_be32(bulk_reg);
+ 		regmap_read(rk808->regmap, RK817_GAS_GAUGE_OFF_CNT, &off_cnt);
+ 		bat_uv = rk817_bat_voltage_uv(charger, RK817_GAS_GAUGE_BAT_VOL_H);
++		bat_ua = rk817_bat_current_ua(charger, RK817_GAS_GAUGE_BAT_CUR_H);
++		rest_uv = rk817_bat_rest_uv(bat_info, bat_uv, bat_ua);
++		saved_soc = charger->soc;
++
++		/*
++		 * Switched on by a charger, or charging now: a charger holds
++		 * the pack above its rest by more than the resistance says,
++		 * so the voltage would raise the soc and the charge would then
++		 * count up from there. Keep the counter and the saved soc.
++		 * Current into the pack is the only sign on boards whose
++		 * charger IC is not the RK817's (R36S and clones): the RK817
++		 * never sees their VBUS, but it measures the pack.
++		 */
++		if (regmap_read(rk808->regmap, RK817_ON_SOURCE_REG, &on_src))
++			on_src = 0;
++		on_charger = charger->plugged_in || (on_src & RK817_ON_PLUG_IN) ||
++			     bat_ua > RK817_BOOT_CHRG_UA;
++
+ 		dev_dbg(charger->dev,
+ 			"boot: counter %d uAh, saved soc %d, fcc %d mAh, battery %d uV, off_cnt %d\n",
+ 			tmp > 0 ? ADC_TO_CHARGE_UAH(tmp, charger->res_div) : 0,
+@@ -1162,16 +1303,22 @@ rk817_read_or_set_full_charge_on_boot(struct rk817_charger *charger,
+ 			/*
+ 			 * The gauge re-derives this count from its own ocv
+ 			 * model while the pack rests, so bound it with the ocv
+-			 * table: under load the terminal voltage sits below the
+-			 * open circuit voltage, making the table a floor, and
+-			 * under charge above it, making it a ceiling on any
+-			 * saved soc that would displace the counter.
++			 * table, read at the rested voltage: a loaded read
++			 * taken as it is would sit under it and pull the soc
++			 * down wherever the three disagree.
+ 			 */
+-			table_soc = power_supply_batinfo_ocv2cap(bat_info, bat_uv,
++			table_soc = on_charger ? -ENODATA :
++				    power_supply_batinfo_ocv2cap(bat_info,
++								 rest_uv,
+ 								 20) * 1000;
+ 
+ 			charger->soc = rk817_select_boot_soc(charger, boot_soc,
+ 							     table_soc, charger->soc);
++			dev_info(charger->dev,
++				 "boot: %d uV at %d uA rests at %d uV (soc %d%s), counter soc %d, saved soc %d, on 0x%02x: soc %d\n",
++				 bat_uv, bat_ua, rest_uv, table_soc,
++				 on_charger ? ", charger: not used" : "",
++				 boot_soc, saved_soc, on_src, charger->soc);
+ 		} else {
+ 			dev_dbg(charger->dev,
+ 				"coulomb counter invalid, keeping saved soc\n");
+@@ -1392,6 +1539,7 @@ static void rk817_charging_monitor(struct work_struct *work)
+ 	rk817_bat_ocv_recalibrate(charger);
+ 	rk817_bat_ext_full(charger);
+ 	rk817_bat_low_counter(charger);
++	rk817_bat_near_empty(charger);
+ 
+ 	/* Every 2 seconds, so charger plug/unplug shows up promptly. */
+ 	queue_delayed_work(system_wq, &charger->work, msecs_to_jiffies(2000));
+@@ -1662,6 +1810,10 @@ static int __maybe_unused rk817_suspend(struct device *dev)
+ 	/* A hold has to be seen again, in real time, after the sleep. */
+ 	charger->ext_full_polls = 0;
+ 
++	/* So does a pack near empty. */
++	charger->empty_polls = 0;
++	charger->empty_hits = 0;
++
+ 	/* Any relax pair found at resume will postdate this suspend. */
+ 	regmap_write_bits(charger->rk808->regmap, RK817_GAS_GAUGE_GG_STS,
+ 			  RK817_RELAX_VOL_UPD, 0);
