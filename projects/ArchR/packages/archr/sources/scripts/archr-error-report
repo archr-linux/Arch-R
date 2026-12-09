@@ -716,6 +716,54 @@ BOOTMARK="${DIR}/running"
 # network yet, a wrong date) an older boot can sort after the real last
 # one, and "the boot before this one" (-b -1) is then another boot.
 BOOTID="${DIR}/boot-id"
+# Why the PMIC (RK817/RK809 at 0x20) last turned on and off, as "ON OFF"
+# (hex) for this boot and, in .previous, the boot before. The chip keeps
+# both until the power goes, so the boot after a freeze tells how that
+# boot ended: the power key held long, a low battery, the chip
+# overheating, or nothing new at all (a reset of the SoC alone, the
+# watchdog or the reset button). Register bits from the RK817 datasheet
+# (rev 2.1, PMIC_ON_SOURCE 0xf5 and PMIC_OFF_SOURCE 0xf6).
+PMIC="${DIR}/pmic"
+
+pmic_sources() {
+  local d on off name
+  for d in "${ROOT}"/sys/kernel/debug/regmap/*-0020; do
+    [ -r "${d}/registers" ] || continue
+    name="${ROOT}/sys/bus/i2c/devices/${d##*/}/name"
+    if [ -r "${name}" ]; then
+      grep -q '^rk8' "${name}" || continue
+    fi
+    on=$(sed -n 's/^f5: \([0-9a-f][0-9a-f]\)$/\1/p' "${d}/registers")
+    off=$(sed -n 's/^f6: \([0-9a-f][0-9a-f]\)$/\1/p' "${d}/registers")
+    if [ -n "${on}" ] && [ -n "${off}" ]; then
+      echo "${on} ${off}"
+      return 0
+    fi
+  done
+  return 1
+}
+# pmic_bits HEX NAME7 .. NAME0: the names of the bits set, "-" for none.
+pmic_bits() {
+  local v=$((16#$1)) out="" bit=7 name
+  shift
+  for name in "$@"; do
+    if [ "${name}" != - ] && [ $(((v >> bit) & 1)) = 1 ]; then
+      out="${out:+${out}, }${name}"
+    fi
+    bit=$((bit - 1))
+  done
+  echo "${out:-none}"
+}
+pmic_on() {
+  pmic_bits "$1" "power button pressed" "charger plugged in" "RTC alarm" \
+    "RESETB pin pulled low" "power button held long (restart)" "SLEEP pin (restart)" \
+    "software restart" -
+}
+pmic_off() {
+  pmic_bits "$1" "SLEEP pin" "supply over voltage" "overheated (TSD)" \
+    "supply under voltage" "software power off" "power button held long" \
+    "USB over or under voltage" "battery low"
+}
 
 boot() {
   local previous=""
@@ -724,6 +772,10 @@ boot() {
   rm -f "${BOOTID}.previous"
   [ -f "${BOOTID}" ] && mv -f "${BOOTID}" "${BOOTID}.previous"
   tr -cd '0-9a-f' <"${ROOT}/proc/sys/kernel/random/boot_id" >"${BOOTID}" 2>/dev/null
+  rm -f "${PMIC}.previous"
+  [ -f "${PMIC}" ] && mv -f "${PMIC}" "${PMIC}.previous"
+  pmic_sources >"${PMIC}.new" 2>/dev/null && mv -f "${PMIC}.new" "${PMIC}"
+  rm -f "${PMIC}.new"
   enabled || return 0
   KERNEL_NEW=
   kernel
@@ -746,6 +798,15 @@ abrupt() {
     echo "exit: abrupt"
     echo "signature: ${SIGNATURE}"
     echo "previous boot started: ${since}"
+    if [ -f "${PMIC}" ]; then
+      local on off
+      read -r on off <"${PMIC}"
+      echo "pmic on: 0x${on} ($(pmic_on "${on}"))"
+      echo "pmic off: 0x${off} ($(pmic_off "${off}"))"
+      if [ -f "${PMIC}.previous" ] && [ "$(cat "${PMIC}.previous")" = "${on} ${off}" ]; then
+        echo "pmic: unchanged since the boot before (a reset of the SoC alone, the watchdog or the reset button: the power never went)"
+      fi
+    fi
     common
     for f in "${ROOT}"/sys/fs/pstore/console-*; do
       [ -f "${f}" ] || continue

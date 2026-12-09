@@ -212,6 +212,46 @@ check "a mark from before the id: the last but one, as before" "$(grep -c '^boot
 rm -f "${TMP}/journal" "${TMP}"/journal-*
 rm -rf "${Q}"; cp -a "${SAVED}/queue" "${Q}"; cp -a "${SAVED}/today" "${R}/storage/.cache/error-reports/today"; rm -rf "${SAVED}"
 
+# The RK817/RK809 keeps why it last turned on (0xf5) and off (0xf6) until
+# the power goes; a reset of the SoC alone (the watchdog, the reset
+# button) leaves both as they were. Every boot keeps them, the abrupt
+# report decodes them and says when they did not change.
+SAVED=$(mktemp -d)
+cp -a "${Q}" "${SAVED}/queue"; cp -a "${R}/storage/.cache/error-reports/today" "${SAVED}/today"
+rm -f "${R}/storage/.cache/error-reports/today"   # four reports below; the daily limit is tested later
+PMIC="${R}/sys/kernel/debug/regmap/0-0020"
+mkdir -p "${PMIC}"
+printf 'f4: 00\nf5: 80\nf6: 04\nf7: 1a\n' >"${PMIC}/registers"
+echo 'eeee0005-0000-4000-8000-000000000005' >"${R}/proc/sys/kernel/random/boot_id"
+echo '2026-12-09 10:00:00 -0300' >"${M}"
+report boot
+check "the boot keeps the PMIC sources" "$(cat "${R}/storage/.cache/error-reports/pmic")" "80 04"
+F=$(abrupt_report '2026-12-09 10:00:00')
+check "pmic on: decoded" "$(grep -h '^pmic on: ' "${F}")" "pmic on: 0x80 (power button pressed)"
+check "pmic off: decoded" "$(grep -h '^pmic off: ' "${F}")" "pmic off: 0x04 (power button held long)"
+printf 'f5: 80\nf6: 04\n' >"${PMIC}/registers"
+echo 'ffff0006-0000-4000-8000-000000000006' >"${R}/proc/sys/kernel/random/boot_id"
+echo '2026-12-09 10:05:00 -0300' >"${M}"
+report boot
+F=$(abrupt_report '2026-12-09 10:05:00')
+check "same sources as the boot before: a reset of the SoC alone" \
+  "$(grep -c '^pmic: unchanged since the boot before' "${F}")" "1"
+printf 'f5: 06\nf6: 30\n' >"${PMIC}/registers"
+echo '1111000a-0000-4000-8000-00000000000a' >"${R}/proc/sys/kernel/random/boot_id"
+echo '2026-12-09 10:10:00 -0300' >"${M}"
+report boot
+F=$(abrupt_report '2026-12-09 10:10:00')
+check "several bits: all named" "$(grep -h '^pmic off: ' "${F}")" "pmic off: 0x30 (overheated (TSD), supply under voltage)"
+check "a new cause is not called unchanged" "$(grep -c '^pmic: unchanged' "${F}")" "0"
+rm -r "${R}/sys/kernel/debug"
+echo '2222000b-0000-4000-8000-00000000000b' >"${R}/proc/sys/kernel/random/boot_id"
+echo '2026-12-09 10:15:00 -0300' >"${M}"
+report boot
+F=$(abrupt_report '2026-12-09 10:15:00')
+check "no PMIC registers: no pmic lines" "$(grep -c '^pmic' "${F}")" "0"
+rm -r "${Q}"; cp -a "${SAVED}/queue" "${Q}"; cp -a "${SAVED}/today" "${R}/storage/.cache/error-reports/today"; rm -r "${SAVED}"
+rm -f "${R}/storage/.cache/error-reports/pmic" "${R}/storage/.cache/error-reports/pmic.previous"
+
 # --- the daily limit: 10 created a day ---
 for n in 1 2 3 4 5 6 7; do game 1 "error: case ${n}${n}${n}x\n" "g${n}.z64"; done
 check "ten a day" "$(count "${Q}")" "10"
