@@ -14,33 +14,42 @@
 # old file. The window where a power cut leaves a torn file is the
 # rename itself, the smallest FAT allows. Anything user-owned on the
 # FAT is never touched: /flash/overlays (the user's mipi-panel.dtbo),
-# extlinux/, boot.scr, boot.ini.
+# extlinux/, boot.scr, boot.ini. The one addition: the word "nowatchdog"
+# taken off the kernel command line of every extlinux.conf* (the rest of
+# each file stays byte for byte).
 #
 # u-boot/TPL (idbloader) stays OUT of scope on purpose: it lives in raw
 # sectors before the first partition and a torn write there bricks the
 # card with no recovery besides a reflash. Bootloader updates remain
 # image-flash only.
 
-SRC="/usr/share/bootloader"
-BOOT="/flash"
+# ARCHR_FLASH_SYNC_ROOT: a scratch root for the host tests (no mounts).
+ROOT="${ARCHR_FLASH_SYNC_ROOT:-}"
+SRC="${ROOT}/usr/share/bootloader"
+BOOT="${ROOT}/flash"
 
 log() { echo "flash-sync: $*"; }
 
-if [ ! -d "${BOOT}" ] || ! grep -q " ${BOOT} " /proc/mounts; then
-  log "no boot partition mounted at ${BOOT}, nothing to do"
+if [ -z "${ROOT}" ]; then
+  if [ ! -d "${BOOT}" ] || ! grep -q " ${BOOT} " /proc/mounts; then
+    log "no boot partition mounted at ${BOOT}, nothing to do"
+    exit 0
+  fi
+
+  if ! mount -o remount,rw "${BOOT}" 2>/dev/null; then
+    log "WARN: could not remount ${BOOT} read-write, skipping"
+    exit 0
+  fi
+
+  finish() {
+    sync
+    mount -o remount,ro "${BOOT}" 2>/dev/null
+  }
+  trap finish EXIT
+elif [ ! -d "${BOOT}" ]; then
+  log "no ${BOOT}, nothing to do"
   exit 0
 fi
-
-if ! mount -o remount,rw "${BOOT}" 2>/dev/null; then
-  log "WARN: could not remount ${BOOT} read-write, skipping"
-  exit 0
-fi
-
-finish() {
-  sync
-  mount -o remount,ro "${BOOT}" 2>/dev/null
-}
-trap finish EXIT
 
 CHANGED=0
 DTBS_CHANGED=0
@@ -108,6 +117,37 @@ if [ -d "${SRC}/device_trees" ] && [ -d "${BOOT}/dtbs" ]; then
     sync_file "${dtb}" "${BOOT}/dtbs/$(basename "${dtb}")"
   done
 fi
+
+# Kernel command line: images until 2026-12 carry "nowatchdog", which keeps
+# the soft and hard lockup detectors off until the sysctl turns them on
+# (zz-archr-lockup.conf); a lockup in that window never panics, and only a
+# panic restarts through the PMIC (a clone with a 1.8 V card stays black
+# after a reset of the SoC alone). The word goes from the APPEND line of
+# every extlinux.conf* (the active file and the per-board ones the user
+# may switch to); nothing else on any line changes.
+for conf in "${BOOT}/extlinux/extlinux.conf"*; do
+  [ -f "${conf}" ] || continue
+  case "${conf}" in *.new) continue ;; esac
+  grep -Eq '^[[:space:]]*APPEND([[:space:]].*)?[[:space:]]nowatchdog([[:space:]]|$)' "${conf}" ||
+    continue
+  if sed -E '/^[[:space:]]*APPEND[[:space:]]/{
+               :a
+               s/[[:space:]]nowatchdog([[:space:]]|$)/\1/
+               ta
+             }' "${conf}" >"${conf}.new" 2>/dev/null &&
+     [ "$(wc -l <"${conf}.new")" = "$(wc -l <"${conf}")" ] &&
+     ! grep -Eq '^[[:space:]]*APPEND([[:space:]].*)?[[:space:]]nowatchdog([[:space:]]|$)' "${conf}.new"; then
+    sync
+    mv -f "${conf}.new" "${conf}"
+    sync
+    log "nowatchdog off in ${conf}"
+    CHANGED=1
+  else
+    rm -f "${conf}.new" 2>/dev/null
+    log "ERROR: rewriting ${conf} failed, kept as it was"
+    FAILED=1
+  fi
+done
 
 # The voltage tuning overlay (archr-boot-tuning) was made against the old
 # tables: back to the neutral one, so a step the new DTB lacks cannot break
