@@ -418,12 +418,43 @@ function restore_ksm() {
 function pm_file_ok() {
         [ -s "$1" ] && tr -d '\000' <"$1" | cmp -s - "$1"
 }
+# PortMaster updates itself only from its app: a console that never opens it
+# kept the PortMaster its card came with (2026.04.01, whose harbourmaster
+# dies on a port.json version "0.5.4" and so mounts no runtime: no
+# weston_pkg, no westonwrap.sh). One older than the release the system
+# bundles is prepared too (portmaster_prepare brings it up to that). The
+# bundled version is read from the zip once per release (its size and
+# time as the key), not at every launch.
+PM_RELEASE=/usr/config/PortMaster/release/PortMaster.zip
+PM_BUNDLED=/storage/.cache/archr/portmaster-release
+function portmaster_bundled() {
+        local key line=
+        key=$(stat -c '%s %Y' "${PM_RELEASE}" 2>/dev/null) || return 0
+        { read -r line <"${PM_BUNDLED}"; } 2>/dev/null
+        if [ "${line% *}" = "${key}" ]; then
+                echo "${line##* }"
+                return 0
+        fi
+        line=$(unzip -p "${PM_RELEASE}" PortMaster/version 2>/dev/null | tr -d '\r\n\000 ')
+        [ -n "${line}" ] || return 0
+        mkdir -p "${PM_BUNDLED%/*}" && echo "${key} ${line}" >"${PM_BUNDLED}"
+        echo "${line}"
+}
+# Releases are named by date ("2026.11.17-0700"): they compare as text.
+function portmaster_current() {
+        local bundled installed
+        bundled=$(portmaster_bundled)
+        [ -n "${bundled}" ] || return 0
+        installed=$(tr -d '\r\n\000 ' <"$1/version" 2>/dev/null)
+        ! [[ "${installed}" < "${bundled}" ]]
+}
 function portmaster_ready() {
         local pm=/storage/roms/ports/PortMaster
         if [ -f ${pm}/control.txt ] &&
            pm_file_ok ${pm}/version && pm_file_ok ${pm}/device_info.txt &&
            pm_file_ok ${pm}/funcs.txt && pm_file_ok ${pm}/pugwash &&
            pm_file_ok ${pm}/harbourmaster &&
+           portmaster_current ${pm} &&
            [ -x /storage/.config/PortMaster/mapper.txt ] &&
            cmp -s /usr/config/PortMaster/control.txt /storage/roms/ports/PortMaster/control.txt &&
            cmp -s /usr/config/PortMaster/mod_ArchR.txt /storage/roms/ports/PortMaster/mod_ArchR.txt &&
@@ -475,11 +506,15 @@ function port_programs() {
 # folder in /run, a small tmpfs) was never meant to be there.
 TOOLS_VIEW=${TOOLS_VIEW:-/run/archr/tools}
 TOOLS_ROMS=${TOOLS_ROMS:-/storage/roms}
+# The second card's ROM folder (/roms2): dArkOS tools a port there runs
+# (ZinStore) can live in its tools folder. SD1's win a name both have.
+TOOLS_CARD2=${TOOLS_CARD2:-/run/archr/card2}
 function tools_view() {
   local v=${TOOLS_VIEW} e
   rm -rf "${v}"
   mkdir -p "${TOOLS_ROMS}/tools" "${v}" || return 0
-  for e in "${TOOLS_ROMS}"/tools/* "${TOOLS_ROMS}"/tools/.[!.]*; do
+  for e in "${TOOLS_ROMS}"/tools/* "${TOOLS_ROMS}"/tools/.[!.]* \
+    "${TOOLS_CARD2}"/tools/* "${TOOLS_CARD2}"/tools/.[!.]*; do
     [ -e "${e}" ] || continue
     [ "${e##*/}" = PortMaster ] && continue
     ln -s "${e}" "${v}/${e##*/}" 2>/dev/null
@@ -718,12 +753,38 @@ function port_compat_ready() {
 # What only Debian answers: a library or glibc symbol Arch R lacks, apt or
 # dpkg, a python module from Debian's dist-packages.
 COMPAT_SIGNS="error while loading shared libraries|version .GLIBC_2\.(4[1-9]|[5-9][0-9])' not found|(apt-get|apt|dpkg): (command )?not found|ModuleNotFoundError: No module named"
+# A port that fetches its own libraries on the first run and found no
+# internet: what it misses is no reason for Debian, in or out of it (Fallout
+# New Vegas, newvitas, says so in its own log: "FALTA lib...", "sem internet
+# para baixar as bibliotecas").
+COMPAT_OFFLINE="[Ss]em internet|[Ss]in internet|[Nn]o internet|[Ww]ithout internet"
+COMPAT_OFFLINE+="|(^|[[:space:]])FALTA lib|[Nn][ãa]o foi poss[íi]vel baixar|([Cc]ould not|[Ff]ailed to|[Uu]nable to) download"
+COMPAT_OFFLINE+="|[Cc]ould not resolve host|[Uu]nable to resolve host|Temporary failure in name resolution"
+COMPAT_OFFLINE+="|Network is unreachable|Name or service not known"
+# The port's own logs written during the run (SECONDS long), as
+# archr-error-report finds them.
+function port_own_logs() {
+        [ -d "$1" ] || return 0
+        find "$1" -maxdepth 2 -type f \( -name '*.log' -o -name 'log.txt' -o -name '*log*.txt' \) \
+                -newermt "@$(($(date +%s) - ${2:-0} - 5))" 2>/dev/null | head -n 3
+}
 function port_compat_learn() {
-        local script=$1 offset=$2 base=${1##*/} name
+        local script=$1 offset=$2 seconds=${3:-0} base=${1##*/} name dir log
         [ -f "${COMPAT_SHARE}/manifest" ] || return 0
         case "$(get_setting compat ports "${base}")" in debian | on | 1 | native | off | 0) return 0 ;; esac
         tail -c +$((offset + 1)) "${OUTPUT_LOG}" 2>/dev/null | grep -qE "${COMPAT_SIGNS}" || return 0
-        name=$(port_title "${script}" "$(port_dir "${script}")")
+        dir=$(port_dir "${script}")
+        tail -c +$((offset + 1)) "${OUTPUT_LOG}" 2>/dev/null | grep -qE "${COMPAT_OFFLINE}" && {
+                log $0 "${base} found no internet for its libraries: compatibility mode left as it was"
+                return 0
+        }
+        while IFS= read -r log; do
+                [ -n "${log}" ] && tail -n 300 "${log}" | grep -qE "${COMPAT_OFFLINE}" && {
+                        log $0 "${base} found no internet for its libraries (${log##*/}): compatibility mode left as it was"
+                        return 0
+                }
+        done < <(port_own_logs "${dir}" "${seconds}")
+        name=$(port_title "${script}" "${dir}")
         if [ "${PORT_COMPAT}" = 1 ]; then
                 # Debian did not help either: back to Arch R, for good.
                 mkdir -p "${COMPAT_STATE}/no" && rm -f "${COMPAT_STATE}/wanted/${base}" &&
@@ -1362,7 +1423,7 @@ setsid archr-game-services resume >/dev/null 2>&1 </dev/null &
 
 if [ "${PLATFORM}" = "ports" ]; then
   comm -13 <(printf '%s\n' "${PORT_BINDS_BEFORE}") <(port_binds) | port_unbind
-  port_compat_learn "${ROMNAME}" "${RUN_OFFSET}"
+  port_compat_learn "${ROMNAME}" "${RUN_OFFSET}" "$((SECONDS - RUN_START))"
 fi
 
 ### A failed run is reported, unless reports are off. Its own unit: this

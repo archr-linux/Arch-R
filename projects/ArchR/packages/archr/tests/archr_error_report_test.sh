@@ -456,6 +456,29 @@ rm -f "${Q}"/*.txt "${R}/storage/.cache/error-reports/"{seen,today}
 port 0 24 "${NOISE}
 [ALOG:4 Unity] Unity Purchasing: Failed to initialize Unity Analytics. The Analytics service has not been initialized."
 check "Unity's offline analytics line is not a failure" "$(count "${Q}")" "0"
+# Xwayland (weston_pkg) with no glamor on wl_drm: software, the port plays.
+port 0 81 "${NOISE}
+glamor: 'wl_drm' not supported
+Missing Wayland requirements for glamor GBM backend
+Failed to initialize glamor, falling back to sw"
+check "Xwayland falling back to sw is not a failure" "$(count "${Q}")" "0"
+# A NextOS runtime's signal handler logging a crash at shutdown, after the
+# game quit from its own menu and the port exited 0.
+VITA="[vita:process] exit status=0 caller=0x811d40df
+RUNTIME_SIGNAL signal=11 addr=0x24 tid=10769
+REG pc=f7cca844 lr=eb88a908 sp=ea7fbc70 r0=00000000"
+port 0 154 "${NOISE}
+${VITA}"
+check "a RUNTIME_SIGNAL line alone with exit 0: no report" "$(count "${Q}")" "0"
+port 1 154 "${NOISE}
+${VITA}"
+check "the same line with a failing exit is reported" "$(count "${Q}")" "1"
+rm -f "${Q}"/*.txt "${R}/storage/.cache/error-reports/"{seen,today}
+port 0 154 "${NOISE}
+${VITA}
+Segmentation fault (core dumped)"
+check "and so is exit 0 with another failure line" "$(count "${Q}")" "1"
+rm -f "${Q}"/*.txt "${R}/storage/.cache/error-reports/"{seen,today}
 port 0 3 "${NOISE}
 gmloader/main.cpp:160: Failure opening APK '/storage/roms/ports/lostpotato/game.port': No such file"
 check "a GameMaker port with no game of the user's: no report" "$(count "${Q}")" "0"

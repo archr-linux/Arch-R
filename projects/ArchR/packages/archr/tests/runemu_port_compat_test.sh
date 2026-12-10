@@ -135,7 +135,7 @@ eval "$(sed -n '/^function port_dir() {/,/^}/p; /^function port_title() {/,/^}/p
   /^function prep_run() {/,/^}/p; /^function prep_end() {/,/^}/p;
   /^function port_compat_wanted() {/,/^}/p; /^function port_compat_toast() {/,/^}/p;
   /^function port_compat_ready() {/,/^}/p; /^function port_compat_learn() {/,/^}/p;
-  /^COMPAT_SIGNS=/p' "${RUNEMU}")"
+  /^COMPAT_SIGNS=/p; /^COMPAT_OFFLINE+\{0,1\}=/p; /^function port_own_logs() {/,/^}/p' "${RUNEMU}")"
 log() { :; }
 declare -A SETTINGS=()
 get_setting() {
@@ -211,6 +211,44 @@ SETTINGS[Apt.sh]=native
 port_compat_learn "${PORTS}/Apt.sh" "${offset}"
 check "learn: an explicit setting is left alone" "$(ls "${COMPAT_STATE}/wanted")" ""
 SETTINGS=()
+toast >/dev/null
+
+# A port that downloads its own libraries on the first run and found no
+# internet: its missing libraries are no reason for Debian (Fallout New
+# Vegas, newvitas: the verdict is in its own log, not in exec.log).
+mkdir -p "${PORTS}/newvitas/r36s"
+printf '#!/bin/bash\nGAMEDIR="/$directory/ports/newvitas"\n./newvitas\n' >"${PORTS}/Vegas.sh"
+printf '#!/bin/bash\n./game\n' >"${PORTS}/Net.sh"
+cat >"${PORTS}/newvitas/r36s/log-r36s.txt" <<'EOF'
+FALTA libEGL.so (pedida por newvitas-nextos) -> driver de video de 32 bits (EGL)
+FALTA libSDL2-2.0.so.0 (pedida por newvitas-nextos) -> SDL2 de 32 bits (libsdl2-2.0-0)
+RESUMO ok=8 faltam=3 glibc=OK
+sem internet para baixar as bibliotecas
+EOF
+echo "./newvitas-nextos: error while loading shared libraries: libEGL.so: cannot open shared object file" >>"${OUTPUT_LOG}"
+PORT_COMPAT=0
+port_compat_learn "${PORTS}/Vegas.sh" "${offset}" 48
+check "learn: no internet in the port's own log: not marked" "$(ls "${COMPAT_STATE}/wanted" 2>/dev/null)" ""
+check "learn: and no toast" "$(toast)" ""
+PORT_COMPAT=1
+port_compat_learn "${PORTS}/Vegas.sh" "${offset}" 48
+check "learn: nor taken back from compatibility mode" "$([ -e "${COMPAT_STATE}/no/Vegas.sh" ] && echo no || echo kept)" kept
+PORT_COMPAT=0
+# An old log from another day says nothing about this run.
+touch -d '-1 day' "${PORTS}/newvitas/r36s/log-r36s.txt"
+port_compat_learn "${PORTS}/Vegas.sh" "${offset}" 48
+check "learn: a port log older than the run is not read" "$(ls "${COMPAT_STATE}/wanted")" "Vegas.sh"
+rm -f "${COMPAT_STATE}/wanted/Vegas.sh"
+toast >/dev/null
+for line in "curl: (6) Could not resolve host: github.com" "no internet connection, cannot download libs" \
+  "wget: unable to resolve host address 'example.org'" "Temporary failure in name resolution"; do
+  printf 'run\n' >"${OUTPUT_LOG}"
+  offset=$(stat -c %s "${OUTPUT_LOG}")
+  printf '%s\n%s\n' "${line}" "./game: error while loading shared libraries: libfoo.so.1" >>"${OUTPUT_LOG}"
+  port_compat_learn "${PORTS}/Net.sh" "${offset}" 10
+  check "learn: offline in exec.log (${line}): not marked" "$(ls "${COMPAT_STATE}/wanted" 2>/dev/null)" ""
+done
+toast >/dev/null
 
 # Ready: the runtime is there, or offline the port does not start.
 AMIONLINE=false

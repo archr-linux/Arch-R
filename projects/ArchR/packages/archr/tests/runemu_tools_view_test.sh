@@ -28,6 +28,7 @@ check() {
 
 TOOLS_VIEW="${TMP}/run/archr/tools"
 TOOLS_ROMS="${TMP}/roms"
+TOOLS_CARD2="${TMP}/run/archr/card2"
 eval "$(sed -n '/^function tools_view() {/,/^}/p; /^function portmaster_installer() {/,/^}/p' "${RUNEMU}")"
 
 mkdir -p "${TOOLS_ROMS}/tools/Wifi" "${TOOLS_ROMS}/tools/PortMaster" "${TOOLS_ROMS}/ports/PortMaster"
@@ -43,6 +44,20 @@ check "tools are linked" "$(readlink "${TOOLS_VIEW}/Wifi") $(readlink "${TOOLS_V
   "${TOOLS_ROMS}/tools/Wifi ${TOOLS_ROMS}/tools/Backup.sh"
 check "the card's own PortMaster is not" "$(ls "${TOOLS_VIEW}" | tr '\n' ' ')" "Backup.sh PortMaster Wifi "
 check "the tools themselves are untouched" "$(ls "${TOOLS_ROMS}/tools" | tr '\n' ' ')" "Backup.sh PortMaster Wifi "
+
+# Tools on the second card (/roms2/tools, its ROM folder's) are in the view
+# too: a ZinStore.sh port there ran /opt/system/Tools/ZinStore.sh (exit
+# 127). SD1's win a name both cards have; SD2's PortMaster is never linked.
+mkdir -p "${TOOLS_CARD2}/tools/PortMaster"
+: > "${TOOLS_CARD2}/tools/ZinStore.sh"
+: > "${TOOLS_CARD2}/tools/Backup.sh"
+tools_view
+check "second card: its tools are linked" "$(readlink "${TOOLS_VIEW}/ZinStore.sh")" "${TOOLS_CARD2}/tools/ZinStore.sh"
+check "second card: SD1 wins a shared name" "$(readlink "${TOOLS_VIEW}/Backup.sh")" "${TOOLS_ROMS}/tools/Backup.sh"
+check "second card: its PortMaster is not" "$(readlink "${TOOLS_VIEW}/PortMaster")" "${TOOLS_ROMS}/ports/PortMaster"
+mv "${TOOLS_CARD2}/tools" "${TMP}/card2-tools"
+tools_view
+check "second card: no tools folder is made on it" "$(ls "${TOOLS_CARD2}" | wc -l)" "0"
 
 makeself() {
   printf '#!/bin/bash\n# This script was generated using Makeself 2.5.0\nMD5="x"\n'

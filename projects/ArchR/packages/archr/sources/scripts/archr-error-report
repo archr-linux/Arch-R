@@ -312,6 +312,9 @@ PORT_NOISE+='|has monolibtic\? no'
 # SDL_GAMECONTROLLERCONFIG_FILE set; the game plays and quits normally.
 PORT_NOISE+='|^\[DBG\]: failed to load [^ ]+ because TXD [^ ]+ is not in memory$'
 PORT_NOISE+='|^\[ERROR\]: Could not load custom controller mapping \(SDL_GAMECONTROLLERCONFIG_FILE env variable'
+# Xwayland (weston_pkg) with no glamor on wl_drm draws in software; the
+# port plays (Bolzplatz 2006).
+PORT_NOISE+='|Failed to initiali[sz]e glamor, falling back to sw'
 # Lines that only look like errors: they count on a run that ended
 # within SHORT seconds (nothing was played).
 PORT_SOFT='[Ee]rror|ERROR|[Ff]ail|[Cc]annot|[Uu]nable to|not found|No such file'
@@ -434,6 +437,10 @@ port() {
     return 0
   fi
   failures=$(printf '%s\n%s\n' "${OUTPUT}" "${own}" | port_failures "${seconds}" | awk '!seen[$0]++' | head -n 20)
+  # A NextOS runtime's handler logs RUNTIME_SIGNAL for a crash while it
+  # shuts down, after the game quit from its own menu: with exit 0 that
+  # line alone is no failure (Fallout New Vegas).
+  [ "${rc}" = 0 ] && failures=$(grep -av '^RUNTIME_SIGNAL ' <<<"${failures}")
   # Nothing failed: a clean exit, or one from outside.
   if [ -z "${failures}" ]; then
     { [ "${rc}" = 0 ] || external "${rc}" "${seconds}"; } && return 0
