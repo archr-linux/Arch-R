@@ -8,6 +8,36 @@
 
 set_kill set "-9 mupen64plus"
 
+# The cartridge id (4 letters at 0x3B, e.g. NFUE), in any of the three
+# byte orders a dump comes in: .z64 as is, .v64 16-bit swapped, .n64
+# 32-bit reversed. Nothing for a file that is not a cartridge.
+n64_cart_id() {
+    local head
+    head=$(od -An -tx1 -N64 -v "$1" 2>/dev/null | tr -d ' \n')
+    [ ${#head} -eq 128 ] || return 0
+    case "${head:0:8}" in
+        80371240) ;;
+        37804012) head=$(echo "${head}" | sed -E 's/(..)(..)/\2\1/g') ;;
+        40123780) head=$(echo "${head}" | sed -E 's/(..)(..)(..)(..)/\4\3\2\1/g') ;;
+        *) return 0 ;;
+    esac
+    printf "$(echo "${head:118:8}" | sed 's/../\\x&/g')"
+}
+
+# The video plugin for this game: the player's choice for the game wins;
+# with the system default (gliden64), Conker's Bad Fur Day opens with
+# glide64mk2, as GLideN64 aborts it ("pure virtual method called") seconds
+# in on every console that sent a report.
+n64_pick_video() {
+    local plugin="$1" chosen="$2" rom="$3"
+    if [ -z "${chosen}" ] && [ "${plugin}" = "gliden64" ]; then
+        case "$(n64_cart_id "${rom}")" in
+            NFU?) plugin="gl64mk2" ;;
+        esac
+    fi
+    echo "${plugin}"
+}
+
 # Emulation Station features
 GAME=$(echo "${1}"| sed "s#^/.*/##")
 PLATFORM=$(echo "${2}"| sed "s#^/.*/##")
@@ -73,6 +103,8 @@ case "${1,,}" in
     ROM="${GAME}"
     ;;
 esac
+
+VPLUGIN=$(n64_pick_video "${VPLUGIN}" "$(config_value "${PLATFORM}[\"${GAME}\"].video_plugin")" "${TMP}/${ROM}")
 
 # CPU core settings
 if [ "${CORES}" = "little" ]; then
