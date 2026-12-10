@@ -2,8 +2,8 @@
 # Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
 
 PKG_NAME="dsperate-arch"
-PKG_VERSION="47057892061017ea46c0d82c4c75cfd77b3e5ca9"
-PKG_REV="2"
+PKG_VERSION="61539c5d92c60f3eafb30bf36d1a8e9927fddba4" # v4.4.2
+PKG_REV="1"
 PKG_LICENSE="GPLv3"
 PKG_SITE="https://github.com/beebono/DSperate"
 PKG_URL="${PKG_SITE}.git"
