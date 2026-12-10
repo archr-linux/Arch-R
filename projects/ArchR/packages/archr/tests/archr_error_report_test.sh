@@ -462,6 +462,11 @@ glamor: 'wl_drm' not supported
 Missing Wayland requirements for glamor GBM backend
 Failed to initialize glamor, falling back to sw"
 check "Xwayland falling back to sw is not a failure" "$(count "${Q}")" "0"
+# libpulse (a port's own, as a non-root user) with no /run/user/<uid>: it
+# falls back and the port plays (Audiofilus).
+port 0 25 "${NOISE}
+Failed to create secure directory (/run/user/1000//pulse): No such file or directory"
+check "libpulse's secure directory is not a failure" "$(count "${Q}")" "0"
 # A NextOS runtime's signal handler logging a crash at shutdown, after the
 # game quit from its own menu and the port exited 0.
 VITA="[vita:process] exit status=0 caller=0x811d40df
