@@ -1,0 +1,19 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] cheats: a set path that is missing falls back to the defaults
+
+Arch R points paths.cheats at /storage/roms/cheats/nds/usrcheat.dat.
+Until the user puts a file there, a usrcheat.dat beside the ROM or in
+the config directory is still used.
+---
+--- a/src/frontend/sdl/main.cpp
++++ b/src/frontend/sdl/main.cpp
+@@ -1023,6 +1023,9 @@
+       std::string joined = db + "/usrcheat.dat";
+       if (FILE* f = std::fopen(joined.c_str(), "rb")) { std::fclose(f); db = joined; }
+     }
++    // A set path whose file is not there yet still lets the defaults below be found.
++    if (FILE* f = std::fopen(db.c_str(), "rb")) std::fclose(f);
++    else db.clear();
+   }
+   if (db.empty()) {
+     for (const std::string& candidate : {rom_dir + "/usrcheat.dat", ds::sdl::Config::dir() + "/usrcheat.dat"}) {

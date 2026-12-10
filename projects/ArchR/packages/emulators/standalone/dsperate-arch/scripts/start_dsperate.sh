@@ -13,8 +13,43 @@ ROM="${1}"
 set_kill set "dsperate"
 
 CONF=/storage/.config/dsperate
-mkdir -p "${CONF}" /storage/roms/savestates/nds /storage/roms/screenshots
+CHEATS=/storage/roms/cheats/nds
+mkdir -p "${CONF}" /storage/roms/savestates/nds /storage/roms/screenshots "${CHEATS}"
 [ -f "${CONF}/dsperate.ini" ] || cp /usr/config/dsperate/dsperate.ini "${CONF}/"
+
+# The Action Replay database is looked for in ${CHEATS} (issue #94). A
+# config from before has [paths] cheats unset: it gains the path, and a
+# value the user put there is kept.
+cheats_path_default() {
+  local real
+  real=$(realpath -e "${CONF}/dsperate.ini" 2>/dev/null) || return
+  # Exit 1: an active cheats line with a value is there, nothing to do.
+  awk -v want="cheats = ${CHEATS}/usrcheat.dat" '
+    { line[NR] = $0 }
+    /^[ \t]*\[[^]]*\]/ {
+      s = $0; sub(/^[ \t]*\[[ \t]*/, "", s); sub(/[ \t]*\].*/, "", s)
+      if (inp) pend = NR
+      inp = (s == "paths"); if (inp) { paths = NR; pend = 0 }
+      next
+    }
+    inp && /^[ \t]*cheats[ \t]*=/ {
+      v = $0; sub(/^[^=]*=[ \t]*/, "", v); sub(/[ \t]*$/, "", v)
+      if (v != "") have = 1; else blank = NR
+    }
+    END {
+      if (have) exit 1
+      if (blank) line[blank] = want
+      last = 0
+      if (!blank && paths) {
+        last = pend ? pend - 1 : NR
+        while (last > paths && line[last] ~ /^[ \t]*$/) last--
+      }
+      for (i = 1; i <= NR; i++) { print line[i]; if (i == last) print want }
+      if (!blank && !paths) { if (NR && line[NR] != "") print ""; print "[paths]"; print want }
+    }
+  ' "${real}" >"${real}.tmp" && mv -f "${real}.tmp" "${real}" || rm -f "${real}.tmp"
+}
+cheats_path_default
 
 # BIOS and firmware dumps, under melonDS's names or DraStic's.
 ARGS=()
