@@ -1,0 +1,51 @@
+From: Arch R <archr@arch-r.io>
+Subject: [PATCH] watchdog: dw_wdt: two stages, the first one panics, without a governor
+
+The kernel is built without the pre-timeout governors (and without the
+watchdog sysfs, so systemd will not ask for a pre-timeout either). The
+watchdog ran in its one-stage mode: ~21 s (its longest count at 100 MHz)
+after the last feed it reset the SoC alone, nothing kept of why.
+
+With its interrupt wired, the driver now starts in the two-stage mode
+and the first expiry, at the same moment the reset came before, panics:
+the reason reaches pstore and the panic restarts the board through the
+PMIC. The reset itself comes ~43 s after the last feed, for when no CPU
+takes the interrupt; that also leaves the hard lockup detector (up to
+~34 s on a CPU stuck with interrupts off) the time to report first when
+the feeding stops with it.
+
+---
+--- a/drivers/watchdog/dw_wdt.c
++++ b/drivers/watchdog/dw_wdt.c
+@@ -370,6 +370,10 @@
+ 	if (!val)
+ 		return IRQ_NONE;
+ 
++	/* Without a pre-timeout governor the first stage panics (probe) */
++	if (!IS_ENABLED(CONFIG_WATCHDOG_PRETIMEOUT_GOV))
++		panic("dw_wdt: watchdog pre-timeout, the system stopped feeding it");
++
+ 	watchdog_notify_pretimeout(&dw_wdt->wdd);
+ 
+ 	return IRQ_HANDLED;
+@@ -610,6 +614,20 @@
+ 			return ret;
+ 
+ 		dw_wdt->wdd.info = &dw_wdt_pt_ident;
++
++		/*
++		 * Built without a pre-timeout governor, the first timeout's
++		 * interrupt would go nowhere and the reset that ends it
++		 * resets the SoC alone, nothing kept of why. The two-stage
++		 * mode starts here instead: the first expiry, as long after
++		 * the last feed as the reset came before, panics (logged,
++		 * kept by pstore, the board restarted the panic's way) and
++		 * the reset comes one more timeout later, for when no CPU
++		 * takes the interrupt. Userspace can still ask for a
++		 * pre-timeout of 0 to get the one-stage reset back.
++		 */
++		if (!IS_ENABLED(CONFIG_WATCHDOG_PRETIMEOUT_GOV))
++			dw_wdt_update_mode(dw_wdt, DW_WDT_RMOD_IRQ);
+ 	} else {
+ 		if (ret == -EPROBE_DEFER)
+ 			return ret;

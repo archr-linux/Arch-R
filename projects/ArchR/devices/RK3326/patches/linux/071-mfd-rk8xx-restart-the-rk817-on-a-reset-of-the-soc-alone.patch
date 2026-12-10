@@ -1,0 +1,199 @@
+From: Arch R <archr@arch-r.io>
+Subject: [PATCH] mfd: rk8xx: restart the RK817 on a reset of the SoC alone
+
+A reset of the SoC alone (the watchdog's) left the RK817 on, every rail
+where it was. On R36S clones whose SD card runs UHS at 1.8 V the card
+stayed in that signalling, the boot ROM (3.3 V) found no bootloader and
+the console stayed black until its battery ran down.
+
+Boards whose device tree gives the "pmic-reset" pin state (the SoC's
+reset output on the PMIC sleep pin, as the vendor trees and Rockchip's
+own kernel set up) and "sleep-gpios" (the same pin) now get the sleep
+pin's reset function, active low, once the pin reads high: the SoC's
+reset restarts the whole PMIC, ON_SOURCE says "SLEEP pin (restart)",
+and the console boots again by itself. Shutdown keeps it armed (a
+reboot that hangs still comes back), power-off lets the pin go first
+(off stays off), suspend lets the pin rest and resume arms it again.
+A panic restarts through that pin too (PSCI's SoC reset), not over I2C:
+with CPU0 stuck, the restart handler waited for good on the regmap lock
+of a task left on it, until the watchdog's second stage.
+
+---
+--- a/include/linux/mfd/rk808.h
++++ b/include/linux/mfd/rk808.h
+@@ -1349,6 +1349,8 @@
+ 	long				variant;
+ 	const struct regmap_config	*regmap_cfg;
+ 	const struct regmap_irq_chip	*regmap_irq_chip;
++	/* RK809/RK817: the SoC's own resets restart the PMIC (sleep pin) */
++	bool				sleep_pin_reset;
+ };
+ 
+ void rk8xx_shutdown(struct device *dev);
+--- a/drivers/mfd/rk8xx-core.c
++++ b/drivers/mfd/rk8xx-core.c
+@@ -10,10 +10,14 @@
+  * Author: Wadim Egorov <w.egorov@phytec.de>
+  */
+ 
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/interrupt.h>
+ #include <linux/mfd/rk808.h>
+ #include <linux/mfd/core.h>
+ #include <linux/module.h>
++#include <linux/panic.h>
++#include <linux/pinctrl/consumer.h>
+ #include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/reboot.h>
+@@ -623,6 +627,13 @@
+ 		break;
+ 	case RK809_ID:
+ 	case RK817_ID:
++		/*
++		 * Off is off: the sleep pin falls with the SoC's power and must
++		 * not count as a reset to restart from.
++		 */
++		if (rk808->sleep_pin_reset)
++			regmap_update_bits(rk808->regmap, RK817_SYS_CFG(3),
++					   RK817_SLPPIN_FUNC_MSK, SLPPIN_NULL_FUN);
+ 		reg = RK817_SYS_CFG(3);
+ 		bit = DEV_OFF;
+ 		break;
+@@ -650,6 +661,14 @@
+ 	switch (rk808->variant) {
+ 	case RK809_ID:
+ 	case RK817_ID:
++		/*
++		 * A panic may come from a CPU stuck with the regmap lock or
++		 * the I2C interrupt on another one, and wait here for good.
++		 * Armed, the SoC's own reset (the next handler) restarts the
++		 * PMIC as well, without the bus.
++		 */
++		if (rk808->sleep_pin_reset && panic_in_progress())
++			return NOTIFY_DONE;
+ 		reg = RK817_SYS_CFG(3);
+ 		bit = DEV_RST;
+ 		break;
+@@ -664,6 +683,69 @@
+ 	return NOTIFY_DONE;
+ }
+ 
++/*
++ * RK809/RK817: a reset of the SoC alone (its watchdog, a thermal cut-off)
++ * leaves the PMIC on and every rail where it was. An SD card switched to
++ * 1.8 V UHS signalling stays there, the boot ROM reads at 3.3 V and finds
++ * no bootloader, and the board stays black until its power goes.
++ *
++ * Boards that wire the SoC's reset output to the PMIC sleep pin can have
++ * the PMIC restart with the SoC instead, all rails power-cycled, the way
++ * Rockchip's own kernel sets them up. The device tree gives the pin state
++ * "pmic-reset" (the SoC pin muxed to that output: high while the SoC runs,
++ * low while it is held in reset) and "sleep-gpios", the same pin, so its
++ * level is read before anything is armed: a pin reading low there would
++ * restart the PMIC at once. Then the sleep pin takes the reset function,
++ * active low, restarting the whole device.
++ */
++static void rk817_sleep_pin_reset_arm(struct rk808 *rk808)
++{
++	struct device *dev = rk808->dev;
++	struct pinctrl_state *state;
++	struct gpio_desc *line;
++	struct pinctrl *pins;
++	int level, ret;
++
++	pins = devm_pinctrl_get(dev);
++	if (IS_ERR(pins))
++		return;
++	state = pinctrl_lookup_state(pins, "pmic-reset");
++	if (IS_ERR(state))
++		return;
++	line = gpiod_get(dev, "sleep", GPIOD_ASIS);
++	if (IS_ERR(line)) {
++		dev_warn(dev, "pmic-reset pin state without sleep-gpios, not armed\n");
++		return;
++	}
++
++	ret = pinctrl_select_state(pins, state);
++	if (ret) {
++		dev_warn(dev, "pmic-reset pin state not set (%d), not armed\n", ret);
++		goto out;
++	}
++	usleep_range(100, 200);
++	level = gpiod_get_raw_value_cansleep(line);
++	if (level != 1) {
++		dev_warn(dev, "sleep pin reads %d with the SoC running, not armed\n",
++			 level);
++		goto out;
++	}
++
++	ret = regmap_update_bits(rk808->regmap, RK817_SYS_CFG(3),
++				 RK817_RST_FUNC_MSK | RK817_SLPPOL_MSK |
++				 RK817_SLPPIN_FUNC_MSK,
++				 RK817_RST_FUNC_DEV | RK817_SLPPOL_L |
++				 SLPPIN_RST_FUN);
++	if (ret) {
++		dev_warn(dev, "sleep pin reset function not set (%d)\n", ret);
++		goto out;
++	}
++	rk808->sleep_pin_reset = true;
++	dev_info(dev, "a reset of the SoC restarts the PMIC too (sleep pin)\n");
++out:
++	gpiod_put(line);
++}
++
+ void rk8xx_shutdown(struct device *dev)
+ {
+ 	struct rk808 *rk808 = dev_get_drvdata(dev);
+@@ -678,6 +760,14 @@
+ 		break;
+ 	case RK809_ID:
+ 	case RK817_ID:
++		/*
++		 * Armed, the sleep pin keeps restarting the PMIC: a reboot
++		 * that hangs before the restart handler still comes back,
++		 * and the power-down function, active low too, would turn
++		 * the board off on a reset instead.
++		 */
++		if (rk808->sleep_pin_reset)
++			return;
+ 		ret = regmap_update_bits(rk808->regmap,
+ 					 RK817_SYS_CFG(3),
+ 					 RK817_SLPPIN_FUNC_MSK,
+@@ -802,6 +892,7 @@
+ 							    &rk808_restart, rk808);
+ 			if (ret)
+ 				dev_warn(dev, "failed to register rst handler, %d\n", ret);
++			rk817_sleep_pin_reset_arm(rk808);
+ 			break;
+ 		default:
+ 			dev_dbg(dev, "pmic controlled board reset not supported\n");
+@@ -827,10 +918,16 @@
+ 		break;
+ 	case RK809_ID:
+ 	case RK817_ID:
++		/*
++		 * Armed, the pin carries the SoC's reset output, not its
++		 * sleep signal: it does nothing while the system sleeps and
++		 * resume arms the reset function again.
++		 */
+ 		ret = regmap_update_bits(rk808->regmap,
+ 					 RK817_SYS_CFG(3),
+ 					 RK817_SLPPIN_FUNC_MSK,
+-					 SLPPIN_SLP_FUN);
++					 rk808->sleep_pin_reset ?
++					 SLPPIN_NULL_FUN : SLPPIN_SLP_FUN);
+ 		break;
+ 	default:
+ 		break;
+@@ -851,7 +948,8 @@
+ 		ret = regmap_update_bits(rk808->regmap,
+ 					 RK817_SYS_CFG(3),
+ 					 RK817_SLPPIN_FUNC_MSK,
+-					 SLPPIN_NULL_FUN);
++					 rk808->sleep_pin_reset ?
++					 SLPPIN_RST_FUN : SLPPIN_NULL_FUN);
+ 		break;
+ 	default:
+ 		break;

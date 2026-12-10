@@ -229,8 +229,17 @@
 		clock-output-names = "rk808-clkout1", "xin32k";
 		clock-names = "mclk";
 		clocks = <&cru SCLK_I2S1_OUT>;
-		pinctrl-names = "default";
+		pinctrl-names = "default", "pmic-reset";
 		pinctrl-0 = <&pmic_int>, <&i2s1_2ch_mclk>;
+		/*
+		 * The SoC's reset output (GPIO0_A4, function 2) drives the PMIC
+		 * sleep pin, as in the vendor trees ("pmic-reset"): a reset of the
+		 * SoC alone, its watchdog's, restarts the PMIC too, so a card in
+		 * 1.8 V UHS signalling is power-cycled and the boot ROM reads it.
+		 * The driver reads the pin (sleep-gpios) before arming it.
+		 */
+		pinctrl-1 = <&pmic_int>, <&i2s1_2ch_mclk>, <&soc_slppin_rst>;
+		sleep-gpios = <&gpio0 RK_PA4 GPIO_ACTIVE_HIGH>;
 		rockchip,system-power-controller;
 		wakeup-source;
 		#clock-cells = <1>;
@@ -546,7 +555,8 @@
 		};
 
 		soc_slppin_rst: soc_slppin_rst {
-			rockchip,pins = <0 RK_PA4 2 &pcfg_pull_none>;
+			/* the pull the pin has out of reset, so it reads low then */
+			rockchip,pins = <0 RK_PA4 2 &pcfg_pull_down>;
 		};
 
 		soc_slppin_slp: soc_slppin_slp {
