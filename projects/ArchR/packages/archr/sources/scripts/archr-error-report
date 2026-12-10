@@ -720,8 +720,9 @@ BOOTID="${DIR}/boot-id"
 # (hex) for this boot and, in .previous, the boot before. The chip keeps
 # both until the power goes, so the boot after a freeze tells how that
 # boot ended: the power key held long, a low battery, the chip
-# overheating, or nothing new at all (a reset of the SoC alone, the
-# watchdog or the reset button). Register bits from the RK817 datasheet
+# overheating, the SLEEP pin (the SoC's own reset, its watchdog, where
+# linux patch 071 arms it) or nothing new at all (a reset of the SoC
+# alone where it is not armed, or the reset button). Register bits from the RK817 datasheet
 # (rev 2.1, PMIC_ON_SOURCE 0xf5 and PMIC_OFF_SOURCE 0xf6).
 PMIC="${DIR}/pmic"
 
@@ -756,7 +757,7 @@ pmic_bits() {
 }
 pmic_on() {
   pmic_bits "$1" "power button pressed" "charger plugged in" "RTC alarm" \
-    "RESETB pin pulled low" "power button held long (restart)" "SLEEP pin (restart)" \
+    "RESETB pin pulled low" "power button held long (restart)" "SLEEP pin (restart: the SoC reset, its watchdog)" \
     "software restart" -
 }
 pmic_off() {

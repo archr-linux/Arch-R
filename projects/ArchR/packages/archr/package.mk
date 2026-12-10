@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="139"
+PKG_REV="140"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -359,6 +359,11 @@ EOF
   # feeds the SoC watchdog (enabled in the device tree, patch 047), which
   # resets a console whose PID 1 stops answering for 30 s; the next boot
   # reports that it ended without a shutdown (archr-error-report boot).
+  # On RK3326 the first expiry panics (linux patch 072: no pre-timeout
+  # governor is built, so systemd's RuntimeWatchdogPreSec cannot be used)
+  # and the SoC reset comes ~43 s after the last feed; either way the
+  # PMIC restarts with the SoC on the R36S family (linux patch 071), so a
+  # card in 1.8 V UHS signalling is power-cycled and the console boots.
   mkdir -p ${INSTALL}/usr/lib/systemd/system.conf.d
   printf '[Manager]\nRuntimeWatchdogSec=30s\nRebootWatchdogSec=2min\n' \
     >${INSTALL}/usr/lib/systemd/system.conf.d/60-archr-watchdog.conf
