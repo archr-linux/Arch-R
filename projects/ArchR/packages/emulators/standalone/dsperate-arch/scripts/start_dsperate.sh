@@ -128,6 +128,47 @@ if [ -n "${MAPPING}" ]; then
 ${SDL_GAMECONTROLLERCONFIG}}"
 fi
 
+# DSperate opens .nds and .zip, but not .7z: given one it read the archive
+# as a cartridge, stopped on a white screen and wrote a state named after a
+# gamecode of garbage ("__(_.auto.dss", issue #97). The .nds inside is
+# extracted once to NDS_CACHE, named after the archive, and that copy runs;
+# only the last game stays there. Its battery save stays beside the archive
+# (--saves), under the same name an extracted .nds would have.
+NDS_CACHE=/storage/.cache/archr-nds
+nds_from_7z() {
+  local list inner name source need free
+  case "${ROM,,}" in *.7z) ;; *) return 0 ;; esac
+  list=$(7z l -slt -- "${ROM}" 2>/dev/null) || return 0
+  list=$(sed -n '/^----------$/,$p' <<<"${list}")
+  inner=$(sed -n 's/^Path = //p' <<<"${list}" | grep -iE '\.(nds|dsi|srl)$' | head -n 1)
+  [ -n "${inner}" ] || return 0
+  name=${ROM##*/}
+  name=${name%.*}
+  case "${name,,}" in *.nds|*.dsi|*.srl) ;; *) name="${name}.${inner##*.}" ;; esac
+  source="${ROM}|$(stat -c '%s %Y' "${ROM}")"
+  if [ -f "${NDS_CACHE}/${name}" ] && [ "$(cat "${NDS_CACHE}/source" 2>/dev/null)" = "${source}" ]; then
+    ARGS+=(--saves "${ROM%/*}")
+    ROM="${NDS_CACHE}/${name}"
+    return 0
+  fi
+  rm -rf "${NDS_CACHE}"
+  mkdir -p "${NDS_CACHE}/x" || return 0
+  need=$(sed -n 's/^Size = //p' <<<"${list}" | awk '{s += $1} END {printf "%d", s / 1024 + 65536}')
+  free=$(df -Pk "${NDS_CACHE}" | awk 'NR == 2 {print $4}')
+  if [ "${free:-0}" -lt "${need}" ] ||
+     ! 7z x -y -o"${NDS_CACHE}/x" -- "${ROM}" >/dev/null 2>&1 ||
+     ! mv -f "${NDS_CACHE}/x/${inner}" "${NDS_CACHE}/${name}"; then
+    echo "start_dsperate: could not extract ${inner} from ${ROM}" >&2
+    rm -rf "${NDS_CACHE}"
+    return 0
+  fi
+  rm -rf "${NDS_CACHE}/x"
+  printf '%s\n' "${source}" >"${NDS_CACHE}/source"
+  ARGS+=(--saves "${ROM%/*}")
+  ROM="${NDS_CACHE}/${name}"
+}
+nds_from_7z
+
 export HOME=/storage
 cd "${CONF}" || exit 1
 ${EMUPERF} dsperate "${ARGS[@]}" "${ROM}"
