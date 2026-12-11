@@ -20,8 +20,11 @@
 # a full start (a partial charge) teaches nothing, but the power off still
 # sets the counter to 0: the pack is empty there, whatever it held.
 #
-# The state survives a reboot; a counter that moved while the console was
-# off (charged off, a pack swapped) ends the cycle. A counter that falls
+# The state survives a reboot. The kernel picks the counter again at every
+# boot from the rest voltage (issue #99), so a counter that moved across a
+# reboot says nothing alone: the cycle ends only when the console is on a
+# charger, or the rest voltage rose while off (charged off, a pack
+# swapped); otherwise the move is kept out of the counter's drop. A counter that falls
 # faster than the current explains was set from outside (the kernel pulls
 # a worn pack's counter down to its voltage near empty, patch 070): that
 # fall is no charge the pack gave, and stays out of the counter's drop.
@@ -38,8 +41,15 @@
 : "${ROUNDS:=0}"
 # Readings further apart than this (a suspend) do not add current.
 MAX_GAP=60
-# A counter that moved more than this across a reboot ends the cycle.
+# A counter that moved more than this across a reboot, or in one reading
+# beyond what the current explains, was set from outside.
 DRIFT=100000
+# A rest voltage this much higher at boot than at the last reading: the
+# pack was charged while off.
+MARGIN=50000
+# The pack's resistance for the rest voltage (uohm), as the rk817 driver's
+# "rests at" (3804220 uV at -217408 uA rests at 3843353 uV).
+RES=180000
 # A cycle shorter than this, or a capacity outside 1000 mAh - twice the
 # design, is not a measure.
 MIN_UAH=1000000
@@ -52,9 +62,16 @@ read_int() {
   [[ "${value}" =~ ^-?[0-9]+$ ]] && echo "${value}"
 }
 
+# The voltage the pack would rest at: the average under its current.
+rest_v() {
+  local v i
+  v=$(read_int voltage_avg) i=$(read_int current_avg)
+  [ -n "${v}" ] && [ -n "${i}" ] && echo $((v - i * RES / 1000000))
+}
+
 # key=value state; unknown keys are dropped.
 load() {
-  FCC="" ANCHOR="" USED=0 JUMPED=0 LAST="" BOOT="" HISTORY=""
+  FCC="" ANCHOR="" USED=0 JUMPED=0 LAST="" LASTV="" BOOT="" HISTORY=""
   [ -r "${STATE}" ] || return 0
   local key value
   while IFS='=' read -r key value; do
@@ -62,8 +79,9 @@ load() {
       fcc) [[ "${value}" =~ ^[0-9]+$ ]] && FCC=${value} ;;
       anchor) [[ "${value}" =~ ^[0-9]+$ ]] && ANCHOR=${value} ;;
       used) [[ "${value}" =~ ^-?[0-9]+$ ]] && USED=${value} ;;
-      jumped) [[ "${value}" =~ ^[0-9]+$ ]] && JUMPED=${value} ;;
+      jumped) [[ "${value}" =~ ^-?[0-9]+$ ]] && JUMPED=${value} ;;
       last) [[ "${value}" =~ ^[0-9]+$ ]] && LAST=${value} ;;
+      lastv) [[ "${value}" =~ ^[0-9]+$ ]] && LASTV=${value} ;;
       boot) BOOT=${value} ;;
       history) [[ "${value}" =~ ^[0-9\ ]*$ ]] && HISTORY=${value} ;;
     esac
@@ -72,8 +90,8 @@ load() {
 
 save() {
   mkdir -p "${STATE%/*}" || return 1
-  printf 'fcc=%s\nanchor=%s\nused=%s\njumped=%s\nlast=%s\nboot=%s\nhistory=%s\n' \
-    "${FCC}" "${ANCHOR}" "${USED}" "${JUMPED}" "${LAST}" "${BOOT}" "${HISTORY}" >"${STATE}.new" &&
+  printf 'fcc=%s\nanchor=%s\nused=%s\njumped=%s\nlast=%s\nlastv=%s\nboot=%s\nhistory=%s\n' \
+    "${FCC}" "${ANCHOR}" "${USED}" "${JUMPED}" "${LAST}" "${LASTV}" "${BOOT}" "${HISTORY}" >"${STATE}.new" &&
     mv -f "${STATE}.new" "${STATE}"
 }
 
@@ -92,18 +110,32 @@ apply() {
   fi
 }
 
-# A cycle carried across a reboot only when the counter did not move.
+# A cycle carried across a reboot: a counter that moved ends it only when
+# the pack was charged while off (on a charger now, or a rest voltage
+# higher than at the last reading); otherwise the kernel re-seeded it at
+# boot, and the move stays out of the counter's drop (issue #99).
 check_boot() {
-  local id now
+  local id now status v
   id=$(boot_id)
   if [ -z "${ANCHOR}" ] || [ -z "${BOOT}" ] || [ "${BOOT}" = "${id}" ]; then
     BOOT=${id}
     return 0
   fi
   now=$(read_int charge_now)
-  if [ -z "${now}" ] || [ -z "${LAST}" ] || [ $((now - LAST)) -gt "${DRIFT}" ] ||
-     [ $((LAST - now)) -gt "${DRIFT}" ]; then
-    say "the counter moved while off (${LAST:-?} -> ${now:-?} uAh): cycle dropped"
+  if [ -n "${now}" ] && [ -n "${LAST}" ] && [ $((now - LAST)) -le "${DRIFT}" ] &&
+     [ $((LAST - now)) -le "${DRIFT}" ]; then
+    BOOT=${id}
+    return 0
+  fi
+  status=$(cat "${BATTERY}/status" 2>/dev/null)
+  v=$(rest_v)
+  if [ -n "${now}" ] && [ -n "${LAST}" ] && [ -n "${LASTV}" ] && [ -n "${v}" ] &&
+     [ "${status}" = Discharging ] && [ $((v - LASTV)) -le "${MARGIN}" ]; then
+    JUMPED=$((JUMPED + LAST - now))
+    say "the counter was re-seeded at boot (${LAST} -> ${now} uAh, rest ${LASTV} -> ${v} uV): cycle kept, the move not counted"
+    LAST=${now}
+  else
+    say "the counter moved while off (${LAST:-?} -> ${now:-?} uAh, rest ${LASTV:-?} -> ${v:-?} uV, ${status:-?}): cycle dropped"
     ANCHOR="" USED=0 JUMPED=0
   fi
   BOOT=${id}
@@ -111,7 +143,7 @@ check_boot() {
 
 # One reading: a full counter starts a cycle, the current adds up.
 step() {
-  local status now full current fall
+  local status now full current fall v
   status=$(cat "${BATTERY}/status" 2>/dev/null)
   now=$(read_int charge_now)
   full=$(read_int charge_full)
@@ -126,6 +158,8 @@ step() {
     fi
   fi
   [ -n "${now}" ] && LAST=${now}
+  v=$(rest_v)
+  [ -n "${v}" ] && LASTV=${v}
   # Full: the counter at the full charge, on a charger.
   if [ "${status}" != Discharging ] && [ -n "${now}" ] && [ -n "${full}" ] &&
      [ "${now}" -ge $((full - full / 100)) ]; then
@@ -202,9 +236,9 @@ while :; do
   # The power off writes the state too: read it again before writing, and
   # keep what was added up here, and the last reading, while the cycle is
   # the same.
-  OLD_ANCHOR=${ANCHOR} OLD_USED=${USED} OLD_JUMPED=${JUMPED} OLD_LAST=${LAST}
+  OLD_ANCHOR=${ANCHOR} OLD_USED=${USED} OLD_JUMPED=${JUMPED} OLD_LAST=${LAST} OLD_LASTV=${LASTV}
   load
-  [ "${ANCHOR}" = "${OLD_ANCHOR}" ] && USED=${OLD_USED} JUMPED=${OLD_JUMPED} LAST=${OLD_LAST}
+  [ "${ANCHOR}" = "${OLD_ANCHOR}" ] && USED=${OLD_USED} JUMPED=${OLD_JUMPED} LAST=${OLD_LAST} LASTV=${OLD_LASTV}
   step
   # Every reading in memory, on the card once a minute and on a change
   # (the power off reads the card: it misses at most a minute of current).

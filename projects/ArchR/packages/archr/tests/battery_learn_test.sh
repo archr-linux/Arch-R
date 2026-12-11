@@ -39,6 +39,7 @@ gauge() {
   echo "$3" >"${BAT}/charge_full"
   echo "${4:-0}" >"${BAT}/current_avg"
   echo 3200000 >"${BAT}/charge_full_design"
+  if [ -n "${5:-}" ]; then echo "$5" >"${BAT}/voltage_avg"; else rm -f "${BAT}/voltage_avg"; fi
 }
 
 # The clock moves 10 seconds per wait, or what the jump file says once; the
@@ -100,6 +101,48 @@ run empty
 check "moved while off: capacity kept" "$(state fcc)" 2476450
 grep -q "cycle dropped" "${TMP}/log" || { echo "FAIL: no 'cycle dropped' in the log"; FAILED=1; }
 
+# 5b. Issue #99: the kernel re-seeds the counter at boot from the rest
+# voltage. No charger while off and the rest voltage did not rise: the
+# cycle goes on, and the counter's move is kept out of its drop.
+# Boot a: full, then 1 reading on battery at 3.85 V, -0.2 A (rests at
+# 3850000 + 200000 * 0.18 = 3886000). Boot b: the counter came back
+# 217000 higher, rest voltage the same.
+gauge Charging 2476450 2476450 0 4150000
+run
+gauge Discharging 2000000 2476450 -200000 3850000
+ROUNDS=2 run
+check "rest voltage saved" "$(state lastv)" 3886000
+echo "boot-c" >"${TMP}/boot_id"
+gauge Discharging 2217000 2476450 -200000 3850000
+run
+check "re-seeded at boot, voltage unchanged: cycle kept" "$(state anchor)" 2476450
+check "the move kept apart (negative)" "$(state jumped)" -217000
+gauge Discharging 300000 2476450 -200000 3400000
+run empty
+check "the cycle counts across the power off" "$(state history)" "2453000 2499900 2393450"
+grep -q "re-seeded" "${TMP}/log" || { echo "FAIL: no 're-seeded' in the log"; FAILED=1; }
+
+# 5c. The rest voltage rose more than 50 mV while off: charged off, dropped.
+gauge Charging 2476450 2476450 0 4150000
+run
+gauge Discharging 1500000 2476450 -200000 3700000
+ROUNDS=2 run
+echo "boot-d" >"${TMP}/boot_id"
+gauge Discharging 1900000 2476450 -200000 3800000
+run
+check "rest voltage rose while off: cycle dropped" "$(state anchor)" ""
+
+# 5d. On a charger at boot with a moved counter: dropped too.
+gauge Charging 2476450 2476450 0 4150000
+run
+gauge Discharging 1500000 2476450 -200000 3700000
+ROUNDS=2 run
+echo "boot-e" >"${TMP}/boot_id"
+gauge Charging 1700000 2476450 300000 3720000
+run
+check "charging at boot with a moved counter: cycle dropped" "$(state anchor)" ""
+rm -f "${BAT}/voltage_avg"
+
 # 6. A gap longer than a minute (a suspend) adds no current.
 gauge Charging 2476450 2476450 0
 run
@@ -120,7 +163,7 @@ echo 100000 >"${TMP}/next_now"
 ROUNDS=3 run
 check "set down kept apart" "$(state jumped)" 1098612
 run empty
-check "a counter set down is not given" "$(state history)" "2453000 2499900 1277838"
+check "a counter set down is not given" "$(state history)" "2499900 2393450 1277838"
 check "cycle closed, set down cleared" "$(state jumped)" 0
 
 # 8. A counter that cannot be set (the RK3562 kernel) or no counter at all
