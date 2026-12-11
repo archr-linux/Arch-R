@@ -1,0 +1,24 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 60d355c1b..ed976f355 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -400,13 +400,12 @@ endif()
+ # Cocoa (TextDrawerCocoa) and doesn't need it.
+ if(SDL_LIB_TARGET AND NOT USE_LIBNX AND NOT MACOSX)
+ 	find_package(SDL3_ttf QUIET)
+-	if(NOT SDL3_ttf_FOUND)
+-		if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (EXISTS "/usr/bin/apt" OR EXISTS "/usr/bin/apt-get" OR EXISTS "/etc/debian_version"))
+-			message(FATAL_ERROR "SDL3_ttf not found. Install dependencies with: sudo apt install libsdl3-ttf-dev")
+-		else()
+-			message(FATAL_ERROR "SDL3_ttf not found. Install SDL3_ttf development packages for your distribution and retry.")
+-		endif()
+-	endif()
++endif()
++# Arch R: no SDL3_ttf in the distribution yet. Without it the UI draws text
++# with the font atlas, as on the Switch, instead of stopping the build.
++if(SDL_LIB_TARGET AND NOT USE_LIBNX AND NOT MACOSX AND NOT SDL3_ttf_FOUND)
++	message(WARNING "SDL3_ttf not found - the UI falls back to the font atlas")
++elseif(SDL_LIB_TARGET AND NOT USE_LIBNX AND NOT MACOSX)
+ 	set(SDL_TTF_LIB_TARGET SDL3_ttf::SDL3_ttf)
+ 	message(STATUS "Using SDL3 and SDL3_ttf")
+ 	add_compile_definitions(USE_SDL3_TTF)

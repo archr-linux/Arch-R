@@ -1,0 +1,39 @@
+UI atlas: a missing ui_images/buttons.svg is not fatal
+
+Upstream d65f95fbfd197c7f66f3add74b23eaa1f9c44502 ("Split the buttons out
+from images.svg to buttons.svg", v1.20.4) made the UI atlas fail when
+buttons.svg can't be read. GenerateUIAtlas() then returns no texture and
+UIContext::BeginFrame() rebuilds the whole SVG atlas on every frame. With an
+assets folder from before v1.20.4 (ours lived in /storage/.config/ppsspp/assets
+and was never refreshed), God of War ran at 17-22% speed on the R36S under
+v1.20.4 and 41-43% under v2.0, against 97-102% with this patch or with
+current assets. Reported upstream: https://github.com/hrydgard/ppsspp/issues/23369
+
+diff --git a/UI/UIAtlas.cpp b/UI/UIAtlas.cpp
+index f0dc707cf..7c3f117f2 100644
+--- a/UI/UIAtlas.cpp
++++ b/UI/UIAtlas.cpp
+@@ -429,14 +429,21 @@ static bool GenerateUIAtlasImage(Atlas *atlas, float dpiScale, Image *dest, int
+ 	if (!RasterizeSVG("ui_images/images.svg", dpiScale, maxTextureSize, imageIDs, imageCount, &images)) {
+ 		return false;
+ 	}
++	// buttons.svg is not required: if it can't be read (for example an assets folder from before
++	// it was split out of images.svg), the images it would provide are looked up as PNGs below or
++	// left empty. Failing here made GenerateUIAtlas() return no texture, and UIContext::BeginFrame()
++	// then re-rasterized the whole atlas on every frame.
+ 	Path customButtons = GetSysDirectory(DIRECTORY_SYSTEM) / "buttons.svg";
+ 	if (File::Exists(customButtons)) {
+ 		if (!RasterizeSVG(customButtons.c_str(), dpiScale, maxTextureSize, imageIDs, imageCount, &images)) {
+-			return false;
++			WARN_LOG(Log::G3D, "Failed to load %s, using the built-in buttons", customButtons.c_str());
++			if (!RasterizeSVG("ui_images/buttons.svg", dpiScale, maxTextureSize, imageIDs, imageCount, &images)) {
++				ERROR_LOG(Log::G3D, "ui_images/buttons.svg is missing or broken - assets folder out of date?");
++			}
+ 		}
+ 	} else {
+ 		if (!RasterizeSVG("ui_images/buttons.svg", dpiScale, maxTextureSize, imageIDs, imageCount, &images)) {
+-			return false;
++			ERROR_LOG(Log::G3D, "ui_images/buttons.svg is missing or broken - assets folder out of date?");
+ 		}
+ 	}
+ 	Instant shadowStart = Instant::Now();

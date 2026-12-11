@@ -38,7 +38,7 @@ sed -e "s#^\. /etc/profile#. ${TMP}/profile#" \
     -e "s#/sys/module/panfrost#${TMP}/panfrost#g" \
     -e "s#/sys/module/mali_kbase#${TMP}/mali_kbase#g" \
     -e "s#/usr/share/vulkan/#${TMP}/vulkan/#g" \
-    -e "s#/usr/lib/libSDL2-2.0.so.0#${TMP}/libSDL2.so#g" \
+    -e "s#/usr/lib/libSDL3.so.0#${TMP}/libSDL2.so#g" \
     "${PKG}/scripts/start_ppsspp.sh" >"${TMP}/start.sh"
 bash -n "${TMP}/start.sh" || fail "start_ppsspp.sh syntax"
 INI="${TMP}/conf/PSP/SYSTEM/ppsspp.ini"
@@ -267,6 +267,29 @@ cp "${INI}" "${TMP}/ini.before"
 run "psp.npu_upscale=x2"
 expect "x2 forced" "exec x2:480x272 down" "$(tr '\n' ' ' <"${TMP}/npu.log" | sed 's/ $//')"
 cmp -s "${INI}" "${TMP}/ini.before" || fail "x2 forced: ppsspp.ini not put back"
+
+# Assets: the copy in the config folder follows the package. One from an
+# older PPSSPP (no buttons.svg, no stamp) is refreshed on the next start;
+# files the player added stay; an unchanged package copies nothing again.
+mkdir -p "${TMP}/src/assets/ui_images"
+echo new >"${TMP}/src/assets/ui_images/images.svg"
+echo buttons >"${TMP}/src/assets/ui_images/buttons.svg"
+echo v2-14 >"${TMP}/src/assets/.archr-assets-version"
+mkdir -p "${TMP}/conf/assets/ui_images"
+echo old >"${TMP}/conf/assets/ui_images/images.svg"
+echo mine >"${TMP}/conf/assets/player-file.txt"
+rm -f "${TMP}/conf/assets/.archr-assets-version"
+run
+expect "assets: buttons.svg brought in" "buttons" "$(cat "${TMP}/conf/assets/ui_images/buttons.svg" 2>/dev/null)"
+expect "assets: images.svg refreshed" "new" "$(cat "${TMP}/conf/assets/ui_images/images.svg")"
+expect "assets: stamp copied" "v2-14" "$(cat "${TMP}/conf/assets/.archr-assets-version" 2>/dev/null)"
+expect "assets: player's file kept" "mine" "$(cat "${TMP}/conf/assets/player-file.txt")"
+echo edited >"${TMP}/conf/assets/ui_images/images.svg"
+run
+expect "assets: same package, no copy" "edited" "$(cat "${TMP}/conf/assets/ui_images/images.svg")"
+echo v2-15 >"${TMP}/src/assets/.archr-assets-version"
+run
+expect "assets: new package, copied again" "new" "$(cat "${TMP}/conf/assets/ui_images/images.svg")"
 
 [ ${FAILED} -eq 0 ] && echo "ok   start_ppsspp.sh"
 exit ${FAILED}
