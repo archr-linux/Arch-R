@@ -17,22 +17,22 @@ CHEATS=/storage/roms/cheats/nds
 mkdir -p "${CONF}" /storage/roms/savestates/nds /storage/roms/screenshots "${CHEATS}"
 [ -f "${CONF}/dsperate.ini" ] || cp /usr/config/dsperate/dsperate.ini "${CONF}/"
 
-# The Action Replay database is looked for in ${CHEATS} (issue #94). A
-# config from before has [paths] cheats unset: it gains the path, and a
-# value the user put there is kept.
-cheats_path_default() {
+# Keys Arch R wants in the user's config. One from before that lacks a key
+# (or has it empty) gains it; a value the user put there is kept.
+# ini_key_default SECTION KEY VALUE
+ini_key_default() {
   local real
   real=$(realpath -e "${CONF}/dsperate.ini" 2>/dev/null) || return
-  # Exit 1: an active cheats line with a value is there, nothing to do.
-  awk -v want="cheats = ${CHEATS}/usrcheat.dat" '
+  # Exit 1: an active line with a value is there, nothing to do.
+  awk -v sect="$1" -v key="$2" -v want="$2 = $3" '
     { line[NR] = $0 }
     /^[ \t]*\[[^]]*\]/ {
       s = $0; sub(/^[ \t]*\[[ \t]*/, "", s); sub(/[ \t]*\].*/, "", s)
       if (inp) pend = NR
-      inp = (s == "paths"); if (inp) { paths = NR; pend = 0 }
+      inp = (s == sect); if (inp) { at = NR; pend = 0 }
       next
     }
-    inp && /^[ \t]*cheats[ \t]*=/ {
+    inp && $0 ~ "^[ \t]*" key "[ \t]*=" {
       v = $0; sub(/^[^=]*=[ \t]*/, "", v); sub(/[ \t]*$/, "", v)
       if (v != "") have = 1; else blank = NR
     }
@@ -40,16 +40,21 @@ cheats_path_default() {
       if (have) exit 1
       if (blank) line[blank] = want
       last = 0
-      if (!blank && paths) {
+      if (!blank && at) {
         last = pend ? pend - 1 : NR
-        while (last > paths && line[last] ~ /^[ \t]*$/) last--
+        while (last > at && line[last] ~ /^[ \t]*$/) last--
       }
       for (i = 1; i <= NR; i++) { print line[i]; if (i == last) print want }
-      if (!blank && !paths) { if (NR && line[NR] != "") print ""; print "[paths]"; print want }
+      if (!blank && !at) { if (NR && line[NR] != "") print ""; print "[" sect "]"; print want }
     }
   ' "${real}" >"${real}.tmp" && mv -f "${real}.tmp" "${real}" || rm -f "${real}.tmp"
 }
-cheats_path_default
+# The Action Replay database is looked for in ${CHEATS} (issue #94).
+ini_key_default paths cheats "${CHEATS}/usrcheat.dat"
+# Loading a save state keeps the layout set here instead of bringing back
+# the one the state was made in (DSperate issue #53, patch 002; the key
+# goes away with the patch once upstream has its own option).
+ini_key_default video state_layout false
 
 # BIOS and firmware dumps, under melonDS's names or DraStic's.
 ARGS=()
