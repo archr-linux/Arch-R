@@ -111,10 +111,17 @@ fi
 tocon "Re-sync locale data..."
 rsync -a --delete /usr/config/locale/* /storage/.config/locale/ >>/var/log/configure.log 2>&1
 
-### Handle assets folder for ppsspp v1.20+ upgrade
-if [ ! -d "/storage/.config/ppsspp/assets/ui_images" ]
+### PPSSPP assets: /usr/bin/assets points to /storage/.config/ppsspp/assets,
+### a copy that must follow the installed ppsspp-arch. A stale one made
+### v1.20.4 and v2.0 5x slower (no ui_images/buttons.svg: the UI atlas was
+### rebuilt every frame). Refreshed whenever the package's stamp changes;
+### start_ppsspp.sh does the same before each game.
+if [ -f /usr/config/ppsspp/assets/.archr-assets-version ] &&
+   ! cmp -s /usr/config/ppsspp/assets/.archr-assets-version /storage/.config/ppsspp/assets/.archr-assets-version
 then
-  rsync -a --delete /usr/config/ppsspp/assets/* /storage/.config/ppsspp/assets/
+  mkdir -p /storage/.config/ppsspp/assets
+  rsync -a --checksum --exclude .archr-assets-version /usr/config/ppsspp/assets/ /storage/.config/ppsspp/assets/ &&
+    cp -f /usr/config/ppsspp/assets/.archr-assets-version /storage/.config/ppsspp/assets/
 fi
 
 ### Fix Japanese language bug
