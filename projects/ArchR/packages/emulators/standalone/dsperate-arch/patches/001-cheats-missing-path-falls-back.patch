@@ -7,7 +7,7 @@ the config directory is still used.
 ---
 --- a/src/frontend/sdl/main.cpp
 +++ b/src/frontend/sdl/main.cpp
-@@ -1023,6 +1023,9 @@
+@@ -1037,6 +1037,9 @@ void Session::open(NDS& nds, const ds::sdl::Config& cfg, const std::string& rom,
        std::string joined = db + "/usrcheat.dat";
        if (FILE* f = std::fopen(joined.c_str(), "rb")) { std::fclose(f); db = joined; }
      }
