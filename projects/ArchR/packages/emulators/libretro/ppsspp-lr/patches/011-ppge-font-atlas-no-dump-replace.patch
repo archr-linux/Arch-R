@@ -1,0 +1,39 @@
+Upstream merged: https://github.com/hrydgard/ppsspp/commit/3dd012b813e3071ea10f02361a20b8e5ed283412
+https://github.com/hrydgard/ppsspp/pull/23330
+
+From 3dd012b813e3071ea10f02361a20b8e5ed283412 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Henrik=20Rydg=C3=A5rd?= <hrydgard@gmail.com>
+Date: Thu, 10 Dec 2026 10:38:31 +0100
+Subject: [PATCH] TexCache: Don't dump, replace or scale the PPGe font atlas at
+ its fake address
+
+- Fixes #23328
+
+The PPGe check still looked for the atlas in kernel memory, but it now lives at
+PPGE_ATLAS_FAKE_ADDRESS, so the atlas was dumped (as 03000000...png) and could be
+replaced by texture packs. It's our own data and may change, so packs must not rely on it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Jzax293CZXzsfyw2q3eFTb
+---
+ GPU/Common/TextureCacheCommon.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/GPU/Common/TextureCacheCommon.cpp b/GPU/Common/TextureCacheCommon.cpp
+index 63ea5e3d0..88e7ab6e0 100644
+--- a/GPU/Common/TextureCacheCommon.cpp
++++ b/GPU/Common/TextureCacheCommon.cpp
+@@ -3115,8 +3115,8 @@ bool TextureCacheCommon::PrepareBuildTexture(BuildTexturePlan &plan, TexCacheEnt
+ 	plan.w = gstate.getTextureWidth(0);
+ 	plan.h = gstate.getTextureHeight(0);
+ 
+-	// TODO: We should move the PPGE texture entirely out from the PSP's memory space, so we don't save it in every save state.
+-	const bool isPPGETexture = entry->addr >= PSP_GetKernelMemoryBase() && entry->addr < PSP_GetKernelMemoryEnd();
++	// The PPGe atlas is our own data and may change, so it must not be scaled, dumped or replaced.
++	const bool isPPGETexture = IsPPGEAtlasFakeAddress(entry->addr, nullptr);
+ 
+ 	// Don't scale the PPGe texture.
+ 	if (isPPGETexture) {
+-- 
+2.56.1
+
