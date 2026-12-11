@@ -1,0 +1,75 @@
+--- a/fMSX/MSX.c
++++ b/fMSX/MSX.c
+@@ -3276,6 +3276,16 @@
+   if(Size+(DataSize)>MaxSize) return(0); \
+   else Size+=(DataSize)
+ 
++/** Arch R: setup tag that ends a saved state **************/
++static const unsigned char StateTag[8] = { 'A','R','F','M','S','X','0','1' };
++static void StateConfig(int *Cfg)
++{
++  Cfg[0] = RAMPages;
++  Cfg[1] = VRAMPages;
++  Cfg[2] = Mode&(MSX_MODEL|MSX_NO_MEGARAM);
++  Cfg[3] = SCCIRAM? 1:0;
++}
++
+ /** SaveState() **********************************************/
+ /** Save emulation state to a memory buffer. Returns size   **/
+ /** on success, 0 on failure.                               **/
+@@ -3350,6 +3360,11 @@
+     SaveDATA(SCCIRAM,16*0x2000);
+   SaveSTRUCT(OPLL_NukeYKT);
+ 
++  /* Arch R: tag the state with the setup it was saved under */
++  if(Size+sizeof(StateTag)+sizeof(int)*4>MaxSize) return(0);
++  memcpy(Buf+Size,StateTag,sizeof(StateTag));Size+=sizeof(StateTag);
++  { int Cfg[4]; StateConfig(Cfg); memcpy(Buf+Size,Cfg,sizeof(Cfg));Size+=sizeof(Cfg); }
++
+   /* Return amount of data written */
+   return(Size);
+ }
+@@ -3363,6 +3378,43 @@
+   int State[256],J,I,K;
+   unsigned int Size;
+ 
++  /* Arch R: check the state before anything is overwritten. The state
++  ** carries no model or memory sizes, so one saved by another core or
++  ** under another model, RAM or VRAM size was read out of place: slot
++  ** numbers came out as garbage and LoadState() or the sound code then
++  ** crashed. States saved here end with a tag of their setup; one with
++  ** a tag of another setup is refused, one without a tag (older) is
++  ** taken only if its slot numbers are possible. */
++  {
++    unsigned int Off,End;
++    int Cfg[4],Saved[4];
++    Off = sizeof(CPU)+sizeof(PPI)+sizeof(VDP)+sizeof(VDPStatus)
++        + sizeof(Palette)+sizeof(PSG)+sizeof(OPLL)+sizeof(SCChip);
++    if(Off+sizeof(State)>MaxSize) return(0);
++    memcpy(State,Buf+Off,sizeof(State));
++    for(I=0;I<4;++I)
++      if(((unsigned int)State[16+I*5+1]>3)||((unsigned int)State[16+I*5+2]>3))
++        return(0);
++    End = Off+sizeof(State)+RAMPages*0x4000+VRAMPages*0x4000
++        + (!(Mode&MSX_NO_MEGARAM)&&SCCIRAM? 16*0x2000:0)
++        + sizeof(OPLL_NukeYKT);
++    if(End+sizeof(StateTag)+sizeof(Saved)>MaxSize) return(0);
++    if(!memcmp(Buf+End,StateTag,sizeof(StateTag)))
++    {
++      memcpy(Saved,Buf+End+sizeof(StateTag),sizeof(Saved));
++      StateConfig(Cfg);
++      if(memcmp(Saved,Cfg,sizeof(Cfg))) return(0);
++    }
++    else
++    {
++      /* Memory sizes are whole 8kB pages: a tag at another 8kB
++      ** step from here was written under another RAM/VRAM size */
++      for(Off=End&0x1FFF;Off+sizeof(StateTag)<=MaxSize;Off+=0x2000)
++        if((Off!=End)&&!memcmp(Buf+Off,StateTag,sizeof(StateTag)))
++          return(0);
++    }
++  }
++
+   /* No data read yet */
+   Size = 0;
+ 
