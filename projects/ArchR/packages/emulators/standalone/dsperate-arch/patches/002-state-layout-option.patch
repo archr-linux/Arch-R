@@ -1,0 +1,73 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] video.state_layout: loading a state can keep the configured layout
+
+TEMPORARY: carried until upstream has an option for this; drop it then
+(https://github.com/beebono/DSperate/issues/53). Arch R ships
+state_layout = false in its dsperate.ini, and start_dsperate.sh adds it to
+an older one; both go with this patch.
+
+A save state carries the layout it was made in (the VIEW chunk), and
+loading one (autoload at start, a slot from the menu or a hotkey) puts
+that layout back over the one the player set. [video] state_layout =
+false leaves the configured layout, main screen and PiP corner alone; the
+state loads as before otherwise, and states are still written with their
+layout. Default true: upstream's behaviour. Also in the Layout page of
+the pause menu.
+---
+--- a/configs/default.ini
++++ b/configs/default.ini
+@@ -112,6 +112,8 @@
+ # screen = top                  # top | bottom: the screen shown alone (single), large (pip) or dominant;
+                                 # with dual_window, the one on the upper panel
+ # pip_corner = br               # tl | tr | bl | br: where the pip inset sits
++# state_layout = true           # loading a save state brings back the layout, screen and pip corner it
++                                # was saved with; false keeps the ones set here (the state still carries them)
+ # pip_scale = 0.33              # inset size relative to the large screen
+ # pip_alpha = 1.0               # inset opacity at rest, 0..1
+ # pip_touch_hold = 60           # frames the inset stays opaque after the bottom screen was touched; 0 = never fades
+--- a/src/frontend/sdl/config.cpp
++++ b/src/frontend/sdl/config.cpp
+@@ -282,6 +282,8 @@ R"(# DSperate settings. Command-line flags override this file. Two files next
+ # screen = top                  # top | bottom: the screen shown alone (single), large (pip) or dominant;
+                                 # with dual_window, the one on the upper panel
+ # pip_corner = br               # tl | tr | bl | br: where the pip inset sits
++# state_layout = true           # loading a save state brings back the layout, screen and pip corner it
++                                # was saved with; false keeps the ones set here (the state still carries them)
+ # pip_scale = 0.33              # inset size relative to the large screen
+ # pip_alpha = 1.0               # inset opacity at rest, 0..1
+ # pip_touch_hold = 60           # frames the inset stays opaque after the bottom screen was touched; 0 = never fades
+--- a/src/frontend/sdl/main.cpp
++++ b/src/frontend/sdl/main.cpp
+@@ -3080,8 +3080,9 @@ sdl_ready:
+       if (load_state) { start_failed(rom_path, tr("STATE NOT LOADED")); return quit_early(1); }
+     } else {
+       if (!load_state) std::fprintf(stderr, "state: autoloaded %s\n", start_state);
+-      // The state's view replaces the config's, dual-window aside.
+-      if (got_layout && !dual_window) { display.set_layout(layout); apply_visibility(); }
++      // The state's view replaces the config's, dual-window aside, unless
++      // video.state_layout is off.
++      if (got_layout && !dual_window && cfg.flag("video.state_layout", true)) { display.set_layout(layout); apply_visibility(); }
+       // A log made from this state starts at its frame; one from boot winds forward to it.
+       if (log.reading() && !log.wind_to(nds.frame_count))
+         std::fprintf(stderr, "replay: the log starts at frame %u, after this state's %llu; it will not line up\n", log.start(), static_cast<unsigned long long>(nds.frame_count));
+@@ -3589,7 +3590,8 @@ sdl_ready:
+   };
+   Disp::Layout loaded_layout = layout; bool got_layout = false;   // from `layout`: a state carries no pip_alpha, the config's stays
+   auto apply_loaded_layout = [&] {
+-    if (!got_layout || dual_window) return;
++    // video.state_layout off: the state is loaded, the layout set in the config stays.
++    if (!got_layout || dual_window || !cfg.flag("video.state_layout", true)) return;
+     loaded_layout.gap = display.current_layout().gap; loaded_layout.gap_auto = display.current_layout().gap_auto;   // not in a state either, and the menu may have moved it since
+     display.set_layout(loaded_layout);
+     apply_visibility();
+--- a/src/frontend/sdl/settings.cpp
++++ b/src/frontend/sdl/settings.cpp
+@@ -235,6 +235,8 @@ const Setting kLayoutSettings[] = {
+           N_("THE SMALLEST SECONDARY AUTO WILL ACCEPT")),
+   boolean("video.small_screen_fx", N_("SMALL SCREEN FX"), "true", FlagDeferred, Dep::SmallScreen,
+           N_("VISUAL FX ON THE SMALLER SCREEN TOO. OFF SHOWS IT PLAIN: NO GRID, SEAMS, BILINEAR OR CHUNKY")),
++  boolean("video.state_layout", N_("LAYOUT FROM STATES"), "true", FlagLive, Dep::OneWindow,
++          N_("LOADING A STATE BRINGS BACK THE LAYOUT IT WAS SAVED WITH. OFF KEEPS THE ONE SET HERE")),
+   check("video.layout_cycle.vertical", N_("CYCLE VERTICAL"), "true", FlagLive, Dep::OneWindow,
+         N_("THE LAYOUT HOTKEYS STEP THROUGH THE TICKED LAYOUTS")),
+   check("video.layout_cycle.horizontal", N_("CYCLE HORIZONTAL"), "true", FlagLive, Dep::OneWindow,

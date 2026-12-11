@@ -3,7 +3,7 @@
 
 PKG_NAME="dsperate-arch"
 PKG_VERSION="61539c5d92c60f3eafb30bf36d1a8e9927fddba4" # v4.4.2
-PKG_REV="2"
+PKG_REV="3"
 PKG_LICENSE="GPLv3"
 PKG_SITE="https://github.com/beebono/DSperate"
 PKG_URL="${PKG_SITE}.git"
