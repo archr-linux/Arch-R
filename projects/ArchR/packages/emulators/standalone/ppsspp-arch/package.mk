@@ -4,16 +4,23 @@
 
 PKG_NAME="ppsspp-arch"
 PKG_REPLACES="ppsspp-sa"
-PKG_REV="13"
+PKG_REV="14"
 PKG_SITE="https://github.com/hrydgard/ppsspp"
 PKG_URL="${PKG_SITE}.git"
-# v1.20.2: v1.20.4 runs the emulation thread about 5x slower on the RK3326
-# (God of War title menu 19.8% speed against 100.1%, same config, OpenGL
-# and Vulkan alike). Back to v1.20.2 until that is found upstream.
-PKG_VERSION="afbc66a318b86432642b532c575241f3716642ef" # v1.20.2
+# v2.0 (SDL3). The slowdown that sent us back to v1.20.2 was not in the
+# code: PPSSPP ran with the assets copied to /storage/.config/ppsspp on the
+# first start, never refreshed, and since v1.20.4 a missing
+# ui_images/buttons.svg rebuilds the UI atlas every frame (God of War on
+# the R36S: 17-22% speed on v1.20.4, 41-43% on v2.0, 100-103% with current
+# assets, v1.20.2 at 98-100%). start_ppsspp.sh now refreshes that copy when
+# the package's assets change (.archr-assets-version) and patch 008 makes a
+# missing buttons.svg harmless.
+PKG_VERSION="30ac244e064748164c2ea4a135a597761aa1ab63" # v2.0
 CHEAT_DB_VERSION="7c9fe1ae71155626cea767aed53f968de9f4051f" # Update cheat.db (17/01/2026)
 PKG_LICENSE="GPLv2"
-PKG_DEPENDS_TARGET="toolchain libzip SDL2 zlib zip"
+PKG_DEPENDS_TARGET="toolchain libzip SDL3 zlib zip"
+# PPSSPP 2.0 links libSDL3: consoles updated with pacman get it too.
+PKG_PACMAN_DEPENDS="SDL3"
 PKG_LONGDESC="PPSSPPDL"
 GET_HANDLER_SUPPORT="git"
 
@@ -103,6 +110,9 @@ makeinstall_target() {
   fi
   rm ${INSTALL}/usr/config/ppsspp/assets/gamecontrollerdb.txt
   ln -sf NotoSansJP-Regular.ttf ${INSTALL}/usr/config/ppsspp/assets/Roboto-Condensed.ttf
+  # start_ppsspp.sh and post-update copy the assets to /storage again when
+  # this changes (a stale copy made PPSSPP 5x slower, see PKG_VERSION).
+  echo "${PKG_VERSION}-${PKG_REV}" >${INSTALL}/usr/config/ppsspp/assets/.archr-assets-version
   curl -Lo ${INSTALL}/usr/config/ppsspp/PSP/Cheats/cheat.db https://raw.githubusercontent.com/Saramagrean/CWCheat-Database-Plus-/${CHEAT_DB_VERSION}/cheat.db
 }
 

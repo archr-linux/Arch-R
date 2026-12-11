@@ -15,6 +15,20 @@ then
   cp -rf ${SOURCE_DIR} ${CONF_DIR}
 fi
 
+# PPSSPP reads its assets from ${CONF_DIR}/assets (/usr/bin/assets points
+# there), copied above on the first start only. A newer PPSSPP with older
+# assets can be far slower: since v1.20.4 a missing ui_images/buttons.svg
+# rebuilt the UI atlas on every frame (God of War on the R36S at 17-22%
+# speed instead of 100%). The copy follows the package: refreshed whenever
+# its .archr-assets-version changes; files the player added stay.
+ASSETS_STAMP=".archr-assets-version"
+if [ -f "${SOURCE_DIR}/assets/${ASSETS_STAMP}" ] &&
+   ! cmp -s "${SOURCE_DIR}/assets/${ASSETS_STAMP}" "${CONF_DIR}/assets/${ASSETS_STAMP}"; then
+  mkdir -p "${CONF_DIR}/assets"
+  rsync -a --checksum --exclude "${ASSETS_STAMP}" "${SOURCE_DIR}/assets/" "${CONF_DIR}/assets/" &&
+    cp -f "${SOURCE_DIR}/assets/${ASSETS_STAMP}" "${CONF_DIR}/assets/${ASSETS_STAMP}"
+fi
+
 # Check if savestate dir exists
 if [ ! -d "/storage/roms/savestates/psp/ppsspp-sa" ]; then
   mkdir -p "/storage/roms/savestates/psp/ppsspp-sa"
@@ -113,10 +127,10 @@ fi
   #PanVK while panfrost drives it, or the libmali-next ICD (with the WSI
   #layer) while mali_kbase does; an older libmali has none, and a Vulkan
   #backend, set here or in PPSSPP, would not start. The SDL the system
-  #loads must have Vulkan too: an SDL2 from before the Vulkan update has
-  #none, and PPSSPP then aborts ("Vulkan support is either not configured
-  #in SDL") instead of opening the game.
-	SDL_LIB=/usr/lib/libSDL2-2.0.so.0
+  #loads must have Vulkan too: an SDL without it makes PPSSPP abort
+  #("Vulkan support is either not configured in SDL") instead of opening
+  #the game. PPSSPP 2.0 runs on SDL3.
+	SDL_LIB=/usr/lib/libSDL3.so.0
 	sdl_vulkan() { grep -q VK_KHR_wayland_surface "$(readlink -f "${SDL_LIB}")" 2>/dev/null; }
 	gpu_vulkan() {
 		[ -d /sys/module/panfrost ] && return 0
