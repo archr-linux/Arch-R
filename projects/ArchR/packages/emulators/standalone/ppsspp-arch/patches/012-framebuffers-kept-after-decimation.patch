@@ -1,0 +1,112 @@
+Upstream merged: https://github.com/hrydgard/ppsspp/commit/087badec94fcc90edd196991a2b10beda7fe62b2
+https://github.com/hrydgard/ppsspp/pull/23361
+
+From 087badec94fcc90edd196991a2b10beda7fe62b2 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Henrik=20Rydg=C3=A5rd?= <hrydgard@gmail.com>
+Date: Fri, 11 Dec 2026 11:19:10 +0100
+Subject: [PATCH] Framebuffers: Keep ones that are recreated soon after
+ decimation for longer
+
+A framebuffer unused for more than 5 frames is destroyed. Silent Hill: Shattered Memories draws a
+1024x64 one about every eight frames, so it was destroyed and created again each time. Now a
+framebuffer created at the address, stride and format of one decimated in the last 60 frames is kept
+until it has been unused for 60 frames.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Jzax2ACbPTWvauFr25Zszw
+---
+ GPU/Common/FramebufferManagerCommon.cpp | 16 +++++++++++++++-
+ GPU/Common/FramebufferManagerCommon.h   | 14 ++++++++++++++
+ 2 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/GPU/Common/FramebufferManagerCommon.cpp b/GPU/Common/FramebufferManagerCommon.cpp
+index 3e3f446fd..05e257208 100644
+--- a/GPU/Common/FramebufferManagerCommon.cpp
++++ b/GPU/Common/FramebufferManagerCommon.cpp
+@@ -617,6 +617,13 @@ VirtualFramebuffer *FramebufferManagerCommon::DoSetRenderFrameBuffer(Framebuffer
+ 		vfb->lastFrameNewSize = gpuStats.totals.numFlips;
+ 		vfb->fb_format = params.fb_format;
+ 		vfb->usageFlags = FB_USAGE_RENDER_COLOR;
++		for (auto it = recentlyDecimated_.begin(); it != recentlyDecimated_.end(); ++it) {
++			if (it->fb_address == vfb->fb_address && it->fb_stride == vfb->fb_stride && it->fb_format == vfb->fb_format) {
++				vfb->periodic = true;
++				recentlyDecimated_.erase(it);
++				break;
++			}
++		}
+ 
+ 		u32 colorByteSize = vfb->BufferByteSize(RASTER_COLOR);
+ 		if (Memory::IsVRAMAddress(params.fb_address) && params.fb_address + colorByteSize > framebufColorRangeEnd_) {
+@@ -2054,6 +2061,11 @@ void FramebufferManagerCommon::DecimateFBOs() {
+ 
+ 	const bool persistentFramebuffers = PSP_CoreParameter().compat.flags().PersistentFramebuffers;
+ 
++	const int frame = gpuStats.totals.numFlips;
++	recentlyDecimated_.erase(std::remove_if(recentlyDecimated_.begin(), recentlyDecimated_.end(), [frame](const DecimatedFramebuffer &d) {
++		return frame - d.frame > FBO_PERIODIC_AGE;
++	}), recentlyDecimated_.end());
++
+ 	for (size_t i = 0; i < vfbs_.size(); ++i) {
+ 		VirtualFramebuffer *vfb = vfbs_[i];
+ 		int age = frameLastFramebufUsed_ - std::max(vfb->last_frame_render, vfb->last_frame_used);
+@@ -2067,8 +2079,9 @@ void FramebufferManagerCommon::DecimateFBOs() {
+ 		UpdateFramebufUsage(vfb);
+ 
+ 		if (vfb != displayFramebuf_ && vfb != prevDisplayFramebuf_ && vfb != prevPrevDisplayFramebuf_) {
+-			if (age > FBO_OLD_AGE && !persistentFramebuffers) {
++			if (age > (vfb->periodic ? FBO_PERIODIC_AGE : FBO_OLD_AGE) && !persistentFramebuffers) {
+ 				INFO_LOG(Log::FrameBuf, "Decimating FBO for %08x (%ix%i %s), age %i", vfb->fb_address, vfb->width, vfb->height, GeBufferFormatToString(vfb->fb_format), age);
++				recentlyDecimated_.push_back(DecimatedFramebuffer{ vfb->fb_address, vfb->fb_stride, vfb->fb_format, frame });
+ 				DestroyFramebuf(vfb);
+ 				vfbs_.erase(vfbs_.begin() + i--);
+ 			}
+@@ -3335,6 +3348,7 @@ void FramebufferManagerCommon::DestroyAllFBOs() {
+ 		DestroyFramebuf(vfb);
+ 	}
+ 	vfbs_.clear();
++	recentlyDecimated_.clear();
+ 
+ 	for (VirtualFramebuffer *vfb : bvfbs_) {
+ 		DestroyFramebuf(vfb);
+diff --git a/GPU/Common/FramebufferManagerCommon.h b/GPU/Common/FramebufferManagerCommon.h
+index c1a202442..2d1f4fc3c 100644
+--- a/GPU/Common/FramebufferManagerCommon.h
++++ b/GPU/Common/FramebufferManagerCommon.h
+@@ -136,6 +136,9 @@ struct VirtualFramebuffer {
+ 	// it holds until the next render to the buffer.
+ 	bool readbackShadowValid;
+ 
++	// Recreated soon after being decimated, so it's kept for FBO_PERIODIC_AGE frames rather than FBO_OLD_AGE.
++	bool periodic;
++
+ 	// TODO: Fold into usageFlags?
+ 	bool dirtyAfterDisplay;
+ 	bool reallyDirtyAfterDisplay;  // takes frame skipping into account
+@@ -705,6 +708,16 @@ class FramebufferManagerCommon {
+ 
+ 	VirtualFramebuffer *currentRenderVfb_ = nullptr;
+ 
++	// Framebuffers decimated in the last FBO_PERIODIC_AGE frames. One created again in their place is drawn
++	// periodically, and kept for longer (Silent Hill: Shattered Memories draws a 1024x64 one every eight frames).
++	struct DecimatedFramebuffer {
++		u32 fb_address;
++		u16 fb_stride;
++		GEBufferFormat fb_format;
++		int frame;
++	};
++	std::vector<DecimatedFramebuffer> recentlyDecimated_;
++
+ 	Draw::Framebuffer *currentFramebufferCopy_ = nullptr;
+ 	// What's been drawn over the render target since currentFramebufferCopy_ was taken, in its pixels.
+ 	DrawnBounds drawnSinceSelfTextureCopy_{};
+@@ -760,6 +773,7 @@ class FramebufferManagerCommon {
+ 	// Aggressively delete unused FBOs to save gpu memory.
+ 	enum {
+ 		FBO_OLD_AGE = 5,
++		FBO_PERIODIC_AGE = 60,
+ 		FBO_OLD_USAGE_FLAG = 15,
+ 	};
+ 
+-- 
+2.56.1
+
