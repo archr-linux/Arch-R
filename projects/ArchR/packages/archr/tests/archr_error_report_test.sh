@@ -790,4 +790,42 @@ grep -v blackbox "${TMP}/journal" >"${TMP}/journal.plain" && mv "${TMP}/journal.
 report launcher 137
 check "black box: not in the signature (same crash without it: one report)" "$(count "${Q}")" "1"
 
+
+# --- Spotify (Arch Player): the Soloist key and the Web API tokens never leave ---
+rm -f "${Q:?}"/*.txt "${R:?}/storage/.cache/error-reports/seen" "${R:?}/storage/.cache/error-reports/today"
+SP="${R}/storage/.config/arch-player/spotify"
+mkdir -p "${SP}/data"
+SKEY=f00dfacecafe0123456789abcdef4242
+SACC=BQDx9f3Kq2Lm7Np0Rs4Tv8Wy1Za5Bc6De-Fg_Hi
+SREF=AQCw2e4r6t8y0u1i3o5p7a9s-d_fGhJkLzXcVbNm
+SBEARER=eyJfakeBearerFromSomewhereElse_0123456789
+printf '%s\n' "${SKEY}" >"${SP}/data/soloist.api_key"
+printf '{"access":"%s","refresh":"%s","expires_at":1,"first_login":1}\n' "${SACC}" "${SREF}" >"${SP}/webapi.json"
+game 139 "soloist: blob ${SKEY} rejected\nwebapi: got ${SREF} and ${SACC}\nAuthorization: Bearer ${SBEARER}\nSegmentation fault at 0x7f00beef\n" "Spotify Crash (USA).z64"
+F=$(find "${Q}" -name '*.txt' | head -n 1)
+check "spotify: a report was queued" "$(count "${Q}")" "1"
+check "spotify: no key, no token, no bearer" "$(grep -oF -e "${SKEY}" -e "${SACC}" -e "${SREF}" -e "${SBEARER}" "${F}" | sort -u | tr '\n' ' ')" ""
+check "spotify: secrets marked" "$(grep -c '<secret>' "${F}")" "2"
+# Soloist 2.0 keeps its key in data/credentials/api_key.
+rm -f "${Q:?}"/*.txt "${R:?}/storage/.cache/error-reports/seen" "${R:?}/storage/.cache/error-reports/today" "${SP:?}/data/soloist.api_key"
+SKEY2=0ddba11c0ffee0123456789abcdef77
+mkdir -p "${SP}/data/credentials"
+printf '%s\n' "${SKEY2}" >"${SP}/data/credentials/api_key"
+game 139 "soloist: blob ${SKEY2} rejected\nSegmentation fault at 0x7f00beef\n" "Spotify Crash (USA).z64"
+F=$(find "${Q}" -name '*.txt' | head -n 1)
+check "spotify: the Soloist 2.0 key file is scrubbed too" "$(grep -cF "${SKEY2}" "${F}")" "0"
+# Files under the Spotify folder are never attached, not even through a
+# port folder that points there.
+rm -f "${Q:?}"/*.txt "${R:?}/storage/.cache/error-reports/seen" "${R:?}/storage/.cache/error-reports/today"
+printf 'soloist log marker-7d1e\n' >"${SP}/data/soloist.log"
+mkdir -p "${R}/storage/roms/ports"
+ln -sfn "${SP}" "${R}/storage/roms/ports/spot"
+printf '#!/bin/bash\nGAMEDIR="/storage/roms/ports/spot"\nexit 1\n' >"${R}/storage/roms/ports/Spot.sh"
+printf 'old\n' >"${R}/var/log/exec.log"
+OFF=$(stat -c %s "${R}/var/log/exec.log")
+printf 'Segmentation fault\n' >>"${R}/var/log/exec.log"
+report port 139 5 "${OFF}" /storage/roms/ports/Spot.sh --
+check "spotify: no file of its folder in a port report" "$(cat "${Q}"/*.txt 2>/dev/null | grep -c 'marker-7d1e')" "0"
+rm -rf "${SP:?}" "${R:?}/storage/roms/ports/spot" "${R:?}/storage/roms/ports/Spot.sh"
+
 exit ${FAILED}
