@@ -20,11 +20,12 @@
 ################################################################################
 
 PKG_NAME="ppsspp-lr"
-# v1.20.2: v1.20.4 runs the emulation thread about 5x slower on the RK3326
-# (God of War title menu 19.8% speed against 100.1%, same config, OpenGL
-# and Vulkan alike). Back to v1.20.2 until that is found upstream.
-PKG_VERSION="afbc66a318b86432642b532c575241f3716642ef" # v1.20.2
-PKG_REV="3"
+# v2.0. The 5x slowdown that sent both PPSSPP packages back to v1.20.2 was
+# the standalone's stale assets folder (no ui_images/buttons.svg, see
+# ppsspp-arch); the core draws no PPSSPP UI and never had that problem.
+# Not benchmarked as a core on v2.0 (IR-only JIT) yet.
+PKG_VERSION="30ac244e064748164c2ea4a135a597761aa1ab63" # v2.0
+PKG_REV="4"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://github.com/hrydgard/ppsspp"
 PKG_URL="https://github.com/hrydgard/ppsspp.git"
@@ -95,11 +96,8 @@ pre_configure_target() {
 }
 
 pre_make_target() {
-  # This script should work on any board that has issues with system ffmpeg in ppsspp
-  if [ "${TARGET_ARCH}" = "aarch64" ]; then
-    sed -i "s|aarch64-linux-gnu-|${TARGET_PREFIX}|g" ${PKG_BUILD}/ffmpeg/linux_arm64.sh
-    (cd ${PKG_BUILD}/ffmpeg && ./linux_arm64.sh)
-  fi
+  # Since v2.0 FFmpeg is built by CMake from ext/ffmpeg, with the same
+  # flags as the rest (004/005), not by ffmpeg/linux_arm64.sh.
 
   # fix cross compiling
   find ${PKG_BUILD} -name flags.make -exec sed -i "s:isystem :I:g" \{} \;
