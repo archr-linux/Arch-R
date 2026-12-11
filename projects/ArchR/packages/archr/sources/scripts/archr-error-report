@@ -31,8 +31,9 @@
 # error lines with the numbers taken out) is sent once; a repeat only counts
 # up in "seen". At most 10 reports a day, 20 waiting. Reports are filtered by
 # archr-report --sanitize, then lose addresses (IPv4, IPv6, MAC), Wi-Fi
-# names and the user's account names. The game's name stays: games are
-# public. Files: /storage/.cache/error-reports/{queue,sent}/<date>_<time>.txt,
+# names, the user's account names and Arch Player's Spotify key and
+# tokens. The game's name stays: games are public. Files:
+# /storage/.cache/error-reports/{queue,sent}/<date>_<time>.txt,
 # the last 20 sent are kept for the launcher's viewer. Each report says
 # which console sent it (archr-console-id, "console:" under "when:"), and
 # goes out as <date>_<time>_<console id>_<4 random hex>.txt (without the id
@@ -167,17 +168,37 @@ personal() {
     echo "${name}"
   done
 }
-# archr-report's filter, then addresses and the names above.
+# Secrets the user keeps on the console that a log line could quote
+# without a word archr-report's filter knows (key, token...): Arch Player's
+# Spotify Soloist key and its Web API tokens, one per line. Only the
+# values are read; nothing under that folder is ever attached.
+secrets() {
+  local sp="${ROOT}/storage/.config/arch-player/spotify"
+  # Soloist 2.0 keeps it in credentials/api_key; older builds in soloist.api_key.
+  grep -aohE '[A-Za-z0-9_-]{8,}' "${sp}/data/credentials/api_key" "${sp}/data/soloist.api_key" 2>/dev/null
+  jq -r '.access // empty, .refresh // empty' "${sp}/webapi.json" 2>/dev/null
+}
+# archr-report's filter, then addresses, the names above and the secrets.
 scrub() {
-  local names
+  local names secret
   names=$(personal | awk 'length($0) >= 3' | sort -u)
-  archr-report --sanitize | NAMES="${names}" LC_ALL=C gawk '
+  secret=$(secrets | awk 'length($0) >= 8' | sort -u)
+  archr-report --sanitize | NAMES="${names}" SECRETS="${secret}" LC_ALL=C gawk '
     BEGIN {
       IGNORECASE = 1
       n = split(ENVIRON["NAMES"], name, "\n")
+      m = split(ENVIRON["SECRETS"], secret, "\n")
     }
     {
       line = $0
+      for (i = 1; i <= m; i++) {
+        out = ""
+        while ((at = index(line, secret[i])) > 0) {
+          out = out substr(line, 1, at - 1) "<secret>"
+          line = substr(line, at + length(secret[i]))
+        }
+        line = out line
+      }
       for (i = 1; i <= n; i++) {
         out = ""
         while ((at = index(tolower(line), tolower(name[i]))) > 0) {
