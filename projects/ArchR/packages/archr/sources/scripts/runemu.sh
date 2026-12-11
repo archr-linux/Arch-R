@@ -498,6 +498,17 @@ function port_programs() {
                 -o -name '*.elf' -o -name '*.x86' -o -name '*.x86_64' \) -size +0 -print0 2>/dev/null
 }
 
+### Tells the Arch Player daemon a game started: it pauses Spotify unless
+### the player chose "Continuar tocando nos jogos" (Options › Spotify).
+### No player installed, or a daemon that does not answer, costs nothing:
+### at most 1 s, and runemu never waits on it.
+function player_game_started() {
+  command -v archr-playerd >/dev/null 2>&1 || return 0
+  XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/var/run/0-runtime-dir}" \
+    timeout 1 archr-playerd send '{"id":1,"cmd":"game_started"}' >/dev/null 2>&1
+  return 0
+}
+
 # /opt/system/Tools (dArkOS) is /run/archr/tools: one link per entry of
 # /roms/tools, except PortMaster, which is always Arch R's. A card from
 # dArkOS keeps its own PortMaster in /roms/tools, and every port's header
@@ -1376,6 +1387,7 @@ RUN_START=${SECONDS}
 ### (archr-memory-guard), in this scope. Both end with the game below.
 archr-game-services pause >/dev/null 2>&1 &
 GAME_SERVICES=$!
+player_game_started &
 MEMORY_GUARD=""
 if [ "$(get_setting game.memory_guard)" != 0 ]; then
   archr-memory-guard $$ "${ROMNAME##*/}" >/dev/null 2>&1 &
