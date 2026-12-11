@@ -25,7 +25,7 @@ PKG_NAME="ppsspp-lr"
 # ppsspp-arch); the core draws no PPSSPP UI and never had that problem.
 # Not benchmarked as a core on v2.0 (IR-only JIT) yet.
 PKG_VERSION="30ac244e064748164c2ea4a135a597761aa1ab63" # v2.0
-PKG_REV="4"
+PKG_REV="5"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://github.com/hrydgard/ppsspp"
 PKG_URL="https://github.com/hrydgard/ppsspp.git"
