@@ -75,6 +75,14 @@ LIMIT=15
 # bytes are read as is: LC_ALL=C); one that cannot be filtered is left out.
 sanitize() {
   tr '\0' ' ' | LC_ALL=C awk '
+    # A section of a report ("--- state ---") starts clean: a cut in a
+    # port script must not take the state, packages and journal with it.
+    /^--- .* ---$/ {
+      gone = 0
+      pending = 0
+      print
+      next
+    }
     gone { next }
     # The line after a name that came without a value, or that starts
     # with = or :, is that value.
@@ -99,7 +107,12 @@ sanitize() {
         word = substr(rest, RSTART, RLENGTH)
         at = length(line) - length(rest) + RSTART + RLENGTH - 1
         rest = substr(rest, RSTART + RLENGTH)
-        if (word ~ /(pass|token|secret|psk|bearer|credential|cookie|senha|chave)/ ||
+        # A shell variable ($key, ${PWD=...}) names no secret.
+        start = at - length(word)
+        if (substr(line, start, 1) == "$" || substr(line, start - 1, 2) == "${")
+          continue
+        # senha and chave only as whole words: "Chaves" is a game.
+        if (word ~ /(pass|token|secret|psk|bearer|credential|cookie)/ || word ~ /^(senha|chave)$/ ||
             word ~ /^o?auth[a-z]*$/ || word ~ /key$/ && word !~ /hotkey$/ ||
             (word ~ /^(pw|pwd|user(name)?|login)$/ || word ~ /session/ &&
               substr(line, at - length(word), 1) !~ /[-\/]/) && rest ~ /^"?[[:space:]]*[=:]/) {

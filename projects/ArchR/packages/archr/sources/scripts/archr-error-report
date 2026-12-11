@@ -380,8 +380,23 @@ port_cause() {
     case "$1" in 132 | 134 | 135 | 136 | 139) echo crash ;; esac
   fi
 }
+# The library a port's program could not load ("error while loading
+# shared libraries: X: ..."), from its failure lines on stdin.
+port_lib() {
+  sed -n 's/.*error while loading shared libraries: \([^: ]*\):.*/\1/p' | head -n 1
+}
+# The failure line a person can read on the toast: the first one, without a
+# leading timestamp, paths down to the file name, at most 80 characters.
+port_line() {
+  local line
+  line=$(head -n 1 | sed -E 's/^\[[0-9: .T-]+\][[:space:]]*//; s#[^ :"'"'"'(]*/([^/ :"'"'"')]*)#\1#g; s/[[:space:]]+$//')
+  [ "${#line}" -le 80 ] || line="${line:0:79}…"
+  printf '%s' "${line}"
+}
 # The toast (archr-toast) that says why the port NAME failed, in the system
-# language: CAUSE files (FOLDER is where they go), network or crash.
+# language: CAUSE files (FOLDER is where they go), network, crash, lib (the
+# library in PORT_LIB) or error (the port's own line in PORT_LINE, else its
+# exit code in PORT_RC). Every one says the failure is the port's.
 port_toast() {
   local cmd folder=${2#"${ROOT}"} title detail
   folder=${folder#/storage/}
@@ -392,6 +407,10 @@ port_toast() {
         detail=${detail:-Veja as instruções do port} ;;
       network) title="${name} precisa da internet" detail="Conecte uma vez e abra de novo" ;;
       crash) title="${name} fechou com erro" detail="O próprio port travou" ;;
+      lib) title="${name}: falta uma biblioteca do port"
+        detail="${PORT_LIB} devia vir com o próprio port" ;;
+      error) title="${name}: erro do próprio port"
+        detail=${PORT_LINE:-"Saída ${PORT_RC}, veja /var/log/exec.log"} ;;
       *) return 0 ;;
     esac
   else
@@ -401,6 +420,10 @@ port_toast() {
         detail=${detail:-"See the port's instructions"} ;;
       network) title="${name} needs the internet" detail="Connect once and open it again" ;;
       crash) title="${name} closed with an error" detail="The port itself crashed" ;;
+      lib) title="${name}: the port lacks a library"
+        detail="${PORT_LIB} should come with the port itself" ;;
+      error) title="${name}: the port's own error"
+        detail=${PORT_LINE:-"Exit ${PORT_RC}, see /var/log/exec.log"} ;;
       *) return 0 ;;
     esac
   fi
@@ -409,7 +432,7 @@ port_toast() {
 }
 
 port() {
-  local rc=$1 seconds=$2 offset=$3 script="${ROOT}$4" dir json pm name failures own f apk
+  local rc=$1 seconds=$2 offset=$3 script="${ROOT}$4" dir json pm name failures own f apk cause
   shift 4
   [ "$1" = -- ] && shift
   OUTPUT=$(tail -c +"$((offset + 1))" "${EXEC_LOG}" 2>/dev/null | tail -n 300)
@@ -448,7 +471,22 @@ port() {
   if [ -z "${failures}" ]; then
     { [ "${rc}" = 0 ] || external "${rc}" "${seconds}"; } && return 0
   fi
-  port_toast "$(port_cause "${rc}" "$(printf '%s\n%s\n' "${OUTPUT}" "${own}")" "${failures}")"
+  # Why, said on the screen: the causes above; else a library the port
+  # lacks; else the port's own failure line when the run failed (an exit
+  # code, or a hard failure line in a run that ended at once). A port
+  # script that exits 0 after a long run with a line in its log is left
+  # alone: the game ran.
+  cause=$(port_cause "${rc}" "$(printf '%s\n%s\n' "${OUTPUT}" "${own}")" "${failures}")
+  PORT_RC=${rc}
+  PORT_LIB=$(port_lib <<<"${failures}")
+  if [ -z "${cause}" ] && [ -n "${PORT_LIB}" ]; then
+    cause=lib
+  elif [ -z "${cause}" ] && { [ "${rc}" != 0 ] ||
+      { [ "${seconds}" -lt "${SHORT}" ] && grep -aqE "${PORT_FAILS}" <<<"${failures}"; }; }; then
+    cause=error
+    PORT_LINE=$({ grep -aE "${PORT_FAILS}" <<<"${failures}"; printf '%s\n' "${failures}"; } | grep -av '^$' | port_line)
+  fi
+  port_toast "${cause}"
   # The toast goes with reports off too (runemu.sh sends every port run).
   enabled || return 0
   FAILURES=${failures}

@@ -584,7 +584,31 @@ fresh
 echo "default via 192.168.3.1 dev wlan0" >"${TMP}/route"
 port 1 4 "${NOISE}
 ${OFFLINE}"
-check "the same with a network now: no toast" "$(toast)" ""
+check "the same with a network now: the port's own error line" "$(toast)" \
+  "error|errors|Asteroludi: the port's own error|Error: download failed|"
+fresh
+port 1 6 "${NOISE}
+./asteroludi.aarch64: error while loading shared libraries: libfoo.so.3: cannot open shared object file: No such file or directory"
+check "a library the port lacks: named" "$(toast)" \
+  "error|errors|Asteroludi: the port lacks a library|libfoo.so.3 should come with the port itself|"
+fresh
+port 1 30 "${NOISE}
+[2026-12-10 21:40:02] FATAL: could not open /storage/roms/ports/asteroludi/data/main.pak"
+check "any other failure with exit 1: the port's line, paths shortened" "$(toast)" \
+  "error|errors|Asteroludi: the port's own error|FATAL: could not open main.pak|"
+fresh
+port 1 30 "${NOISE}"
+check "exit 1 with no failure line: the code and the log" "$(toast)" \
+  "error|errors|Asteroludi: the port's own error|Exit 1, see /var/log/exec.log|"
+fresh
+port 0 2 "${NOISE}
+FATAL: no display"
+check "exit 0 but a hard failure line at once: the line" "$(toast)" \
+  "error|errors|Asteroludi: the port's own error|FATAL: no display|"
+fresh
+port 0 120 "${NOISE}
+FATAL: shader cache full"
+check "exit 0 after a long run with a failure line: no toast" "$(toast)" ""
 fresh
 port 0 40 "${NOISE}"
 check "a good run: no toast" "$(toast)" ""
@@ -598,6 +622,14 @@ port 0 3 "${NOISE}
 gmloader/main.cpp:160: Failure opening APK '/storage/roms/ports/lostpotato/game.port': No such file"
 check "no game files, in Portuguese" "$(toast)" \
   "error|errors|Asteroludi precisa dos arquivos do jogo|Copie-os para roms/ports/lostpotato|"
+port 1 30 "${NOISE}
+FATAL: no display"
+check "the port's own error, in Portuguese" "$(toast)" \
+  "error|errors|Asteroludi: erro do próprio port|FATAL: no display|"
+port 1 6 "${NOISE}
+./a: error while loading shared libraries: libfoo.so.3: cannot open shared object file: No such file or directory"
+check "a missing library, in Portuguese" "$(toast)" \
+  "error|errors|Asteroludi: falta uma biblioteca do port|libfoo.so.3 devia vir com o próprio port|"
 report game 139 42 0 n64 retroarch mupen64plus_next -- /storage/roms/n64/x.z64
 check "reports off: a game still sends nothing" "$(count "${Q}")" "0"
 sed -i '/^system.error_reports=/d; /^system.language=/d' "${CFG}"
