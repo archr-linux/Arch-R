@@ -313,4 +313,22 @@ check "-p with a password beside them still takes the line" \
   "$(san 'x -p1index 0 -p hunter2' 'mysql -psecret' '-p1indexx y')" \
   '<linha removida>|<linha removida>|<linha removida>|'
 
+# A cut ends at the next section: a port script's line must not take the
+# console's state, packages and journal with it (Dont Starve, FFX HD,
+# 2026-12-10). A private key still takes its own section.
+check "a section header ends a cut" \
+  "$(san 'password="abc' 'def"' '--- state ---' 'device: R36S')" \
+  'password=<removed>|<resto do arquivo removido>|--- state ---|device: R36S|'
+check "a private key ends at the next section too" \
+  "$(san '-----BEGIN RSA PRIVATE KEY-----' 'MIIE' '--- journal ---' 'ok')" \
+  '<resto do arquivo removido>|--- journal ---|ok|'
+# A shell variable is no secret: $key, ${PWD=...}, $TOKEN_FILE.
+check "shell variables named like secrets stay" \
+  "$(san 'awk -v k="$key=" "$f"' 'cd "${PWD=/storage}"' 'after')" \
+  'awk -v k="$key=" "$f"|cd "${PWD=/storage}"|after|'
+# chave and senha go only as whole words: "Chaves" is a game.
+check "a game named Chaves stays" \
+  "$(san "runemu.sh '/storage/roms/snes/Street Chaves (Brazil).zip'" 'chave: abc')" \
+  "runemu.sh '/storage/roms/snes/Street Chaves (Brazil).zip'|chave=<removed>|"
+
 exit ${FAILED}

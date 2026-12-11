@@ -1549,6 +1549,13 @@ if [ "$(get_setting savesync.enabled)" = "1" ]; then
 fi
 
 ${VERBOSE} && log $0 "Checking errors: ${ret_error} "
+### A port (or Windows game) that failed is explained by archr-error-report's
+### toast, which names the port's own error: the launcher's "ended with an
+### error (N)" would only blame the system for it.
+if [ "${ret_error}" != "0" ] && [ "${REPORT[0]}" = port ]; then
+        log $0 "port exited with ${ret_error}: archr-error-report says why"
+        ret_error=0
+fi
 if [ "${ret_error}" == "0" ]
 then
         quit 0
