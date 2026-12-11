@@ -111,10 +111,10 @@ $ESUDO mount "$controlfolder/libs/${weston_runtime}.squashfs" "${weston_dir}"
 EOF
 ONLINE=0
 check "offline: not started, a toast says what it needs" "$(ready "Frt Game.sh")" \
-  "1 [] error|errors|Frt Game needs frt_3.5.2 weston_pkg_0.2|Connect to the internet once to download it|"
+  "1 [] error|errors|Frt Game needs frt_3.5.2 weston_pkg_0.2|Connect to the internet, or see portmaster.games/installation/runtimes|"
 LANGUAGE_SETTING=pt_BR
 check "in the system language" "$(ready "Frt Game.sh")" \
-  "1 [] error|errors|Frt Game precisa de frt_3.5.2 weston_pkg_0.2|Conecte à internet uma vez para baixar|"
+  "1 [] error|errors|Frt Game precisa de frt_3.5.2 weston_pkg_0.2|Conecte à internet ou veja portmaster.games/installation/runtimes|"
 LANGUAGE_SETTING=""
 ONLINE=1
 check "online: both fetched" "$(ready "Frt Game.sh")" "0 [frt_3.5.2.squashfs weston_pkg_0.2.squashfs ] "
@@ -144,7 +144,7 @@ check "and the new one is whole" "$(port_runtime_broken love_11.5 && echo broken
 sqfs "${PM_DIR}/libs/love_11.5.squashfs" 4096 1024
 ONLINE=0
 check "offline: a runtime cut short stops the port, as a missing one" "$(ready "Old Mono.sh")" \
-  "1 [] error|errors|Old Mono needs love_11.5|Connect to the internet once to download it|"
+  "1 [] error|errors|Old Mono needs love_11.5|Connect to the internet, or see portmaster.games/installation/runtimes|"
 printf 'not a squashfs' >"${PM_DIR}/libs/frt_3.5.2.squashfs"
 check "a file that is no squashfs is broken" "$(port_runtime_broken frt_3.5.2 && echo broken)" "broken"
 sqfs "${PM_DIR}/libs/frt_3.5.2.squashfs" 4096 8192

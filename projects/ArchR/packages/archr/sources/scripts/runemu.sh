@@ -687,17 +687,19 @@ function port_runtime_ready() {
                 done
                 return 0
         fi
+        # Offline: PortMaster's own page has the runtime downloads and the
+        # autoinstall folder a copy from the PC goes to (issue #100).
         log $0 "Port runtime ${missing[*]} missing and no network: not started"
         local name
         name=$(port_title "${script}" "${dir}")
         local need="${missing[*]}"
         case "$(get_setting system.language)" in
-        pt*) archr-toast error errors "${name} precisa de ${need}" "Conecte à internet uma vez para baixar" ;;
-        es*) archr-toast error errors "${name} necesita ${need}" "Conéctate a internet una vez para descargarlo" ;;
-        ru*) archr-toast error errors "${name}: нужен ${need}" "Подключитесь к интернету один раз, чтобы скачать" ;;
-        de*) archr-toast error errors "${name} braucht ${need}" "Einmal mit dem Internet verbinden, um es zu laden" ;;
-        zh*) archr-toast error errors "${name} 需要 ${need}" "请连接一次互联网以下载" ;;
-        *) archr-toast error errors "${name} needs ${need}" "Connect to the internet once to download it" ;;
+        pt*) archr-toast error errors "${name} precisa de ${need}" "Conecte à internet ou veja portmaster.games/installation/runtimes" ;;
+        es*) archr-toast error errors "${name} necesita ${need}" "Conéctate a internet o mira portmaster.games/installation/runtimes" ;;
+        ru*) archr-toast error errors "${name}: нужен ${need}" "Подключитесь к интернету или см. portmaster.games/installation/runtimes" ;;
+        de*) archr-toast error errors "${name} braucht ${need}" "Mit dem Internet verbinden oder portmaster.games/installation/runtimes" ;;
+        zh*) archr-toast error errors "${name} 需要 ${need}" "请连接互联网，或查看 portmaster.games/installation/runtimes" ;;
+        *) archr-toast error errors "${name} needs ${need}" "Connect to the internet, or see portmaster.games/installation/runtimes" ;;
         esac
         return 1
 }
