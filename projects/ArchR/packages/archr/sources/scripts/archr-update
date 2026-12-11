@@ -756,27 +756,63 @@ drop_cache() {
 
 # pacman refuses a transaction that would write over a file no package
 # owns ("pkg: /path exists in filesystem"), before it changes anything. A
-# port or a script put such files in /usr (a link, a copied library), and
-# the console could never update again. They are moved, path kept, into
-# MOVED_DIR and the install runs once more. A file another package owns
-# ("(owned by x)") is left alone: that is a fault in the repo.
-move_unowned() {
-    local dest path moved=1
+# port or a script put such files in /usr (a link, a copied library); and a
+# local db that went back to the image's list over a newer system (a factory
+# reset before archr 116, report 17d69213fcdc; a274633aef48 on archr 143)
+# leaves every file the console installed since then unowned: the update's
+# own scripts, libmali, libbz2.so.1. A copy of each goes, path kept, into
+# MOVED_DIR, and the install runs once more with --overwrite for exactly
+# those paths (OVERWRITE): pacman replaces them in place, so nothing the
+# running system uses is ever missing, and an install that fails again
+# leaves them as they were. They used to be moved away first: a move that
+# failed halfway left the system without them (17d69213fcdc lost
+# libbz2.so.1), and one that failed at the first file left no trace
+# (a274633aef48). A file another package owns ("(owned by x)") is left
+# alone: that is a fault in the repo.
+OVERWRITE=()
+keep_unowned() {
+    local dest path pattern err
     dest="${MOVED_DIR}/$(date '+%Y%m%d-%H%M%S')"
+    OVERWRITE=()
     while IFS= read -r path; do
         [ -e "${path}" ] || [ -L "${path}" ] || continue
         # A bind mount on the path (gpudriver masks the Vulkan WSI layer
-        # with /dev/null on panfrost) makes mv fail with "Device or resource
-        # busy": the file under it is what moves. The next boot binds again.
+        # with /dev/null on panfrost): pacman cannot replace a mount point
+        # ("Device or resource busy"). The next boot binds again.
         while awk -v p="${path}" '$5 == p { f = 1 } END { exit !f }' "${MOUNTINFO:-/proc/self/mountinfo}" 2>/dev/null; do
-            umount "${path}" 2>/dev/null || umount -l "${path}" 2>/dev/null || return 1
-            logf "unmounted ${path} to move it"
+            if ! err="$(umount "${path}" 2>&1)" && ! err="$(umount -l "${path}" 2>&1)"; then
+                logf "could not unmount ${path}: ${err}"
+                return 1
+            fi
+            logf "unmounted ${path} to replace it"
         done
-        mkdir -p "${dest}${path%/*}" && mv -f -- "${path}" "${dest}${path}" || return 1
-        logf "moved ${path} (no package owns it) to ${dest}${path}"
-        moved=0
+        if ! err="$(mkdir -p "${dest}${path%/*}" 2>&1 && cp -a -- "${path}" "${dest}${path}" 2>&1)"; then
+            logf "could not keep a copy of ${path} in ${dest}: ${err}"
+            return 1
+        fi
+        case "${path}" in
+            *,*)
+                # pacman splits --overwrite at commas: this one goes away
+                # (its copy is kept) instead of being replaced.
+                if ! err="$(rm -f -- "${path}" 2>&1)"; then
+                    logf "could not move ${path} out of the way: ${err}"
+                    return 1
+                fi
+                logf "moved ${path} (no package owns it) to ${dest}${path}"
+                continue
+                ;;
+        esac
+        # Relative to the root, as pacman matches it, glob characters
+        # escaped: the pattern matches this path and no other.
+        pattern="${path#/}"
+        pattern="${pattern//\\/\\\\}"
+        pattern="${pattern//\*/\\*}"
+        pattern="${pattern//\?/\\?}"
+        pattern="${pattern//\[/\\[}"
+        OVERWRITE+=(--overwrite "${pattern}")
+        logf "${path}: no package owns it; a copy is in ${dest}${path}, the update replaces it"
     done < <(sed -n 's#^[^ :]*: \(/.*\) exists in filesystem$#\1#p' "$1")
-    return "${moved}"
+    [ -n "$(ls -A "${dest}" 2>/dev/null)" ]
 }
 
 # Moves what $1 holds into $2, entry by entry, without overwriting:
@@ -834,7 +870,7 @@ run_install() {
     # Whether this transaction (the kernel's may have run before) changed
     # anything: pacman's file conflicts stop it before it does.
     TX_CHANGED=false
-    (trap '' TERM HUP INT; LC_ALL=C exec pacman "${INSTALL_ARGS[@]}" --noconfirm --noprogressbar --color never "${PACMAN_ARGS[@]}") \
+    (trap '' TERM HUP INT; LC_ALL=C exec pacman "${INSTALL_ARGS[@]}" --noconfirm --noprogressbar --color never "${PACMAN_ARGS[@]}" "${OVERWRITE[@]}") \
         >"${WORK}/install" 2>&1 </dev/null &
     PID=$!
     # No sleep, power off or power/suspend key while pacman runs. A holder
@@ -876,10 +912,11 @@ run_install() {
             [ -n "${OFFLINE}" ] && install_fail offline-incomplete "${INCOMPLETE_MESSAGE}" "${line}"
             net_lost "${WORK}/install" && install_fail network "Network connection lost." "${line}" ;;
         *"conflicting files"*)
-            if [ "${TX_CHANGED}" = false ] && [ -z "${MOVED_ONCE:-}" ] && move_unowned "${WORK}/install"; then
+            if [ "${TX_CHANGED}" = false ] && [ -z "${MOVED_ONCE:-}" ] && keep_unowned "${WORK}/install"; then
                 MOVED_ONCE=1
                 run_install
-                return
+                OVERWRITE=()
+                return 0
             fi
             # Which file: the report shows only this line.
             conflict="$(grep -m 1 ' exists in \| are in conflict' "${WORK}/install")"

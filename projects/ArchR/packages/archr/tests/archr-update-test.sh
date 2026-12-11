@@ -152,12 +152,43 @@ case "$1" in
     [ -n "${FAKE_FULL:-}" ] && { echo "error: Partition / too full: 9 blocks needed, 1 blocks free"; exit 1; }
     # As pacman does: file conflicts stop it before anything changes.
     echo "checking for file conflicts..."
-    if [ -n "${FAKE_CONFLICT:-}" ] && [ -e "${FAKE}/root/usr/sbin/ldconfig" ]; then
-      echo "error: failed to commit transaction (conflicting files)"
-      echo "archr: ${FAKE}/root/usr/sbin/ldconfig exists in filesystem"
-      echo "archr: ${FAKE}/root/usr/lib/aarch64-linux-gnu exists in filesystem"
-      echo "Errors occurred, no packages were upgraded."
-      exit 1
+    # A file no package owns is replaced only when an --overwrite pattern
+    # matches it, as pacman does: the pattern is matched (fnmatch, with
+    # backslash escapes) against the path relative to the root.
+    if [ -n "${FAKE_CONFLICT:-}" ]; then
+      patterns=()
+      for ((i = 1; i < $#; i++)); do
+        [ "${!i}" = --overwrite ] && { j=$((i + 1)); patterns+=("${!j}"); }
+      done
+      [ -s "${FAKE}/conflicts" ] ||
+        printf 'archr %s\narchr %s\n' "${FAKE}/root/usr/sbin/ldconfig" "${FAKE}/root/usr/lib/aarch64-linux-gnu" >"${FAKE}/conflicts"
+      left=""
+      replace=()
+      while read -r owner path; do
+        [ -e "${path}" ] || [ -L "${path}" ] || continue
+        covered=""
+        for pattern in "${patterns[@]}"; do
+          # shellcheck disable=SC2053 # a glob, as pacman's --overwrite.
+          [[ "${path#/}" == ${pattern} ]] && covered=1
+        done
+        if [ -n "${covered}" ]; then
+          replace+=("${path}")
+        else
+          left="${left}${owner}: ${path} exists in filesystem"$'\n'
+        fi
+      done <"${FAKE}/conflicts"
+      if [ -n "${left}" ]; then
+        echo "error: failed to commit transaction (conflicting files)"
+        printf '%s' "${left}"
+        echo "Errors occurred, no packages were upgraded."
+        exit 1
+      fi
+      # Replaced in place: each one was still there when pacman ran.
+      for path in "${replace[@]}"; do
+        echo "${path}" >>"${FAKE}/overwritten"
+        rm -f -- "${path}"
+        echo new >"${path}"
+      done
     fi
     [ -n "${FAKE_CONFLICT_OWNED:-}" ] && {
       echo "error: failed to commit transaction (conflicting files)"
@@ -425,30 +456,77 @@ check "install failure: reason" "$(field reason <<<"${OUT}")|$(field line <<<"${
   "install|error: failed to commit transaction (conflicting files)|true"
 check "a failed install keeps the cache" "$(find "${TMP}/storage-cache" -name '*.pkg.tar*' | wc -l | tr -d ' ')" 2
 # Files no package owns in the way of the update (a port's link, a copied
-# tool): moved aside, path kept, and the install runs again.
+# tool): a copy kept aside, path kept, and the install runs again with
+# --overwrite for exactly those paths, which pacman replaces in place.
 reset
+rm -f "${TMP}/conflicts" "${TMP}/overwritten"
 mkdir -p "${TMP}/root/usr/sbin" "${TMP}/root/usr/lib"
 echo port >"${TMP}/root/usr/sbin/ldconfig"
 ln -s /usr/lib "${TMP}/root/usr/lib/aarch64-linux-gnu"
 OUT=$(FAKE_CONFLICT=1 run MOVED_DIR="${TMP}/moved")
 check "unowned files in the way: installed" "$?|$(field phase <<<"${OUT}")|$(grep -c 'pacman -Su ' "${TMP}/calls")" "0|done|2"
-check "unowned files in the way: kept aside" \
-  "$(cat "${TMP}"/moved/*"${TMP}/root/usr/sbin/ldconfig")|$(readlink "${TMP}"/moved/*"${TMP}/root/usr/lib/aarch64-linux-gnu")|$([ -e "${TMP}/root/usr/sbin/ldconfig" ] && echo left || echo gone)" \
-  "port|/usr/lib|gone"
+check "unowned files in the way: a copy kept aside" \
+  "$(cat "${TMP}"/moved/*"${TMP}/root/usr/sbin/ldconfig")|$(readlink "${TMP}"/moved/*"${TMP}/root/usr/lib/aarch64-linux-gnu")" \
+  "port|/usr/lib"
+check "unowned files in the way: replaced in place, never moved away" \
+  "$(cat "${TMP}/root/usr/sbin/ldconfig")|$(wc -l <"${TMP}/overwritten")" "new|2"
 check "unowned files in the way: logged" "$(grep -c 'no package owns it' "${TMP}/log/archr-update.log")" 2
 # A factory reset left the image's db over a newer system: one of the
-# files in the way is under gpudriver's bind mount. It is unmounted, moved,
-# and the install runs again (report 17d69213fcdc stayed on archr 88).
+# files in the way is under gpudriver's bind mount. It is unmounted, a
+# copy kept, and the install runs again (report 17d69213fcdc stayed on archr 88).
 reset
+rm -f "${TMP}/conflicts" "${TMP}/overwritten"
 mkdir -p "${TMP}/root/usr/sbin" "${TMP}/root/usr/lib"
 echo port >"${TMP}/root/usr/sbin/ldconfig"
+rm -f "${TMP}/root/usr/lib/aarch64-linux-gnu"
 ln -s /usr/lib "${TMP}/root/usr/lib/aarch64-linux-gnu"
 echo "36 25 0:5 /null ${TMP}/root/usr/sbin/ldconfig rw,nosuid - devtmpfs devtmpfs rw" >"${TMP}/mountinfo"
 OUT=$(FAKE_CONFLICT=1 run MOVED_DIR="${TMP}/moved3" MOUNTINFO="${TMP}/mountinfo")
-check "a bind-mounted file in the way: unmounted, moved, installed" \
+check "a bind-mounted file in the way: unmounted, kept, installed" \
   "$(field phase <<<"${OUT}")|$(grep -c "^umount ${TMP}/root/usr/sbin/ldconfig$" "${TMP}/calls")|$(cat "${TMP}"/moved3/*"${TMP}/root/usr/sbin/ldconfig")|$(grep -c 'unmounted ' "${TMP}/log/archr-update.log")" \
   "done|1|port|1"
 : >"${TMP}/mountinfo"
+# Report a274633aef48: the local db went back to the image's list (archr 88)
+# over a system on archr 143, so 106 files of the packages being upgraded
+# (archr's own scripts, libmali, libbz2.so.1, upterm, a quirks file with
+# spaces in its path) were "exists in filesystem". The kernel goes first;
+# then the files are replaced in place, the libraries the running system
+# uses never leave /usr, and the update ends.
+reset
+rm -f "${TMP}/overwritten"
+R="${TMP}/root"
+mkdir -p "${R}/usr/bin" "${R}/usr/lib" "${R}/usr/lib/autostart/quirks/devices/Game Console R36S Soysauce"
+for f in "${R}/usr/bin/upterm" "${R}/usr/bin/archr-update-repair" "${R}/usr/lib/libmali.so.1.10.0" \
+         "${R}/usr/lib/autostart/quirks/devices/Game Console R36S Soysauce/050-game-configs" "${R}/usr/lib/we*ird[1]"; do
+  echo current >"${f}"
+done
+ln -sfn libbz2.so.1.0.8 "${R}/usr/lib/libbz2.so.1"
+printf '%s\n' "upterm ${R}/usr/bin/upterm" "archr ${R}/usr/bin/archr-update-repair" "libmali ${R}/usr/lib/libmali.so.1.10.0" \
+  "bzip2 ${R}/usr/lib/libbz2.so.1" "quirks ${R}/usr/lib/autostart/quirks/devices/Game Console R36S Soysauce/050-game-configs" \
+  "archr ${R}/usr/lib/we*ird[1]" >"${TMP}/conflicts"
+OUT=$(FAKE_CONFLICT=1 run MOVED_DIR="${TMP}/moved6")
+check "db back to the image's list: kernel first, then the update ends" \
+  "$?|$(field phase <<<"${OUT}")|$(grep -c '^pacman -S --needed linux' "${TMP}/calls")|$(grep -c 'pacman -Su ' "${TMP}/calls")" "0|done|1|2"
+check "db back to the image's list: every file replaced in place" \
+  "$(sort "${TMP}/overwritten" | tr '\n' '|')" \
+  "$(cut -d' ' -f2- "${TMP}/conflicts" | sort | tr '\n' '|')"
+check "db back to the image's list: a copy of each kept aside" \
+  "$(cat "${TMP}"/moved6/*"${R}/usr/lib/libmali.so.1.10.0")|$(readlink "${TMP}"/moved6/*"${R}/usr/lib/libbz2.so.1")|$(cat "${TMP}"/moved6/*"${R}/usr/lib/we*ird[1]")" \
+  "current|libbz2.so.1.0.8|current"
+check "db back to the image's list: a glob character in a path matches only that path" \
+  "$(grep -c -- '--overwrite .*we\\\*ird\\\[1]' "${TMP}/calls")" 1
+# A copy that cannot be kept (no room, a broken storage): nothing replaced,
+# the files stay as they are, and the log says why.
+reset
+rm -f "${TMP}/overwritten"
+printf '%s\n' "upterm ${R}/usr/bin/upterm" >"${TMP}/conflicts"
+echo current >"${R}/usr/bin/upterm"
+: >"${TMP}/moved-is-a-file"
+OUT=$(FAKE_CONFLICT=1 run MOVED_DIR="${TMP}/moved-is-a-file")
+check "no copy kept: the update fails, the file untouched, the log says why" \
+  "$(field reason <<<"${OUT}")|$(field line <<<"${OUT}")|$(cat "${R}/usr/bin/upterm")|$([ -e "${TMP}/overwritten" ] && echo replaced || echo none)|$(grep -c "could not keep a copy of ${R}/usr/bin/upterm" "${TMP}/log/archr-update.log")" \
+  "install|error: failed to commit transaction (conflicting files): upterm: ${R}/usr/bin/upterm exists in filesystem|current|none|1"
+rm -f "${TMP}/conflicts" "${TMP}/overwritten"
 reset
 OUT=$(FAKE_CONFLICT_OWNED=1 run MOVED_DIR="${TMP}/moved2")
 # The kernel went first, alone: the failed long transaction leaves it changed.
