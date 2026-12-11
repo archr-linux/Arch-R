@@ -16,7 +16,7 @@ the pause menu.
 ---
 --- a/configs/default.ini
 +++ b/configs/default.ini
-@@ -112,6 +112,8 @@
+@@ -123,6 +123,8 @@
  # screen = top                  # top | bottom: the screen shown alone (single), large (pip) or dominant;
                                  # with dual_window, the one on the upper panel
  # pip_corner = br               # tl | tr | bl | br: where the pip inset sits
@@ -27,7 +27,7 @@ the pause menu.
  # pip_touch_hold = 60           # frames the inset stays opaque after the bottom screen was touched; 0 = never fades
 --- a/src/frontend/sdl/config.cpp
 +++ b/src/frontend/sdl/config.cpp
-@@ -282,6 +282,8 @@ R"(# DSperate settings. Command-line flags override this file. Two files next
+@@ -309,6 +309,8 @@ R"(# DSperate settings. Command-line flags override this file. Two files next
  # screen = top                  # top | bottom: the screen shown alone (single), large (pip) or dominant;
                                  # with dual_window, the one on the upper panel
  # pip_corner = br               # tl | tr | bl | br: where the pip inset sits
@@ -38,7 +38,7 @@ the pause menu.
  # pip_touch_hold = 60           # frames the inset stays opaque after the bottom screen was touched; 0 = never fades
 --- a/src/frontend/sdl/main.cpp
 +++ b/src/frontend/sdl/main.cpp
-@@ -3080,8 +3080,9 @@ sdl_ready:
+@@ -3100,8 +3100,9 @@ sdl_ready:
        if (load_state) { start_failed(rom_path, tr("STATE NOT LOADED")); return quit_early(1); }
      } else {
        if (!load_state) std::fprintf(stderr, "state: autoloaded %s\n", start_state);
@@ -50,7 +50,7 @@ the pause menu.
        // A log made from this state starts at its frame; one from boot winds forward to it.
        if (log.reading() && !log.wind_to(nds.frame_count))
          std::fprintf(stderr, "replay: the log starts at frame %u, after this state's %llu; it will not line up\n", log.start(), static_cast<unsigned long long>(nds.frame_count));
-@@ -3589,7 +3590,8 @@ sdl_ready:
+@@ -3610,7 +3611,8 @@ sdl_ready:
    };
    Disp::Layout loaded_layout = layout; bool got_layout = false;   // from `layout`: a state carries no pip_alpha, the config's stays
    auto apply_loaded_layout = [&] {
@@ -62,7 +62,7 @@ the pause menu.
      apply_visibility();
 --- a/src/frontend/sdl/settings.cpp
 +++ b/src/frontend/sdl/settings.cpp
-@@ -235,6 +235,8 @@ const Setting kLayoutSettings[] = {
+@@ -236,6 +236,8 @@ const Setting kLayoutSettings[] = {
            N_("THE SMALLEST SECONDARY AUTO WILL ACCEPT")),
    boolean("video.small_screen_fx", N_("SMALL SCREEN FX"), "true", FlagDeferred, Dep::SmallScreen,
            N_("VISUAL FX ON THE SMALLER SCREEN TOO. OFF SHOWS IT PLAIN: NO GRID, SEAMS, BILINEAR OR CHUNKY")),
