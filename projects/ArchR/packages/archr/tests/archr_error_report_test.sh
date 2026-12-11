@@ -133,8 +133,29 @@ report unit archr-error-report-game-1.service
 report unit archr-mod-weather.service
 fake systemctl 'printf "Result=success\nExecMainStatus=0\n"'
 report unit iwd.service
+# (The daily count and the seen list are kept as they were: these two
+# runs must not change what the tests below count.)
+cp -a "${R}/storage/.cache/error-reports" "${TMP}/er-saved"
+# A unit that restarts on failure and is back a few seconds later
+# (archr-gamma when sway comes back, 2026-12-11): no report.
+fake systemctl 'case "$1" in
+  is-active) echo active ;;
+  *) printf "Result=exit-code\nExecMainCode=1\nExecMainStatus=1\nNRestarts=0\nRestart=on-failure\nRestartUSec=1s\nFragmentPath=/usr/lib/systemd/system/archr-gamma.service\n" ;;
+esac'
+ARCHR_ERROR_REPORT_RESTART_WAIT=2 report unit archr-gamma.service
 fake systemctl 'printf "Result=exit-code\nExecMainCode=1\nExecMainStatus=1\nNRestarts=0\nFragmentPath=/usr/lib/systemd/system/archr-x.service\n"'
 check "unit reported; own, module and recovered units skipped" "$(count "${Q}")" "3"
+check "a unit back by its own restart is not reported" "$(grep -l '^what: archr-gamma' "${Q}"/*.txt 2>/dev/null | wc -l)" "0"
+# One that restarts but stays down is reported.
+fake systemctl 'case "$1" in
+  is-active) echo activating ;;
+  *) printf "Result=exit-code\nExecMainCode=1\nExecMainStatus=1\nNRestarts=3\nRestart=on-failure\nRestartUSec=1s\nFragmentPath=/usr/lib/systemd/system/archr-gamma.service\n" ;;
+esac'
+ARCHR_ERROR_REPORT_RESTART_WAIT=2 report unit archr-gamma.service
+check "a unit that stays down after its restarts is reported" "$(grep -l '^what: archr-gamma' "${Q}"/*.txt 2>/dev/null | wc -l)" "1"
+grep -l '^what: archr-gamma' "${Q}"/*.txt | xargs -r rm -f --
+rm -rf "${R:?}/storage/.cache/error-reports"; mv "${TMP}/er-saved" "${R}/storage/.cache/error-reports"
+fake systemctl 'printf "Result=exit-code\nExecMainCode=1\nExecMainStatus=1\nNRestarts=0\nFragmentPath=/usr/lib/systemd/system/archr-x.service\n"'
 check "the unit is what failed" "$(grep -h '^what: archr-x' "${Q}"/*.txt)" "what: archr-x.service"
 check "another unit carries no update log" "$(grep -c 'archr-update.log' "${Q}"/*.txt | awk -F: '{ n += $2 } END { print n }')" "0"
 printf 'Unable to handle kernel NULL pointer dereference at virtual address 0000000000000008\npc : panfrost_job_run+0x24/0x1a0\n' \

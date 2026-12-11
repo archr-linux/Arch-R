@@ -665,9 +665,20 @@ unit() {
   case "${name}" in
     archr-error-report* | archr-mod-*) return 0 ;; # itself; modules: the launcher reports
   esac
-  show=$(run systemctl show -p Result,ExecMainCode,ExecMainStatus,NRestarts,FragmentPath "${name}")
+  show=$(run systemctl show -p Result,ExecMainCode,ExecMainStatus,NRestarts,Restart,FragmentPath "${name}")
   # Back up by now (a restart whose stop timed out, Restart=): no failure.
   grep -q '^Result=success$' <<<"${show}" && return 0
+  # A unit that restarts on failure is given its restart: back up within
+  # the wait, it was a blip (archr-gamma asking a sway that was coming
+  # back for its gamma control, 2026-12-11), no report.
+  if grep -qE '^Restart=(on-failure|always|on-abnormal|on-abort|on-watchdog)$' <<<"${show}"; then
+    local waited=0
+    while [ "${waited}" -lt "${ARCHR_ERROR_REPORT_RESTART_WAIT:-12}" ]; do
+      [ "$(run systemctl is-active "${name}")" = active ] && return 0
+      sleep 1
+      waited=$((waited + 1))
+    done
+  fi
   JOURNAL=$(run journalctl -u "${name}" -n 200 --no-pager -q -o short-monotonic)
   build() {
     echo "event: unit"
