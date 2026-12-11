@@ -1,0 +1,59 @@
+Upstream merged: https://github.com/hrydgard/ppsspp/commit/198db9bd46c5974c7211fe990044e893db813df0
+https://github.com/hrydgard/ppsspp/pull/23367
+
+From 198db9bd46c5974c7211fe990044e893db813df0 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Henrik=20Rydg=C3=A5rd?= <hrydgard@gmail.com>
+Date: Fri, 11 Dec 2026 14:46:34 +0100
+Subject: [PATCH] sceMpeg: Fix double free in PMP playback from calling
+ ~H264Frames() on a live object
+
+- Fixes #23365
+
+decodePmpVideo() called pmpframes' destructor after every frame and kept
+using the object. Its stores to size and stream are dead as far as the
+compiler is concerned, and GCC 16 drops them, so the next add() freed
+stream a second time. Use a clear() method instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Jzax271UK72V62orwtSivs
+---
+ Core/HLE/sceMpeg.cpp | 14 ++++++++------
+ 1 file changed, 8 insertions(+), 6 deletions(-)
+
+diff --git a/Core/HLE/sceMpeg.cpp b/Core/HLE/sceMpeg.cpp
+index 583c594e8..6ba23158c 100644
+--- a/Core/HLE/sceMpeg.cpp
++++ b/Core/HLE/sceMpeg.cpp
+@@ -865,13 +865,15 @@ class H264Frames{
+ 	};
+ 
+ 	~H264Frames(){
+-		size = 0;
+-		if (stream){
+-			delete[] stream;
+-			stream = NULL;
+-		}
++		delete[] stream;
+ 	};
+ 
++	void clear() {
++		delete[] stream;
++		stream = nullptr;
++		size = 0;
++	}
++
+ 	void add(const H264Frames *p) {
+ 		add(p->stream, p->size);
+ 	};
+@@ -1067,7 +1069,7 @@ static bool decodePmpVideo(PSPPointer<SceMpegRingBuffer> ringbuffer, u32 pmpctxA
+ #else
+ 		av_free_packet(&packet);
+ #endif
+-		pmpframes->~H264Frames();
++		pmpframes->clear();
+ 		// must reset pmp_VideoSource address to zero after decoding.
+ 		pmp_videoSource = 0;
+ 		return true;
+-- 
+2.56.1
+
