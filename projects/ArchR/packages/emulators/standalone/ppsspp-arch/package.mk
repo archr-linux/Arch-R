@@ -4,7 +4,7 @@
 
 PKG_NAME="ppsspp-arch"
 PKG_REPLACES="ppsspp-sa"
-PKG_REV="14"
+PKG_REV="15"
 PKG_SITE="https://github.com/hrydgard/ppsspp"
 PKG_URL="${PKG_SITE}.git"
 # v2.0 (SDL3). The slowdown that sent us back to v1.20.2 was not in the
