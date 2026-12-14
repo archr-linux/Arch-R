@@ -7,6 +7,14 @@
 # PortMaster's files in /storage, sourced by start_portmaster.sh (before the
 # GUI) and archr-port-install (before harbourmaster). Safe to run each time.
 
+# harbourmaster takes /opt/system/Tools, when it is a folder, for dArkOS's
+# tools dir (/roms/tools). runemu.sh makes it one (tools_view) for ports
+# that name it, and the view outlives the port: PortMaster's self-update
+# then went to /roms/tools/PortMaster, left .pugwash-reboot there, and
+# pm_launch.txt, which looks for it in /roms/ports/PortMaster, quit. Each
+# start downloaded the same update again. PortMaster lives in /roms/ports.
+export HM_TOOLS_DIR=/storage/roms/ports
+
 #Make sure PortMaster exists in .config/PortMaster
 if [ ! -d "/storage/.config/PortMaster" ]; then
     mkdir -p "/storage/.config/PortMaster"
