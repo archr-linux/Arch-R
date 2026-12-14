@@ -47,6 +47,7 @@ Website and documentation: https://arch-r.io
 | K36 / R36S V20 clones / EE Clone | RK3326 | Clone | Stable |
 | Powkiddy RGB10X, MagicX XU-Mini-M | RK3326 | Clone | Stable |
 | AISLPC RG43V PRO (1024x768) | RK3562 | AISLPC | Beta 1 |
+| AISLPC RG43H PRO (1024x768) | RK3562 | AISLPC | Beta 1, community tested |
 | AISLPC RG52 MINI (720x1280) | RK3562 | AISLPC | Beta 1, not yet tested on the console |
 
 How well a board works also depends on its revision and panel.
@@ -99,7 +100,7 @@ sudo dd if=ArchR-<device>.aarch64-<date>-<variant>.img of=/dev/sdX bs=4M conv=fs
 sync
 ```
 
-**RG52 MINI (manual flashing):** the AISLPC image starts as an RG43V PRO (1024x768). Before the first boot, open the `ARCHR` partition and copy `extlinux/extlinux.conf.rg52-mini` over `extlinux/extlinux.conf`. The same folder has `extlinux.conf.rg43v-pro` (the default) and `extlinux.conf.rg43v-pro-1024x600` (that screen is not supported yet), and a `README.txt` listing them.
+**RG52 MINI and RG43H PRO (manual flashing):** the AISLPC image starts as an RG43V PRO (1024x768). Before the first boot, open the `ARCHR` partition and copy `extlinux/extlinux.conf.rg52-mini` (or `extlinux.conf.rg43h-pro`) over `extlinux/extlinux.conf`. The same folder has `extlinux.conf.rg43v-pro` (the default) and `extlinux.conf.rg43v-pro-1024x600` (that screen is not supported yet), and a `README.txt` listing them.
 
 **microSD card: 32 GB or larger is recommended.** The first boot gives the system its own partitions and puts the ROMs on an exFAT partition (`ARCHR_ROMS`) that opens on any computer. Cards of 16 GB or less have no room for it and keep the older layout, with the ROMs inside the ext4 `STORAGE` partition: everything works, but the ROMs are only reachable from a PC over the network (Samba/SSH). 8 GB is the minimum.
 
