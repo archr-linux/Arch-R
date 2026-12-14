@@ -10,7 +10,7 @@ For the RG43V PRO (1024x768) that is the TrimUI Brick: shown as
 or misjudges ports that need the sticks. The RG52 MINI (1280x720) was
 taken for a TrimUI Smart Pro.
 
-This adds the three AISLPC models (devicetree models of the Arch R DTBs)
+This adds the four AISLPC models (devicetree models of the Arch R DTBs)
 to harbourmaster/hardware.py: the model patterns, their hardware and
 their names. PortMaster updates replace pylibs/, so portmaster_prepare
 runs this before every start; a file that already has them is left alone.
@@ -29,18 +29,21 @@ ADDITIONS = (
         f"    {MARK}",
         '    "AISLPC RG43V PRO":          {"device": "rg43v-pro",          "manufacturer": "AISLPC", "cfw": ["ArchR"]},',
         '    "AISLPC RG43V PRO 1024x600": {"device": "rg43v-pro-1024x600", "manufacturer": "AISLPC", "cfw": ["ArchR"]},',
+        '    "AISLPC RG43H PRO":          {"device": "rg43h-pro",          "manufacturer": "AISLPC", "cfw": ["ArchR"]},',
         '    "AISLPC RG52 MINI":          {"device": "rg52-mini",          "manufacturer": "AISLPC", "cfw": ["ArchR"]},',
     )),
     ("HW_INFO = {", (
         f"    {MARK}",
         '    "rg43v-pro":          {"resolution": (1024, 768), "analogsticks": 2, "cpu": "rk3562", "capabilities": ["power"], "ram": 1024},',
         '    "rg43v-pro-1024x600": {"resolution": (1024, 600), "analogsticks": 2, "cpu": "rk3562", "capabilities": ["power"], "ram": 1024},',
+        '    "rg43h-pro":          {"resolution": (1024, 768), "analogsticks": 2, "cpu": "rk3562", "capabilities": ["power"], "ram": 1024},',
         '    "rg52-mini":          {"resolution": (1280, 720), "analogsticks": 2, "cpu": "rk3562", "capabilities": ["power"], "ram": 1024},',
     )),
     ("    pattern_to_device = (", (
         f"        {MARK}",
         "        ('aislpc rg43v pro 1024x600*', 'rg43v-pro-1024x600'),",
         "        ('aislpc rg43v pro*', 'rg43v-pro'),",
+        "        ('aislpc rg43h pro*', 'rg43h-pro'),",
         "        ('aislpc rg52 mini*', 'rg52-mini'),",
     )),
 )

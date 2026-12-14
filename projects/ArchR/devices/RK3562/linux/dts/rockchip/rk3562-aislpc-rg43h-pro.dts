@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * AISLPC RG43H PRO, 4.3" 1024x768 MIPI-DSI panel, horizontal case (Arch R).
+ *
+ * The same rk3562-ro520c board as the RG43V PRO: the factory DTB of an
+ * RG43H PRO ("AISLPC RG43H Pro", AIC8800D80 Wi-Fi/BT) carries the same
+ * panel, buttons, battery, Wi-Fi and stick LED MCU. The one difference
+ * found is the left stick: the vertical case mounts it turned, so the
+ * RG43V PRO inverts both of its axes; in the horizontal case its raw
+ * values already have the R36S orientation, so it is not inverted here.
+ *
+ * Tested on an RG43H PRO (AIC8800D80 board) with the 3.2.0 image and this
+ * device tree: display, left stick, Wi-Fi, Bluetooth and power off.
+ */
+
+#include "rk3562-aislpc-rg43v-pro.dts"
+
+/ {
+	model = "AISLPC RG43H PRO";
+	compatible = "aislpc,rg43h-pro", "aislpc,rg43v-pro", "rockchip,rk3562";
+};
+
+&joypad {
+	/delete-property/ invert-absx;
+	/delete-property/ invert-absy;
+};

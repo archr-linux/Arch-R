@@ -24,6 +24,7 @@
     <aislpc mkimage_options="dtb,extlinux" fdt_type="fdt" fdt="/dtbs/rk3562-aislpc-rg43v-pro.dtb">
       <file>rk3562-aislpc-rg43v-pro</file>
       <file>rk3562-aislpc-rg43v-pro-1024x600</file>
+      <file>rk3562-aislpc-rg43h-pro</file>
       <file>rk3562-aislpc-rg52-mini</file>
     </aislpc>
   </RK3562>
