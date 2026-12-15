@@ -29,6 +29,9 @@ WIFI_KEEP=${NETRUN}/wifi-keep
 UNPLUG_GRACE=${USBGADGET_UNPLUG_GRACE:-5}
 # The supervisor runs as a transient unit: its own cgroup, stopped by name.
 SUPERVISOR_UNIT=usbgadget-internet
+# umtprd too: the launcher ends what this script leaves running, and
+# umtprd closing ep0 unbinds the gadget (from the menu it was gone in 1 s).
+MTP_UNIT=usbgadget-mtp
 UDHCPC_PID=${NETRUN}/udhcpc.pid
 # Below iwd's (RoutePriorityOffset=200): the cable is the user's choice.
 ROUTE_METRIC=100
@@ -681,7 +684,8 @@ usb_start() {
 
 		mkdir /dev/ffs-umtp
 		mount mtp -t functionfs /dev/ffs-umtp
-		/usr/sbin/umtprd &
+		systemd-run --quiet --collect --unit="${MTP_UNIT}" \
+			/usr/sbin/umtprd >/dev/null 2>&1
 		sleep 1
 
 	elif [ "${USB_MODE}" = cdc ] ; then
@@ -718,10 +722,10 @@ usb_stop() {
 		usb_disable
 
 		if [ -d /dev/ffs-umtp ] ; then
+			systemctl stop "${MTP_UNIT}"
+			killall umtprd
 			umount /dev/ffs-umtp
 			rmdir /dev/ffs-umtp
-
-			killall umtprd
 		fi
 	) >/dev/null 2>&1
 	# usb_disable ran in the subshell above.
