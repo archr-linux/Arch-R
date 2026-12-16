@@ -30,7 +30,7 @@ for CONFIG in /storage/.config/profile.d/*; do
     # was ~80% of the profile (~0.3 s on an R36S, more during the boot,
     # and the boot, the launcher session and every game source it).
     if [ -n "${BASH_VERSION}" ]; then
-      if IFS= read -r -d '' ARCHR_PROFILE_NUL <"${CONFIG}"; then
+      if read -r -d '' ARCHR_PROFILE_NUL <"${CONFIG}"; then
         unset ARCHR_PROFILE_NUL
         mv -f "${CONFIG}" "${CONFIG}.broken" 2>/dev/null
         continue
