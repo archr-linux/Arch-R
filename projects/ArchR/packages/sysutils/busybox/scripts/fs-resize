@@ -143,7 +143,7 @@ if [ -e /storage/.please_resize_me ] ; then
 
     echo "PARTITION RESIZING IN PROGRESS"
     echo ""
-    echo "Please do not reboot or turn off your @DISTRONAME@ device!"
+    echo "Please do not reboot or turn off your @DISTRO_PRETTYNAME@ device!"
     echo ""
 
     # New layout: STORAGE stops at 8 GiB and the rest becomes ARCHR_ROMS

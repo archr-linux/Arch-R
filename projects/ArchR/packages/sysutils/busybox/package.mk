@@ -5,7 +5,7 @@
 
 PKG_NAME="busybox"
 PKG_VERSION="1.36.1"
-PKG_REV="7"
+PKG_REV="8"
 # Needs the coreutils that owns /usr/bin/paste and restores it after this
 # busybox drops it (see coreutils' 80-archr-paste.hook).
 PKG_PACMAN_DEPENDS="coreutils>=9.6-2"
@@ -137,7 +137,8 @@ makeinstall_target() {
     cp ${PKG_DIR}/scripts/functions ${INSTALL}/usr/lib/archr/
     cp ${PKG_DIR}/scripts/fs-resize ${INSTALL}/usr/lib/archr/
     cp ${PKG_DIR}/scripts/roms-partition ${INSTALL}/usr/lib/archr/
-    sed -e "s/@DISTRONAME@/${DISTRONAME}/g" \
+    sed -e "s/@DISTRO_PRETTYNAME@/${DISTRO_PRETTYNAME:-${DISTRONAME}}/g" \
+        -e "s/@DISTRONAME@/${DISTRONAME}/g" \
         -i ${INSTALL}/usr/lib/archr/fs-resize
 
   mkdir -p ${INSTALL}/etc
@@ -249,7 +250,8 @@ makeinstall_init() {
   fi
   chmod 755 ${INSTALL}/device.init
 
-  sed -e "s/@DISTRONAME@/${DISTRONAME}/g" \
+  sed -e "s/@DISTRO_PRETTYNAME@/${DISTRO_PRETTYNAME:-${DISTRONAME}}/g" \
+      -e "s/@DISTRONAME@/${DISTRONAME}/g" \
       -e "s/@DEVICENAME@/${DEVICE}/g" \
       -e "s/@KERNEL_NAME@/${KERNEL_NAME}/g" \
       -i ${INSTALL}/init

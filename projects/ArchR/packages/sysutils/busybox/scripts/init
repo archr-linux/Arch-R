@@ -660,7 +660,7 @@ recovery_mode() {
   echo "0x0104" > ${g}/idProduct
   mkdir ${g}/strings/0x409
   echo "00000000" > ${g}/strings/0x409/serialnumber
-  echo "ArchR" > ${g}/strings/0x409/manufacturer
+  echo "@DISTRO_PRETTYNAME@" > ${g}/strings/0x409/manufacturer
   echo "RECOVERY" > ${g}/strings/0x409/product
   mkdir ${g}/configs/c.1
   echo 120 > ${g}/configs/c.1/MaxPower
@@ -718,7 +718,7 @@ force_fsck() {
     if [ $(( ${FSCK_RET} & 8 )) -eq 8 ]; then
       # fubar
       echo "Forced fsck failed. Your system is broken beyond repair"
-      echo "Please re-install @DISTRONAME@"
+      echo "Please re-install @DISTRO_PRETTYNAME@"
       echo ""
       echo "Press enter to shutdown now"
       echo ""
@@ -1063,7 +1063,7 @@ check_update() {
   echo "${UPDATE_TAR} ${UPDATE_IMG} ${UPDATE_IMG_GZ}" 2>&1 | grep @DISTRONAME@ 2>&1 >/dev/null
   if [ "$?" -ne "0" ]
   then
-    echo "Unsupported operating system update.  Please only use @DISTRONAME@ update packages with this distribution."
+    echo "Unsupported operating system update.  Please only use @DISTRO_PRETTYNAME@ update packages with this distribution."
     do_cleanup
     StartProgress countdown "Reboot in 5s... " 5 "now"
     reboot
