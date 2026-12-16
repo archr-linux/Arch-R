@@ -2,15 +2,12 @@
 /*
  * AISLPC RG43H PRO, 4.3" 1024x768 MIPI-DSI panel, horizontal case (Arch R).
  *
- * The same rk3562-ro520c board as the RG43V PRO: the factory DTB of an
- * RG43H PRO ("AISLPC RG43H Pro", AIC8800D80 Wi-Fi/BT) carries the same
- * panel, buttons, battery, Wi-Fi and stick LED MCU. The one difference
- * found is the left stick: the vertical case mounts it turned, so the
- * RG43V PRO inverts both of its axes; in the horizontal case its raw
- * values already have the R36S orientation, so it is not inverted here.
+ * The factory v10 and v14 trees share the RG43V PRO panel, buttons
+ * and battery. The horizontal case leaves both left stick axes in
+ * their native orientation and moves the green charge LED to GPIO3_A6.
  *
- * Tested on an RG43H PRO (AIC8800D80 board) with the 3.2.0 image and this
- * device tree: display, left stick, Wi-Fi, Bluetooth and power off.
+ * The contributor tested the stick change on an AIC8800D80 unit with
+ * the 3.2.0 image, including display, Wi-Fi, Bluetooth and power off.
  */
 
 #include "rk3562-aislpc-rg43v-pro.dts"
@@ -23,4 +20,13 @@
 &joypad {
 	/delete-property/ invert-absx;
 	/delete-property/ invert-absy;
+};
+
+&{/leds/led-0} {
+	gpios = <&gpio3 RK_PA6 GPIO_ACTIVE_HIGH>;
+};
+
+&charge_led_pins {
+	rockchip,pins = <3 RK_PA6 RK_FUNC_GPIO &pcfg_pull_up>,
+			<3 RK_PA1 RK_FUNC_GPIO &pcfg_pull_up>;
 };

@@ -7,6 +7,7 @@
 
 PKG_NAME="u-boot"
 PKG_VERSION="1.0"
+PKG_REV="1"
 PKG_LICENSE="GPL"
 PKG_SITE="https://github.com/archr-linux/Arch-R"
 PKG_URL=""
