@@ -13,4 +13,9 @@ mkdir -p /run/${SVC}
 if grep -qx '  map to guest = Bad User' /storage/.config/${CONF} 2>/dev/null; then
   sed -i 's/^  map to guest = Bad User$/  map to guest = Never/' /storage/.config/${CONF}
 fi
+# The name Windows shows next to the console became ArcherOS; a copy that
+# still has the old line moves with it, one the user changed stays.
+if grep -qx '  server string = ArchR' /storage/.config/${CONF} 2>/dev/null; then
+  sed -i 's/^  server string = ArchR$/  server string = ArcherOS/' /storage/.config/${CONF}
+fi
 ln -s /etc/${SVC}/${CONF} /run/${SVC}/${CONF}

@@ -2,6 +2,7 @@
 
 PKG_NAME="umtprd"
 PKG_VERSION="1.6.8"
+PKG_REV="2"
 PKG_SHA256="e0b3c308016595a5d956eaaa086d3bfe4c9af2270857181695338df9affb3574"
 PKG_LICENSE="GPL-3.0+"
 PKG_SITE="https://github.com/viveris/uMTP-Responder/"
