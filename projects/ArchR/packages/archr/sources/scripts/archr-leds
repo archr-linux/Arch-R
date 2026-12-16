@@ -36,7 +36,7 @@
 #     blue:status (heartbeat) and red:charging (GPIO0_B5).
 #   MagicX XU10 / XU Mini M, GameForce Chi: red:charging; their status LED
 #     starts dark, it is not a power LED.
-#   AISLPC RG43V PRO / RG52 MINI: no power LED; red:charging-1.
+#   AISLPC RG43V PRO / RG43H PRO / RG52 MINI: no power LED; red:charging-1.
 #   Others (RG351M/V, RGB10X, RGB20S: the JELOS quirks put a bicolor on
 #     gpio77 where the device tree has none; BatleXP G350: no LEDs): none.
 
@@ -79,7 +79,7 @@ case "${MODEL}" in
   "MagicX XU10" | "MagicX XU Mini M" | "GameForce Chi")
     ALERT=$(led red:charging)
     ;;
-  "AISLPC RG43V PRO"* | "AISLPC RG52 MINI"*)
+  "AISLPC RG43V PRO"* | "AISLPC RG43H PRO"* | "AISLPC RG52 MINI"*)
     ALERT=$(led "red:charging*")
     ;;
 esac

@@ -103,6 +103,13 @@ leds alert start
 leds alert stop
 check "RG43V: the red LED back dark" "$(state red:charging-1)" "none 0"
 check "RG43V: green untouched" "$(state green:charging-0)" "none 0"
+console "AISLPC RG43H PRO" "green:charging-0 none 1 1" "red:charging-1 none 0 1"
+check "RG43H: blink only" "$(caps)" "blink "
+leds alert start
+check "RG43H: blink on red" "$(state red:charging-1)" "timer 0"
+check "RG43H: green untouched" "$(state green:charging-0)" "none 1"
+leds alert stop
+check "RG43H: red restored" "$(state red:charging-1)" "none 0"
 console "AISLPC RG52 MINI" "red:charging-1 none 0 1"
 check "RG52 MINI: blink only" "$(caps)" "blink "
 console "Anbernic RG351M" "red:charging none 0 1"
