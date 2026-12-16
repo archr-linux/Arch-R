@@ -45,6 +45,7 @@ mod	libertas_tf_usb	Marvell Libertas 8388	wifi	2.4
 mod	usb8xxx	Marvell Libertas 8388	wifi	2.4
 mod	aic_load_fw_usb	AIC8800	wifi	2.4	aic8800DC
 mod	aic8800_fdrv_usb	AIC8800	wifi	2.4	aic8800DC
+mod	zt9101_ztopmac_usb	ZTop ZT9101	wifi	2.4
 mod	btusb	Bluetooth USB	bt	bt
 id	0bda:0179	Realtek RTL8188ETV	wifi	2.4
 id	0bda:f179	Realtek RTL8188FTV	wifi	2.4

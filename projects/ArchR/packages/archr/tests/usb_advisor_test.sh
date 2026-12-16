@@ -31,7 +31,7 @@ check() {
 LIB="${T}/lib"
 M="${LIB}/modules/6.12.0"
 mkdir -p "${M}/kernel" "${LIB}/firmware/mediatek" "${LIB}/firmware/rtl_bt" "${T}/bin"
-for ko in 8188eu rtl8xxxu mt7663u mt7601u btusb btrtl 8821cu; do : >"${M}/kernel/${ko}.ko"; done
+for ko in 8188eu rtl8xxxu mt7663u mt7601u btusb btrtl 8821cu zt9101_ztopmac_usb; do : >"${M}/kernel/${ko}.ko"; done
 cat >"${M}/modules.alias" <<'EOF'
 alias usb:v0BDAp0179d*dc*dsc*dp*ic*isc*ip*in* 8188eu
 alias usb:v0BDAp0179d*dc*dsc*dp*icFFiscFFipFFin* rtl8xxxu
@@ -39,6 +39,7 @@ alias usb:v0E8Dp7663d*dc*dsc*dp*icFFiscFFipFFin* mt7663u
 alias usb:v148Fp7601d*dc*dsc*dp*ic*isc*ip*in* mt7601u
 alias usb:v*p*d*dcE0dsc01dp01ic*isc*ip*in* btusb
 alias usb:v0BDApC811d*dc*dsc*dp*icFFiscFFipFFin* 8821cu
+alias usb:v350Bp9101d*dc*dsc*dp*icFFiscFFipFFin* zt9101_ztopmac_usb
 alias pci:v00001234d* notusb
 EOF
 cat >"${T}/bin/modinfo" <<'EOF'
@@ -47,6 +48,7 @@ case "$3" in
   */mt7663u.ko) printf 'mediatek/mt7663pr2h.bin\nmediatek/mt7663_n9_v3.bin\n' ;;
   */mt7601u.ko) echo mt7601u.bin ;;
   */rtl8xxxu.ko) printf 'rtlwifi/rtl8188eufw.bin\nrtlwifi/rtl8723bu_bt.bin\n' ;;
+  */zt9101_ztopmac_usb.ko) echo zt9101/ZT9101_fw_c1ab8ba.bin ;;
   */btrtl.ko) printf 'rtl_bt/rtl8761b_fw.bin\nrtl_bt/rtl8852bs_fw.bin\n' ;;
 esac
 EOF
@@ -56,12 +58,16 @@ chmod +x "${T}/bin/modinfo"
 printf '#!/bin/sh\necho "$*" >>"%s/paste-calls"\nexit 1\n' "${T}" >"${T}/bin/paste"
 chmod +x "${T}/bin/paste"
 advisor() { PATH="${T}/bin:${PATH}" bash "${SCRIPT}" "$@"; }
+mkdir -p "${LIB}/firmware/zt9101"
+: >"${LIB}/firmware/zt9101/ZT9101_fw_c1ab8ba.bin"
 : >"${LIB}/firmware/mt7601u.bin"
 : >"${LIB}/firmware/rtl_bt/rtl8761b_fw.bin"
 : >"${LIB}/firmware/rtl_bt/rtl8761b_config.bin"
 OUT="${T}/usr/share/archr/usb-advisor.tsv"
 advisor gen "${LIB}" "${CHIPS}" "${OUT}" 2026-10-30
 check "gen dates the table" 'head -n1 "${OUT}" | grep -qx "date	2026-10-30"'
+check "ZTop USB interface and firmware" \
+  'grep -qx "dev	350b:9101	ZTop ZT9101	wifi	2.4	zt9101_ztopmac_usb	ok" "${OUT}"'
 check "two drivers for one ID, one enough" \
   'grep -qx "dev	0bda:0179	Realtek RTL8188ETV	wifi	2.4	8188eu,rtl8xxxu	ok" "${OUT}" ||
    grep -qx "dev	0bda:0179	Realtek RTL8188ETV	wifi	2.4	rtl8xxxu,8188eu	ok" "${OUT}"'

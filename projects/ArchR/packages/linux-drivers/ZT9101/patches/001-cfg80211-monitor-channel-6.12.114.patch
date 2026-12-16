@@ -1,0 +1,13 @@
+ZT9101: match the set_monitor_channel backport in Linux 6.12.114
+
+The RK3326 kernel already passes the net_device argument from 6.13.
+
+--- a/ZT9101_android_V1.2.1800.20241115/os/linux/cfg80211/zt_cfg80211.c
++++ b/ZT9101_android_V1.2.1800.20241115/os/linux/cfg80211/zt_cfg80211.c
+@@ -3092,5 +3092,5 @@
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 6, 0))
+ static zt_s32 _set_monitor_channel(struct wiphy *wiphy
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0))
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 114))
+                                    , struct net_device *dev
+ #endif
