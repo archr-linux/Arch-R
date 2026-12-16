@@ -146,7 +146,7 @@ printf '\x52\x4b\x33\x26\x91\xfe\x21\x55\x52\x4b\x43\x33\x35\x30\x30\x34\x00\x00
   >"${R}/sys/bus/nvmem/devices/rockchip-otp0/nvmem"
 
 fake() { printf '#!/bin/sh\n%s\n' "$2" >"${TMP}/bin/$1"; chmod +x "${TMP}/bin/$1"; }
-fake journalctl 'case "$*" in *list-boots*) echo "  0 abc Fri"; echo " -1 def Thu";; *-b\ -1*) echo "previous boot psk=SECRET-prev";; *) echo "iwd: PreSharedKey: SECRET-journal"; echo "kernel: normal line";; esac'
+fake journalctl 'case "$*" in *list-boots*) echo "  0 abc Fri"; echo " -1 def Thu";; *-b\ -1*) echo "previous boot psk=SECRET-prev";; *-u\ archr-playerd*) echo "archr-playerd: tuya: device list: HTTP 200 code=1004 msg=sign invalid"; echo "archr-playerd: tuya access_token=SECRET-tuya";; *) echo "iwd: PreSharedKey: SECRET-journal"; echo "kernel: normal line";; esac'
 fake dmesg 'echo "[1.0] rk817: ok Authorization: SECRET-dmesg"'
 fake systemctl 'echo "archr-broken.service loaded failed failed"'
 fake iwctl 'echo "Connected network MinhaCasa"'
@@ -171,6 +171,7 @@ check "compressed pstore left out" "$(find "${X}" -name '*.enc.z' | wc -l)" "0"
 for want in MinhaCasa pcsx_rearmed_libretro.so archr-broken.service duckstation-sa \
   "R36S" 'video_driver = "gl"' "Kernel panic" "Running: retroarch" "kernel: normal line" \
   'input_enable_hotkey = "nul"' 'input_enable_hotkey_btn = "nul"' 'keyboard_layout = "us"' \
+  "tuya: device list: HTTP 200 code=1004" \
   "hotkey_enable=1" "middle line kept" "a session log line kept" "Aborted, a session path kept" "Caf" "Pok" "nameserver 9.9.9.9" "oops" "before=1" 'theme = "default"' "system.loglevel=verbose"; do
   if grep -raqF -- "${want}" "${X}"; then echo "ok   keeps ${want}"; else echo "FAIL lost ${want}"; FAILED=1; fi
 done
@@ -188,6 +189,9 @@ check "a value over lines takes the rest of the file" \
   "$(tr '\n' '|' <"${X}/logs/runemu-debug.log")" \
   '### /var/log/runemu-debug.log|before=1|{"secret=<removed>|<resto do arquivo removido>|'
 check "private key takes the rest" "$(tail -n 1 "${X}/pstore/console-ramoops-0")" "<resto do arquivo removido>"
+# The player's daemon has its own file: its last lines (Casa Smart's steps)
+# even when the boot's journal is longer than the cap.
+check "player daemon log file" "$(grep -ac 'tuya: device list' "${X}/logs/archr-playerd.txt" 2>/dev/null)" "1"
 check "no temporary files left" "$(find "${R}/storage/roms/relatorios" -name '*.part' | wc -l)" "0"
 
 # --osd: a card as it starts and one with the result; none without it.
