@@ -51,8 +51,6 @@ ADDITIONS = (
 
 def patch(text):
     """Return the patched text, or None when nothing changes."""
-    if MARK in text:
-        return None
     lines = text.split("\n")
     for anchor, added in ADDITIONS:
         try:
@@ -60,8 +58,15 @@ def patch(text):
         except ValueError:
             # Another PortMaster layout: leave the file as it is.
             return None
-        lines[at + 1:at + 1] = list(added)
-    return "\n".join(lines)
+        at += 1
+        # An older Arch R release may have registered only some models.
+        # Keep its marker and existing rows, including local additions.
+        if lines[at:at + 1] == [added[0]]:
+            at += 1
+            added = [row for row in added[1:] if row not in lines]
+        lines[at:at] = added
+    result = "\n".join(lines)
+    return result if result != text else None
 
 
 def main():
