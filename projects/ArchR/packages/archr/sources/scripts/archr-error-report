@@ -257,7 +257,7 @@ queue() {
   done
   _tmp="${DIR}/.${_name}"
   {
-    echo "ArchR error report"
+    echo "ArcherOS error report"
     echo "when: $(date '+%F %T %z')"
     _id=$(console_id) && echo "console: ${_id}"
     "${_build}" "$@"

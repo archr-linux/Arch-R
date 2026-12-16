@@ -1,5 +1,5 @@
 [Unit]
-Description=ArchR clock chip read as the Gregorian calendar, once (#89)
+Description=ArcherOS clock chip read as the Gregorian calendar, once (#89)
 DefaultDependencies=no
 RequiresMountsFor=/storage /var/log
 After=systemd-journald.service systemd-journal-flush.service

@@ -12,6 +12,6 @@ Type = Path
 Target = usr/share/archr/image-files/*
 
 [Action]
-Description = Updating Arch R system files...
+Description = Updating ArcherOS system files...
 When = PostTransaction
 Exec = /usr/bin/archr-image-files

@@ -1,5 +1,5 @@
 [Unit]
-Description=Timer to report anonymous ArchR install statistics
+Description=Timer to report anonymous ArcherOS install statistics
 ConditionPathExists=/var/lib/archr/services/stats.enabled
 
 [Timer]

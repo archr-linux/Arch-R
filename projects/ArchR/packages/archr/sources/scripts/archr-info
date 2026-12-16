@@ -121,7 +121,7 @@ esac
 
 echo "SYSTEM INFORMATION:"
 echo "DEVICE: ${QUIRK_DEVICE}"
-echo "OPERATING SYSTEM: ${OS_NAME} Linux"
+echo "OPERATING SYSTEM: ArcherOS"
 # ID_LIKE in /etc/os-release tags ArchR as part of the arch family;
 # expose it so users know which package conventions apply (pacman,
 # AUR-style PKGBUILDs, etc.) without having to cat /etc/os-release.

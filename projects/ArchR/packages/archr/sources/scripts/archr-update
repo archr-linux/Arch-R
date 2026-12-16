@@ -483,7 +483,7 @@ ensure_key() {
     [ -s /etc/pacman.d/gnupg/trustdb.gpg ] || pacman-key --init >>"${UPDATE_LOG}" 2>&1
     pacman-key --populate archr >>"${UPDATE_LOG}" 2>&1
     if LC_ALL=C pacman-key --list-keys "${ARCHR_KEY}" >/dev/null 2>&1; then
-        logf "keyring: Arch R key loaded"
+        logf "keyring: ArcherOS key loaded"
         return 0
     fi
     if [ "$(date +%s)" -lt "${ARCHR_KEY_SINCE}" ]; then
@@ -501,10 +501,10 @@ ensure_key() {
        pacman-key --init >>"${UPDATE_LOG}" 2>&1 &&
        pacman-key --populate archr >>"${UPDATE_LOG}" 2>&1 &&
        LC_ALL=C pacman-key --list-keys "${ARCHR_KEY}" >/dev/null 2>&1; then
-        logf "keyring: new keyring made, Arch R key loaded (old one in ${gnupg}.broken)"
+        logf "keyring: new keyring made, ArcherOS key loaded (old one in ${gnupg}.broken)"
         return 0
     fi
-    fail keyring "The Arch R package key could not be loaded."
+    fail keyring "The ArcherOS package key could not be loaded."
 }
 
 # A console whose RTC lost its time boots in the past, and an offline update
@@ -1247,7 +1247,7 @@ check_delta() {
     tar -xOf "${tar}" archr-delta.txt 2>/dev/null | head -c 4194304 | tr -d '\r' >"${WORK}/delta/manifest"
     tar -xOf "${tar}" archr-delta.txt.sig 2>/dev/null | head -c 65536 >"${WORK}/delta/manifest.sig"
     [ -s "${WORK}/delta/manifest" ] && [ -s "${WORK}/delta/manifest.sig" ] ||
-        fail offline-invalid "This is not a readable Arch R update file; copy it again."
+        fail offline-invalid "This is not a readable ArcherOS update file; copy it again."
     clock_from_bundle
     ensure_key
     # GOODSIG (a good signature by a valid key) and VALIDSIG, whose last
@@ -1256,7 +1256,7 @@ check_delta() {
         --verify "${WORK}/delta/manifest.sig" "${WORK}/delta/manifest" 2>>"${UPDATE_LOG}")"
     signer="$(printf '%s\n' "${status}" | awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" { print $NF; exit }')"
     if ! printf '%s\n' "${status}" | grep -q '^\[GNUPG:\] GOODSIG ' || [ "${signer}" != "${ARCHR_KEY}" ]; then
-        fail offline-invalid "The update file was refused: its manifest is not signed by Arch R." \
+        fail offline-invalid "The update file was refused: its manifest is not signed by ArcherOS." \
             "$(printf '%s\n' "${status}" | grep -m 1 'BADSIG\|ERRSIG\|EXPKEYSIG\|REVKEYSIG\|NO_PUBKEY')"
     fi
     m_id="$(sed -n 's/^id=//p' "${WORK}/delta/manifest" | head -n 1)"
@@ -1358,7 +1358,7 @@ cmd_update_offline() {
     esac
     emit "\"phase\":\"extract\",\"bytes\":0,\"total\":${TOTAL},\"percent\":0"
     { [ "${TOTAL}" -gt 0 ] && read_manifest "${tar}" && bundle_listing_ok "${tar}"; } ||
-        fail offline-invalid "This is not a readable Arch R update file; copy it again."
+        fail offline-invalid "This is not a readable ArcherOS update file; copy it again."
     [ "${B_CHANNEL}" = "${OFFLINE_CHANNEL}" ] ||
         fail offline-invalid "This update file is for the ${B_CHANNEL} channel; this console is on ${OFFLINE_CHANNEL}."
     current="$(installed_update_id)"
@@ -1390,7 +1390,7 @@ cmd_update_offline() {
     ensure_key
     # -yy: the bundle's db replaces the synced one whatever their dates.
     logged "${WORK}/sync" pacman -Syy --noconfirm --color never "${PACMAN_ARGS[@]}" ||
-        fail offline-invalid "The update file was refused: its package database is damaged or not signed by Arch R." \
+        fail offline-invalid "The update file was refused: its package database is damaged or not signed by ArcherOS." \
             "$(last_error "${WORK}/sync")"
     targets="$(list_targets)" ||
         fail sync "Cannot list the upgrade." "$(last_error "${WORK}/targets")"
@@ -1457,7 +1457,7 @@ cmd_update() {
 cmd_info() {
     local release
     release="$(system_release)"
-    echo "OS:         ${OS_NAME:-ArchR} ${release:+v${release} · }$(os_version)"
+    echo "OS:         ArcherOS ${release:+v${release} · }$(os_version)"
     echo "Build:      ${OS_BUILD:-?}"
     echo "Channel:    ${BRANCH}"
     echo "Mirror:     ${REPO}/${TAG}"

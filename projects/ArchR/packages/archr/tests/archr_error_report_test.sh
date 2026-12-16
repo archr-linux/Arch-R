@@ -97,6 +97,7 @@ F=$(find "${Q}" -name '*.txt' | head -n 1)
 N=${F##*/}
 if [[ "${N}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.txt$ ]]; then echo "ok   name ${N}"; else echo "FAIL name ${N}"; FAILED=1; fi
 field() { sed -n "s/^$1: //p" "${F}" | head -n 1; }
+check "first line names ArcherOS" "$(head -n 1 "${F}")" "ArcherOS error report"
 check "event" "$(field event)" "game"
 check "what" "$(field what)" "retroarch/mupen64plus_next"
 check "system with its name" "$(field system)" "n64 (Nintendo 64)"

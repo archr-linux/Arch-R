@@ -260,7 +260,7 @@ async def connect_device(path, address, properties, forceConnect, filter):
         await doConnect(path, devName, shortDevName)
 
 # Phones and PCs list the console by the adapter's alias, which was the
-# hostname ("archr"). Show the model instead: "R36S Arch R", from the
+# hostname ("archr"). Show the model instead: "R36S ArcherOS", from the
 # device tree model without the maker ("Game Console R36S" -> "R36S").
 MAKERS = ("Game Console ", "Anbernic ", "Powkiddy ", "MagicX ", "Gameforce ", "Generic ")
 
@@ -275,7 +275,7 @@ async def name_adapter():
             model = model[len(maker):]
             break
     try:
-        gadapter.Alias = f"{model} Arch R" if model else "Arch R"
+        gadapter.Alias = f"{model} ArcherOS" if model else "ArcherOS"
         await ravel.set_prop_flush(gadapter)
     except Exception as e:
         logging.error(f"Failed to name the adapter: {e}")

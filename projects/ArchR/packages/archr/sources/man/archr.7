@@ -1,15 +1,15 @@
-.TH ARCHR 7 "2026-06-23" "ArchR" "ArchR Manual"
+.TH ARCHR 7 "2026-06-23" "ArcherOS" "ArcherOS Manual"
 .SH NAME
-archr \- overview of the ArchR distribution
+archr \- overview of the ArcherOS distribution
 .SH DESCRIPTION
-.B ArchR
+.B ArcherOS
 is a Linux distribution targeted at the Rockchip RK3326 handheld console family
 (R36S, K36, MagicX XU10, Soysauce/Y3506 and clones).
 It boots from a microSD card, runs archr-launcher as its front end,
 and ships a curated catalogue of emulators, RetroAchievements integration,
 PortMaster compatibility and panel auto-detection via DTBO overlays.
 .PP
-ArchR follows the Arch Linux family conventions (
+ArcherOS follows the Arch Linux family conventions (
 .BR ID_LIKE =arch
 in
 .IR /etc/os-release ", "
@@ -81,7 +81,7 @@ kernel crash and send it to arch-r.io once online; one report per error,
 ten a day. Off with
 .BR system.error_reports=0 .
 .SH ENVIRONMENT
-ArchR scripts read filesystem paths through the
+ArcherOS scripts read filesystem paths through the
 .B ARCHR_*
 family of variables, exported by
 .IR /etc/profile.d/010-archr-fhs .
@@ -144,7 +144,7 @@ target
 Distribution identity (NAME, ID, ID_LIKE, VERSION_ID).
 .TP
 .I /etc/archr-release
-Empty sentinel file. Detected by third-party tools to recognize ArchR as Arch
+Empty sentinel file. Detected by third-party tools to recognize ArcherOS as Arch
 family. Equivalent to
 .IR /etc/arch-release
 on Arch Linux.

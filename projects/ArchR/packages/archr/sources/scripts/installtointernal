@@ -124,7 +124,7 @@ dd if=/dev/zero of="${DEVICE}${UD_NUM}" bs=1M count=8 &>/dev/null
 RK_NUM=$(( UD_NUM + 1 ))
 RK_START_MB=$NEW_UD_END_MB
 RK_END_MB=$(( RK_START_MB + 2048 ))  # 2 GiB
-echo "Creating ArchR partition #$RK_NUM (${RK_START_MB}MiB–${RK_END_MB}MiB)..."
+echo "Creating ArcherOS partition #$RK_NUM (${RK_START_MB}MiB–${RK_END_MB}MiB)..."
 parted -a optimal -s "$DEVICE" \
   mkpart primary fat32 "${RK_START_MB}MiB" "${RK_END_MB}MiB"
 parted -s "$DEVICE" name "$RK_NUM" ArchR
@@ -164,7 +164,7 @@ mount "${DEVICE}${RK_NUM}" "$TMP_ArchR"
 mount "${DEVICE}${ST_NUM}" "$TMP_STORAGE"
 
 # 11) Copy files to ArchR partition, then sync
-echo "Copying flash files to ArchR..."
+echo "Copying flash files to the ArcherOS partition..."
 cp -a "$FLASH_DIR"/. "$TMP_ArchR"/
 sync
 
@@ -206,7 +206,7 @@ st_sz=$(get_gb "${DEVICE}${ST_NUM}")
 
 echo "Done. New partitions:"
 echo "  Android userdata: ${DEVICE}${UD_NUM} (${ud_sz} GB)"
-echo "  ArchR : ${DEVICE}${RK_NUM} (${rk_sz} GB)"
+echo "  ArcherOS : ${DEVICE}${RK_NUM} (${rk_sz} GB)"
 echo "  STORAGE : ${DEVICE}${ST_NUM} (${st_sz} GB)"
 echo
-echo "ArchR Installation to internal UFS was successful. You can now reboot and remove your SD card."
+echo "ArcherOS installation to internal UFS was successful. You can now reboot and remove your SD card."

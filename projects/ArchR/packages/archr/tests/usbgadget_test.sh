@@ -216,6 +216,8 @@ unit_up() { kill -0 "$(cat "${T}/unit-usbgadget-internet" 2>/dev/null)" 2>/dev/n
 gadget prepare >/dev/null 2>&1
 check "prepare: NCM with its OS descriptor served" \
   '[ -d "${CFG}/cdc/functions/ncm.usb0" ] && [ -L "${CFG}/cdc/os_desc/c.1" ] && [ "$(cat "${CFG}/cdc/functions/ncm.usb0/os_desc/interface.ncm/compatible_id")" = WINNCM ]'
+check "prepare: the PC sees ArcherOS as the maker (os-release keeps OS_NAME=ArchR)" \
+  '[ "$(cat "${CFG}/cdc/strings/0x409/manufacturer")" = ArcherOS ]'
 
 gadget network >/dev/null 2>&1
 check "network: started" '[ $? = 0 ]'

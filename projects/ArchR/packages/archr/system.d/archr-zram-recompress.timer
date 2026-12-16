@@ -1,5 +1,5 @@
 [Unit]
-Description=ArchR compressed memory: second tier every 5 minutes
+Description=ArcherOS compressed memory: second tier every 5 minutes
 
 [Timer]
 OnBootSec=10min
