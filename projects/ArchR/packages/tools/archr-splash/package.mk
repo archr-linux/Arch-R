@@ -2,8 +2,8 @@
 # Copyright (C) 2025 ArchR (https://github.com/archr-linux/Arch-R)
 
 PKG_NAME="archr-splash"
-PKG_VERSION="0abab9323e4dd5189f09de9cc15b0191cd7473bb"
-PKG_SHA256="d4e22c0001b2161f0815086f281a4977c33c8e5e1b0b192ffcac5593c8f94ea8"
+PKG_VERSION="d6311d610ed284d71bd7388035897e05298c9bf7"
+PKG_SHA256="f4e2f31200d8eabee7a5a18c1792bca55e94b70e191813a1594978ea48ca04a9"
 PKG_LICENSE="GPL"
 PKG_SITE="https://arch-r.io"
 PKG_URL="https://github.com/archr-linux/${PKG_NAME}/archive/${PKG_VERSION}.tar.gz"
@@ -26,8 +26,10 @@ makeinstall_target() {
   # The player that runs at boot is the initramfs copy, built into the
   # kernel image: until linux is rebuilt it still opens odyssey-<width>.anim.
   # Same art box (16:9), so the old player shows the new art through these.
+  # The 4:3 art (archeros-<w>x<h>.anim) is only read by the new player.
   for f in ${INSTALL}/usr/share/archr-splash/archeros-*.anim; do
     f=$(basename ${f})
+    case ${f} in *x*.anim) continue ;; esac
     ln -sf ${f} ${INSTALL}/usr/share/archr-splash/odyssey-${f#archeros-}
   done
 }

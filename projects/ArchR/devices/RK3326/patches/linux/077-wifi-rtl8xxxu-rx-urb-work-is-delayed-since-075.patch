@@ -1,0 +1,19 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] wifi: rtl8xxxu: rx_urb_wq is delayed work since 075
+
+Patch 075 (upstream 2f77c66694108) turns rx_urb_wq into a delayed_work;
+the disconnect path of patch 058 cancels it as plain work.
+
+---
+diff --git a/drivers/net/wireless/realtek/rtl8xxxu/core.c b/drivers/net/wireless/realtek/rtl8xxxu/core.c
+--- a/drivers/net/wireless/realtek/rtl8xxxu/core.c
++++ b/drivers/net/wireless/realtek/rtl8xxxu/core.c
+@@ -8082,7 +8082,7 @@
+ 	 * mac80211 calls no stop after a failed start: the watchdog kept
+ 	 * re-arming and outlived ieee80211_free_hw() below.
+ 	 */
+-	cancel_work_sync(&priv->rx_urb_wq);
++	cancel_delayed_work_sync(&priv->rx_urb_wq);
+ 	cancel_work_sync(&priv->c2hcmd_work);
+ 	cancel_delayed_work_sync(&priv->ra_watchdog);
+ 	cancel_delayed_work_sync(&priv->update_beacon_work);
