@@ -14,8 +14,12 @@ BOOTLOG="/var/log/boot.log"
 # overwrites the marker.
 BOOT_LAST_STEP="/storage/.boot_last_step"
 
+# No date process per line (a fork each, ~60 a boot, while the boot fights
+# for the CPU); the seconds since the kernel started time every script.
 log() {
-  echo "$(date): Autostart: $*" >>${BOOTLOG} 2>&1
+  local up=
+  read -r up _ </proc/uptime 2>/dev/null
+  printf '%(%a %b %e %T %Z %Y)T [%s]: Autostart: %s\n' -1 "${up}" "$*" >>${BOOTLOG} 2>&1
 }
 
 trace_step() {
