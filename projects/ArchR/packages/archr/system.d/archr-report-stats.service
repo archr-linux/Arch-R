@@ -1,5 +1,5 @@
 [Unit]
-Description=Report anonymous ArchR install statistics
+Description=Report anonymous ArcherOS install statistics
 
 [Service]
 Type=oneshot

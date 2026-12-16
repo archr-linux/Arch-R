@@ -1,5 +1,5 @@
 [Unit]
-Description=ArchR critical and low battery guard
+Description=ArcherOS critical and low battery guard
 RequiresMountsFor=/storage
 After=archr-automount.service
 ConditionPathExists=/sys/class/power_supply/battery/capacity

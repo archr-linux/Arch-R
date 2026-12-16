@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="146"
+PKG_REV="147"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -24,7 +24,7 @@ PKG_URL=""
 # upterm: archr-remote-support (Settings › System › Remote support).
 PKG_DEPENDS_TARGET="toolchain autostart mergerfs drm_tool upterm archr-splash"
 PKG_PACMAN_DEPENDS="upterm archr-splash"
-PKG_LONGDESC="Arch R Meta Package"
+PKG_LONGDESC="ArcherOS Meta Package"
 PKG_TOOLCHAIN="make"
 
 make_target() {
@@ -85,7 +85,7 @@ makeinstall_target() {
         <system>
                 <name>tools</name>
                 <fullname>Tools</fullname>
-                <manufacturer>ArchR</manufacturer>
+                <manufacturer>ArcherOS</manufacturer>
                 <release>2024</release>
                 <hardware>system</hardware>
                 <path>/storage/.config/modules</path>

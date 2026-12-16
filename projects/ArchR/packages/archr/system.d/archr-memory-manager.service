@@ -1,5 +1,5 @@
 [Unit]
-Description=ArchR Memory Manager
+Description=ArcherOS Memory Manager
 # Run AFTER /storage is mountable so we can read /storage/.config/swap.conf
 # for user overrides. RequiresMountsFor pulls in the mount automatically.
 After=local-fs.target archr-automount.service

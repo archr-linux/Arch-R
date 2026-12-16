@@ -10,6 +10,6 @@ Type = Package
 Target = archr-launcher
 
 [Action]
-Description = Restarting the Arch R overlay...
+Description = Restarting the ArcherOS overlay...
 When = PostTransaction
 Exec = /bin/sh -c 'pgrep -x archr-osd >/dev/null || exit 0; s=$(ls /var/run/0-runtime-dir/sway-ipc.*.sock 2>/dev/null | head -n 1); [ -S "$s" ] || exit 0; pkill -x archr-osd; sleep 0.5; SWAYSOCK="$s" swaymsg exec archr-osd >/dev/null 2>&1; true'

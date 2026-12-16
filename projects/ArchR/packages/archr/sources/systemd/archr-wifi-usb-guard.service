@@ -1,5 +1,5 @@
 [Unit]
-Description=ArchR: re-plug a USB Wi-Fi adapter that fails every join after a warm reboot
+Description=ArcherOS: re-plug a USB Wi-Fi adapter that fails every join after a warm reboot
 After=iwd.service
 Wants=iwd.service
 

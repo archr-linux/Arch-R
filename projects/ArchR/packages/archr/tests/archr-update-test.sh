@@ -767,6 +767,8 @@ ARGS=(update --from "${CARD}/archr-update.tar")
 OUT=$(run)
 check "invalid tar: offline-invalid, exit 75 (the user's file, not a fault)" "$?|$(field reason <<<"${OUT}")|$(field changed <<<"${OUT}")" "75|offline-invalid|false"
 check "invalid tar: pacman not run" "$(cat "${TMP}/calls" 2>/dev/null | grep -c 'pacman -S')" 0
+check "invalid tar: the message names ArcherOS" "$(field message <<<"${OUT}")" \
+  "This is not a readable ArcherOS update file; copy it again."
 ARGS=(update --from "${TMP}/nowhere.tar")
 check "no such file: offline-invalid" "$(run | field reason)" offline-invalid
 # A tar with a path in it is refused before anything is extracted.
@@ -942,6 +944,8 @@ offline_reset
 DELTA_BAD_SIG=1 delta "${CARD}/d.tar" 20261113.4 20261112.6
 OUT=$(run)
 refused "delta, bad signature: offline-invalid, nothing done" offline-invalid
+check "delta, bad signature: the message names ArcherOS" "$(field message <<<"${OUT}")" \
+  "The update file was refused: its manifest is not signed by ArcherOS."
 offline_reset
 delta "${CARD}/d.tar" 20261113.4 20261112.6
 OUT=$(run FAKE_SIGNER=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA)
@@ -1037,7 +1041,7 @@ check "release: the image's label, before the table has it" "$(run RELEASES="${T
 check "release: the image's label, the table without one" "$(run RELEASES="${TMP}/releases")" "3.1.1 - Beta 1"
 mv "${TMP}/os-release.saved" "${TMP}/os-release"
 ARGS=(info)
-check "info: the release before the version" "$(run RELEASES="${TMP}/releases" | head -n 1)" "OS:         ArchR v3.0.3 · 2.1.1"
+check "info: the release before the version" "$(run RELEASES="${TMP}/releases" | head -n 1)" "OS:         ArcherOS v3.0.3 · 2.1.1"
 
 ### ensure_key: a broken keyring (corrupt trustdb) loads nothing with
 ### --populate; with the clock right it is set aside and made again.
@@ -1064,5 +1068,21 @@ ensure_out=$(
   ensure_key && echo loaded)
 check "ensure_key: a broken keyring is made again" "${ensure_out}" loaded
 check "ensure_key: the broken one is kept aside" "$(cat "${KR}/gnupg.broken/trustdb.gpg" 2>/dev/null)" broken
+
+# The keyring that never loads: the message the user reads names ArcherOS.
+rm -rf "${KR}/gnupg" "${KR}/gnupg.broken"
+mkdir -p "${KR}/gnupg"
+echo broken >"${KR}/gnupg/trustdb.gpg"
+printf '#!/bin/bash\ncase "$1" in --list-keys) exit 1 ;; esac\nexit 0\n' >"${KR}/bin/pacman-key.never"
+chmod +x "${KR}/bin/pacman-key.never"
+ensure_msg=$(
+  PATH="${KR}/bin:${PATH}" PACMAN_GNUPG="${KR}/gnupg" UPDATE_LOG="${KR}/log"
+  pacman-key() { "${KR}/bin/pacman-key.never" "$@"; }
+  logf() { :; }
+  fail() { echo "$2"; exit 1; }
+  eval "$(sed -n '/^ARCHR_KEY=/p;/^ARCHR_KEY_SINCE=/p;/^ensure_key()/,/^}/p' "${HERE}/../sources/scripts/archr-update")"
+  ensure_key)
+check "ensure_key: the key that never loads, said with ArcherOS" "${ensure_msg}" \
+  "The ArcherOS package key could not be loaded."
 
 exit ${FAILED}

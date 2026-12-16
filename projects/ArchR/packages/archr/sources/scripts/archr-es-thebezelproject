@@ -21,7 +21,7 @@
 #
 
 readonly VERSION="20220606"
-readonly TITLE="the BezelProject for ArchR"
+readonly TITLE="the BezelProject for ArcherOS"
 readonly LOGS_DIR="/var/log"
 readonly DECORATION_DIR="/storage/roms/bezels"
 readonly ROMS_DIR="/storage/roms"

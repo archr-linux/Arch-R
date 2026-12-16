@@ -234,7 +234,7 @@ prepare_usb_network() {
     echo "0x0104" > "${g_cdc}/idProduct"
     echo "${devversion}" > "${g_cdc}/bcdDevice"
     mkdir "${g_cdc}/strings/0x409"
-    echo "${OS_NAME}" > "${g_cdc}/strings/0x409/manufacturer"
+    echo "ArcherOS" > "${g_cdc}/strings/0x409/manufacturer"
     echo "${QUIRK_DEVICE}" > "${g_cdc}/strings/0x409/product"
     echo "${SERIAL}" > "${g_cdc}/strings/0x409/serialnumber"
 
@@ -579,7 +579,7 @@ prepare_usb_mtp() {
     echo "0x0104" > "${g_mtp}/idProduct"
     echo "${devversion}" > "${g_mtp}/bcdDevice"
     mkdir "${g_mtp}/strings/0x409"
-    echo "${OS_NAME}" > "${g_mtp}/strings/0x409/manufacturer"
+    echo "ArcherOS" > "${g_mtp}/strings/0x409/manufacturer"
     echo "${QUIRK_DEVICE}" > "${g_mtp}/strings/0x409/product"
     echo "${SERIAL}" > "${g_mtp}/strings/0x409/serialnumber"
 

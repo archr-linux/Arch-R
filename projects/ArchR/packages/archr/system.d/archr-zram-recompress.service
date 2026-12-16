@@ -1,5 +1,5 @@
 [Unit]
-Description=ArchR compressed memory: idle pages to the second tier
+Description=ArcherOS compressed memory: idle pages to the second tier
 After=archr-memory-manager.service
 ConditionPathExists=/sys/block/zram0/recompress
 

@@ -155,7 +155,7 @@ show_status_json() {
 }
 
 show_status() {
-    echo "--- ArchR Memory Manager Status ---"
+    echo "--- ArcherOS Memory Manager Status ---"
     printf "System RAM:  %s MB\n" "$TOTAL_MEM_MB"
     printf "RAM Tier:    %s\n" "$([ "$IS_LOW_RAM" = true ] && echo "Low" || ([ "$IS_MID_RAM" = true ] && echo "Mid" || echo "High"))"
     printf "SoC Tier:    %s\n" "$([ "$IS_HIGH_PERF_SOC" = true ] && echo "High Performance" || echo "Standard")"

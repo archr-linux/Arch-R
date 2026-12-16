@@ -1,5 +1,5 @@
 [Unit]
-Description=ArchR battery capacity learning
+Description=ArcherOS battery capacity learning
 RequiresMountsFor=/storage
 After=archr-automount.service
 ConditionPathExists=/sys/class/power_supply/battery/charge_now
