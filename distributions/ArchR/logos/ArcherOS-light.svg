@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 290" role="img" aria-label="ArcherOS">
+<title>ArcherOS</title>
+<g transform="translate(160 145)"><g id="symbol" fill="#050C32">
+<path fill="#00BCCF" d="M0 -123 -140 123 -22 65V56H-39L0 2Z"/>
+<path fill="#0084EA" d="M0 -123 140 123 22 65V56H39L0 2Z"/>
+<path d="M-62 7H-48V21H-34V35H-48V49H-62V35H-76V21H-62Z"/>
+<circle cx="56" cy="12" r="8.5"/>
+<circle cx="72" cy="28" r="8.5"/>
+<circle cx="56" cy="44" r="8.5"/>
+<circle cx="40" cy="28" r="8.5"/>
+</g></g>
+<g id="wordmark" transform="translate(350 92) skewX(-15)">
+<path fill="#050C32" fill-rule="evenodd" d="M0 105 45 0H77L117 105H91L83 85H35L26 105ZM44 63H75L61 24Z"/>
+<path fill="#050C32" fill-rule="evenodd" d="M121 105V42L137 27H178V50H149L145 54V105Z"/>
+<path fill="#050C32" fill-rule="evenodd" d="M181 89V42L197 27H251L246 48H209L205 52V79L209 82H253L246 105H197Z"/>
+<path fill="#050C32" fill-rule="evenodd" d="M255 105V0H279V32L285 27H319L336 43V105H312V53L309 50H279V105Z"/>
+<path fill="#050C32" fill-rule="evenodd" d="M346 89V42L362 27H412L429 43V64L418 74H370V81L373 84H431L424 105H362ZM370 59H403L405 57V49L402 46H374L370 50Z"/>
+<path fill="#050C32" fill-rule="evenodd" d="M438 105V42L454 27H495V50H466L462 54V105Z"/>
+<path fill="#0076D6" fill-rule="evenodd" d="M499 88V17L516 0H577L597 18V88L580 105H517ZM524 78L529 82H568L572 78V26L568 22H529L524 26Z"/>
+<path fill="#0076D6" fill-rule="evenodd" d="M604 105 611 82H669L673 78V67L670 63H620L604 47V17L621 0H696L689 22H633L629 26V37L632 40H681L698 56V88L681 105Z"/>
+</g>
+</svg>

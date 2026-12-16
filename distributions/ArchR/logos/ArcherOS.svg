@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 290" role="img" aria-label="ArcherOS">
+
+  <title>ArcherOS</title>
+
+  <g id="symbol" fill="#050C32">
+
+    <!-- Left arrow wing -->
+    <path fill="#00F4F4" d="M160 22 20 268 138 210V201H121L160 147Z"></path>
+
+    <!-- Right arrow wing -->
+    <path fill="#00A6FF" d="M160 22 300 268 182 210V201H199L160 147Z"></path>
+
+    <!-- D-Pad -->
+    <path d="M98 152H112V166H126V180H112V194H98V180H84V166H98Z"></path>
+
+    <!-- ABXY -->
+    <circle cx="216" cy="157" r="8.5"></circle>
+    <circle cx="232" cy="173" r="8.5"></circle>
+    <circle cx="216" cy="189" r="8.5"></circle>
+    <circle cx="200" cy="173" r="8.5"></circle>
+
+  </g>
+
+  <g id="wordmark" transform="translate(350 92) skewX(-15)" fill="#FCFCFF" fill-rule="evenodd">
+
+    <!-- A -->
+    <path d="M0 105 45 0H77L117 105H91L83 85H35L26 105Z
+             M44 63H75L61 24Z"></path>
+
+    <!-- r -->
+    <path d="M121 105V42L137 27H178V50H149L145 54V105Z"></path>
+
+    <!-- c -->
+    <path d="M181 89V42L197 27H251L246 48H209L205 52
+             V79L209 82H253L246 105H197Z"></path>
+
+    <!-- h -->
+    <path d="M255 105V0H279V32L285 27H319L336 43
+             V105H312V53L309 50H279V105Z"></path>
+
+    <!-- e -->
+    <path d="M346 89V42L362 27H412L429 43V64L418 74
+             H370V81L373 84H431L424 105H362Z
+             M370 59H403L405 57V49L402 46H374L370 50Z"></path>
+
+    <!-- r -->
+    <path d="M438 105V42L454 27H495V50H466L462 54V105Z"></path>
+
+    <g fill="#00F4F4">
+
+      <!-- O -->
+      <path d="M499 88V17L516 0H577L597 18V88L580 105H517Z
+               M524 78L529 82H568L572 78V26L568 22H529L524 26Z"></path>
+
+      <!-- S -->
+      <path d="M604 105 611 82H669L673 78V67L670 63H620
+               L604 47V17L621 0H696L689 22H633L629 26V37
+               L632 40H681L698 56V88L681 105Z"></path>
+
+    </g>
+  </g>
+</svg>
