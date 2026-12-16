@@ -77,7 +77,7 @@ if [ "$(chroot "${R}" /usr/bin/reboot -f)" != "reboot stub -f" ]; then
 fi
 mkdir -p "${R}/usr/lib/archr"
 cp "${BB}/functions" "${BB}/roms-partition" "${R}/usr/lib/archr/"
-sed 's/@DISTRONAME@/ArchR/g' "${BB}/fs-resize" >"${R}/usr/lib/archr/fs-resize"
+sed -e 's/@DISTRO_PRETTYNAME@/ArcherOS/g' -e 's/@DISTRONAME@/ArchR/g' "${BB}/fs-resize" >"${R}/usr/lib/archr/fs-resize"
 cp "${MIGRATE}" "${R}/usr/bin/archr-roms-migrate"
 chmod +x "${R}/usr/lib/archr/fs-resize" "${R}/usr/bin/archr-roms-migrate"
 printf '#!/bin/sh\nsleep "$(awk -v u="$1" "BEGIN { print u / 1000000 }")"\n' >"${R}/usr/bin/usleep"

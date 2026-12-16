@@ -53,7 +53,7 @@ setup() {
     p=$(sed -e "s#/tmp/#${R}/tmp/#g" -e "s#/usr/lib/archr/#${R}/lib/#g" \
       -e "s#/storage#${R}/storage#g" -e "s#/flash#${R}/flash#g" \
       -e "s#/proc/#${R}/proc/#g" -e "s#/dev/\.progress#${R}/dev/.progress#g" \
-      -e "s/@DISTRONAME@/ArchR/g" "${BB}/${f}")
+      -e "s/@DISTRO_PRETTYNAME@/ArcherOS/g" -e "s/@DISTRONAME@/ArchR/g" "${BB}/${f}")
     printf '%s\n' "${p}" >"${R}/lib/${f}"
   done
   chmod +x "${R}/lib/fs-resize"

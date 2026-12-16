@@ -176,7 +176,7 @@ echo "${TARGET_VERSION}" >${INSTALL}/etc/release
 # Create /etc/os-release
 cat <<EOF >${INSTALL}/etc/os-release
 NAME="${DISTRONAME}"
-PRETTY_NAME="${DISTRONAME} ${OS_VERSION}"
+PRETTY_NAME="${DISTRO_PRETTYNAME:-${DISTRONAME}} ${OS_VERSION}"
 ID="${OSNAME}"
 ID_LIKE="arch"
 VERSION_ID="${OS_VERSION}"

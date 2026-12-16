@@ -16,11 +16,16 @@
 # Name of the Distro to build (full name, without special characters)
   DISTRONAME="ArchR"
 
+# The name people read (os-release PRETTY_NAME, boot and recovery screens).
+# DISTRONAME stays the identifier: os-release NAME/OS_NAME (PortMaster's
+# mod_ArchR.txt, ArchR_BACKUP.zip), image file names, CONFIG_DEFAULT_HOSTNAME.
+  DISTRO_PRETTYNAME="ArcherOS"
+
 # Name of the OS to build (full name, lower case, without special characters)
   OSNAME="archr"
 
 # short project description
-  DESCRIPTION="Arch R - Gaming OS for R36S"
+  DESCRIPTION="ArcherOS - Gaming OS for R36S"
 
 # Distribution Home URL
   HOME_URL="https://arch-r.io"
