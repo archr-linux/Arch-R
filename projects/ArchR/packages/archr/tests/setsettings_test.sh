@@ -286,6 +286,22 @@ check "second step runs once" "has 'global.retroarch.menu_driver=xmb' '${C}' && 
 bash "${SCRIPTS}/archr-retroarch-defaults"
 check "a menu driver the user chose stays" "has 'global.retroarch.menu_driver=xmb' '${C}'"
 check "factory system.cfg has no menu driver" "! grep -q '^global.retroarch.menu_driver=' '${PKG}/config/system/configs/system.cfg'"
+# Both steps done: the boot (001-setup) leaves without sourcing the
+# profile, which cost more than the check (~0.15 s idle on an R36S).
+cp "${SETSETTINGS_PROFILE}" "${TMP}/profile.real"
+printf '%s\n' ": >'${TMP}/profile-sourced'" ". '${TMP}/profile.real'" >"${SETSETTINGS_PROFILE}"
+export SETSETTINGS_CONF="${C}"
+printf '%s\n' migration.retroarch_defaults=1 migration.retroarch_menu=1 gba.ratio=3/2 >"${C}"
+rm -f "${TMP}/profile-sourced"
+bash "${SCRIPTS}/archr-retroarch-defaults"
+check "both steps done: profile not sourced" "[ ! -e '${TMP}/profile-sourced' ]"
+check "both steps done: config untouched" "has 'gba.ratio=3/2' '${C}'"
+printf '%s\n' migration.retroarch_defaults=1 global.retroarch.menu_driver=ozone >"${C}"
+bash "${SCRIPTS}/archr-retroarch-defaults"
+check "a step left: profile sourced" "[ -e '${TMP}/profile-sourced' ]"
+check "a step left: it runs" "has 'migration.retroarch_menu=1' '${C}' && ! grep -q '^global.retroarch.menu_driver=ozone' '${C}'"
+unset SETSETTINGS_CONF
+cp "${TMP}/profile.real" "${SETSETTINGS_PROFILE}"
 check "paste is never called" "[ ! -e '${TMP}/paste-calls' ]"
 
 exit "${FAILED}"
