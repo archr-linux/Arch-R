@@ -69,6 +69,7 @@ printf 'Game Console R36S\0password=SECRET-model' >"${R}/proc/device-tree/model"
 cat >"${R}/var/log/archr-launcher-session.log" <<'EOF'
 launcher: signed in, token: SECRET-launcherlog
 GET https://api.screenscraper.fr/api2/jeuInfos.php?devid=SECRET-devid&devpassword=x&ssid=SECRET-ssuser&sspassword=y
+POST r=login2&t=SECRET-form
 GET https://retroachievements.org/dorequest.php?r=login&u=SECRET-rauser&t=SECRET-ratoken
 https://ra/dorequest.php?r=login&u=bob&t=SECRET-tok&p=SECRET-pw
 http://h?a=1&P=SECRET-upper&T=SECRET-uppert

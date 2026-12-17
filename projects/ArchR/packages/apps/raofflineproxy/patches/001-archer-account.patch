@@ -1,0 +1,141 @@
+--- a/linux/raofflineproxy/flusher.py
++++ b/linux/raofflineproxy/flusher.py
+@@ -7,5 +7,4 @@
+
+ from . import usage_stats
+-from .auth import resolve_credentials
+ from .award_signing import public_key_base64, sign_award, verify_award
+ from . import platforms
+@@ -211,5 +210,5 @@
+         try:
+             response_body = refresh_game_patch(
+-                game_id, credentials, proxied_user_agent, storage, config_data
++                game_id, credentials, proxied_user_agent, storage, config_data, cache_images=False
+             )
+         except CacheGameAuthError as exc:
+@@ -347,5 +346,5 @@
+
+     user_agent = self_user_agent()
+-    credentials = resolve_credentials(storage, config_data, user_agent)
++    credentials = storage.load_login_credentials()
+     if credentials is None:
+         LOGGER.warning("Flush aborted: no RetroAchievements credentials")
+@@ -413,5 +412,5 @@
+             continue
+
+-        if known_achievement_ids and achievement_id in cached_achievement_game_ids and achievement_id not in known_achievement_ids:
++        if achievement_id not in cached_achievement_game_ids or achievement_id not in known_achievement_ids:
+             award["status"] = PENDING_AWARD_STATUS_STALE
+             award["lastError"] = (
+@@ -427,5 +426,7 @@
+             continue
+
+-        outcome, message = send_award(award, config_data, credentials)
++        if storage.load_login_credentials() != credentials:
++            break
++        outcome, _ = send_award(award, config_data, credentials)
+         if outcome == "success":
+             award["status"] = PENDING_AWARD_STATUS_FLUSHED
+@@ -436,32 +437,12 @@
+             LOGGER.info("Flush succeeded: achievementId=%s", achievement_id)
+             platforms.current().on_award_synced(storage, award)
+-        elif outcome == "auth_error":
+-            award["status"] = PENDING_AWARD_STATUS_PENDING
+-            award["lastError"] = message
++        else:
++            # Never persist arbitrary response text or keep sending on failure.
++            award["lastError"] = outcome
++            award["retryCount"] = int(award.get("retryCount", 0)) + 1
+             storage.update_pending_award(award)
+-            LOGGER.warning(
+-                "Flush auth error: achievementId=%s lastError=%s",
+-                achievement_id,
+-                message,
+-            )
+-        else:
+-            award["retryCount"] = int(award.get("retryCount", 0)) + 1
+-            award["status"] = PENDING_AWARD_STATUS_PENDING
+-            award["lastError"] = message
+-            storage.update_pending_award(award)
+-            if int(award["retryCount"]) >= MAX_RETRIES:
+-                LOGGER.warning(
+-                    "Flush network error reached max retries: achievementId=%s retryCount=%s lastError=%s",
+-                    achievement_id,
+-                    award["retryCount"],
+-                    message,
+-                )
+-            else:
+-                LOGGER.warning(
+-                    "Flush network error: achievementId=%s retryCount=%s lastError=%s",
+-                    achievement_id,
+-                    award["retryCount"],
+-                    message,
+-                )
++            if outcome == "auth_error":
++                storage.mark_token_invalid(credentials["token"])
++            break
+
+     if flushed:
+@@ -501,11 +482,10 @@
+
+ def purge_processed_awards_if_safe(storage: Storage) -> None:
+-    if storage.pending_awards_exist_by_status(PENDING_AWARD_STATUS_PENDING):
++    if (storage.pending_awards_exist_by_status(PENDING_AWARD_STATUS_PENDING)
++            or storage.pending_awards_exist_by_status(PENDING_AWARD_STATUS_STALE)):
+         return
+
+     storage.delete_pending_awards_by_statuses(
+         [
+-            PENDING_AWARD_STATUS_DELETED,
+-            PENDING_AWARD_STATUS_STALE,
+             PENDING_AWARD_STATUS_FLUSHED,
+         ]
+--- a/linux/raofflineproxy/usage_stats.py
++++ b/linux/raofflineproxy/usage_stats.py
+@@ -290,5 +290,5 @@
+
+ def record_request(source: str, status_code: Optional[int]) -> None:
+-    _safely(_recorder.record_request, source, status_code)
++    return  # No usage accounting on ArcherOS.
+
+
+--- a/linux/raofflineproxy/proxy_service.py
++++ b/linux/raofflineproxy/proxy_service.py
+@@ -14,5 +14,5 @@
+ from urllib.parse import urlsplit
+
+-from . import cache_budget, cache_keys, cache_queue, log_uploader, platforms, rate_limit, storage_corruption, usage_report, usage_stats, watch_folders
++from . import cache_budget, cache_keys, cache_queue, platforms, rate_limit, storage_corruption, usage_stats, watch_folders
+ from .auth import resolve_credentials
+ from .boot import adopt_listen_socket
+@@ -1154,5 +1154,5 @@
+             delay = self.interval_seconds
+             if self.server.is_online():
+-                usage_report.report_if_due(self.server.storage)
++                return
+
+
+@@ -1297,5 +1297,5 @@
+         return
+     try:
+-        upload_id = log_uploader.report_storage_corruption(incident)
++        upload_id = None
+     except Exception as exc:
+         LOGGER.warning("Storage corruption report retry failed: %s", exc)
+--- a/linux/raofflineproxy/network.py
++++ b/linux/raofflineproxy/network.py
+@@ -453,4 +453,6 @@
+             usage_stats.record_request(usage_source, error.code)
+         response_body = error.read()
++        if error.code == HTTP_TOO_MANY_REQUESTS:
++            rate_limit.on_rate_limited(retry_after_header_millis(error))
+         if error.code >= 500:
+             mark_retroachievements_unreachable()
+--- a/linux/raofflineproxy/rom_cache.py
++++ b/linux/raofflineproxy/rom_cache.py
+@@ -164,3 +164,5 @@
+
+     if not payload.get("Success"):
++        if payload.get("Code") in ("invalid_credentials", "expired_token", "invalid_token"):
++            raise CacheGameAuthError("login required")
+         raise CacheGameError(api_error_message("patch", payload))

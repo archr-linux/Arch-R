@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/python3 -sBE /usr/lib/archr-ra-offline/pilot.py "$@"

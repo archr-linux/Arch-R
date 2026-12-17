@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="154"
+PKG_REV="155"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -28,6 +28,12 @@ PKG_PACMAN_DEPENDS="upterm archr-splash"
 if [ "${DEVICE:-}" = "RK3326" ]; then
   PKG_PACMAN_DEPENDS+=" ZT9101 arch-player"
 fi
+case "${DEVICE:-}" in
+  RK3326|RK3562)
+    PKG_DEPENDS_TARGET+=" raofflineproxy"
+    PKG_PACMAN_DEPENDS+=" raofflineproxy"
+    ;;
+esac
 PKG_LONGDESC="ArcherOS Meta Package"
 PKG_TOOLCHAIN="make"
 

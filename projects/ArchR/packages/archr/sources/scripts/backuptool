@@ -130,6 +130,12 @@ if [ "${2}" != "--with-wifi" ]; then
 fi
 # Never restore an embedded backup over the archive being read, either.
 EXCLUDES+=('storage/roms/backup' 'storage/roms/backup/*')
+# Never import or export a local queue, signing key or standalone login.
+EXCLUDES+=('storage/.local/share/raofflineproxy/*' '*/cheevos-web-key'
+           '*/ppsspp_retroachievements.dat' '*/archr-launcher/scraper.toml')
+for private in "${EXCLUDES[@]}"; do
+    PRUNE+=(-o -path "/${private}")
+done
 # System-managed symlinks are recreated by the OS: restore skips them and
 # everything below them instead of writing through them.
 declare -A LINKS=()
@@ -921,18 +927,24 @@ backup() {
         echo 'Not enough free space for the backup.' >&2
         exit 1
     fi
-    # Wi-Fi credentials leave system.cfg unless the user opted in: the
-    # archive gets a sanitized copy under the same name.
-    if [ "${2}" != "--with-wifi" ] && grep -Fqx "/${SYSTEM_CFG}" "${WORKDIR}/files"; then
-        mkdir -p "${WORKDIR}/${SYSTEM_CFG%/*}" || exit 1
-        grep -v '^wifi\.\(ssid\|key\)=' "/${SYSTEM_CFG}" >"${WORKDIR}/${SYSTEM_CFG}"
-        [ "$?" -le 1 ] || exit 1
-        grep -Fvx "/${SYSTEM_CFG}" "${WORKDIR}/files" >"${WORKDIR}/files.zip"
-        [ "$?" -le 1 ] || exit 1
-        echo "${SYSTEM_CFG}" >>"${WORKDIR}/files.zip" || exit 1
-    else
-        cp "${WORKDIR}/files" "${WORKDIR}/files.zip" || exit 1
-    fi
+    # Stage redacted copies. Opting in to Wi-Fi never opts in to RA.
+    secrets='(retroachievements[.]|cheevos_|^[[:space:]]*(ra_?|api)?)(token|password|api_key)[[:space:]]*='
+    while IFS= read -r file; do
+        rel=${file#/}
+        case "${file,,}" in
+            *.cfg|*.cfg.*|*.ini|*.ini.*)
+                filter=$secrets
+                if [[ $rel == "$SYSTEM_CFG" && ${2:-} != --with-wifi ]]; then
+                    filter+='|^wifi[.](ssid|key)='
+                fi
+                mkdir -p "${WORKDIR}/${rel%/*}" || exit 1
+                grep -aEiv "$filter" "$file" >"${WORKDIR}/$rel"
+                [ "$?" -le 1 ] || exit 1
+                printf '%s\n' "$rel" || exit 1
+                ;;
+            *) printf '%s\n' "$file" || exit 1 ;;
+        esac
+    done <"${WORKDIR}/files" >"${WORKDIR}/files.zip" || exit 1
     # Checksum and mtime of what goes in, relative to the archive root.
     # sha256sum and stat keep their input order, so the lines pair up.
     # Not paste: on the device /usr/bin/paste used to be pastebinit.

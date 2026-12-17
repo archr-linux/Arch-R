@@ -1,0 +1,14 @@
+RAOfflineProxy 3.3.0-alpha1 by misantronic (David Skx)
+https://github.com/misantronic/RAOfflineProxy/tree/88dc0ec88ff556b6e53d29381296a92800dfc7c5
+Distributed under GNU GPL version 3, without warranty. See LICENSE.
+
+ArcherOS modifications, 2026-12-17, GNU GPL version 3
+The launcher adapter runs a headless, loopback-only Casual service. It
+isolates accounts, keeps tokens out of persistent proxy state, disables
+usage accounting and preserves rejected awards for inspection. The
+original proxy identification and Casual submission protocol are retained.
+
+Corresponding source is installed as executable source in
+/usr/lib/archr-ra-offline/ and /usr/bin/archr-ra-offline. The service
+definition is /usr/lib/systemd/system/archr-ra-offline.service.
+The build recipe and patch are alongside this notice.
