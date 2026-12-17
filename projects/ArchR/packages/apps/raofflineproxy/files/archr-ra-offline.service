@@ -1,0 +1,31 @@
+[Unit]
+Description=ArcherOS RetroAchievements Casual queue
+After=local-fs.target openssl-config.service
+Wants=openssl-config.service
+RequiresMountsFor=/storage
+ConditionPathExists=/storage/.config/system/configs/system.cfg
+
+[Service]
+Type=notify
+ExecCondition=/usr/bin/grep -qx global[.]retroachievements[.]offline=1 /storage/.config/system/configs/system.cfg
+ExecCondition=/usr/bin/archr-ra-offline eligible
+ExecStart=/usr/bin/archr-ra-offline serve
+RuntimeDirectory=archr-ra-offline
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+TimeoutStartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/storage/.local/share/raofflineproxy
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

@@ -246,7 +246,7 @@ do
   fi
 done
 # RetroArch gets an append config even when nothing is set.
-: >"${TMP_CONFIG}"
+(umask 077; : >"${TMP_CONFIG}")
 
 ###
 ### Core functions
@@ -420,11 +420,47 @@ function set_cheevos() {
     if [ "${USE_CHEEVOS}" = 1 ] && \
        [ "${CHECK_CHEEVOS}" = 1 ]
     then
-        add_setting "none" "cheevos_enable" "true"
-        add_setting "retroachievements.username" "cheevos_username"
-        # The launcher saves only the token its sign-in returned; a password
-        # is left from an older setup and is used only without a token.
-        local CHEEVOS_TOKEN=$(game_setting "retroachievements.token")
+        local CHEEVOS_TOKEN username session msg offline=0
+        CHEEVOS_TOKEN=$(game_setting "retroachievements.token")
+        username=$(game_setting "retroachievements.username")
+        # The session helper reads the credential itself. Never pass it in
+        # argv, nor to a possibly occupied local port.
+        if [[ $(game_setting retroachievements.offline) == 1 &&
+              $(get_setting global.retroachievements.offline) == 1 &&
+              $(game_setting retroachievements.hardcore) == 0 &&
+              $(get_setting global.retroachievements.hardcore) == 0 ]]; then
+            if [[ -n $CHEEVOS_TOKEN && $CHEEVOS_TOKEN == "$(get_setting global.retroachievements.token)" ]] &&
+               session=$(archr-ra-offline prepare "$username") &&
+               [[ $session =~ ^[0-9a-f]{32}$ ]]; then
+                offline=1
+                CHEEVOS_TOKEN=$session
+                if [[ $(get_setting game.wifi) == off && $(get_setting wifi.enabled) == 1 ]]; then
+                    case "$(get_setting system.language)" in
+                        pt*) msg="Mantenha o Wi-Fi ligado na primeira partida" ;;
+                        es*) msg="Mantén el Wi-Fi activo la primera vez" ;;
+                        de*) msg="Beim ersten Spiel Wi-Fi eingeschaltet lassen" ;;
+                        ru*) msg="При первом запуске оставьте Wi-Fi включённым" ;;
+                        zh*) msg="首次游玩请保持 Wi-Fi 开启" ;;
+                        *) msg="Keep Wi-Fi on the first time you play" ;;
+                    esac
+                    archr-toast info network RetroAchievements "$msg" >/dev/null 2>&1 || :
+                fi
+            else
+                add_setting none cheevos_enable false
+                case "$(get_setting system.language)" in
+                    pt*) msg="Conquistas offline indisponíveis" ;;
+                    es*) msg="Logros sin conexión no disponibles" ;;
+                    de*) msg="Offline-Erfolge nicht verfügbar" ;;
+                    ru*) msg="Офлайн-достижения недоступны" ;;
+                    zh*) msg="离线成就不可用" ;;
+                    *) msg="Offline achievements unavailable" ;;
+                esac
+                archr-toast error errors RetroAchievements "$msg" >/dev/null 2>&1 || :
+                return
+            fi
+        fi
+        add_setting none cheevos_enable true
+        add_setting none cheevos_username "$username"
         if [ -n "${CHEEVOS_TOKEN}" ]
         then
             add_setting "none" "cheevos_token" "${CHEEVOS_TOKEN}"
@@ -434,15 +470,25 @@ function set_cheevos() {
             blank_setting "cheevos_token"
         fi
         add_setting "none" "cheevos_cmd" "/usr/share/libretro/call_achievements_hooks.sh"
-        add_setting "retroachievements.hardcore" "cheevos_hardcore_mode_enable"
-        add_setting "retroachievements.leaderboards" "cheevos_leaderboards_enable"
+        if [ "$offline" = 1 ]; then
+            add_setting none cheevos_custom_host http://127.0.0.1:47861
+            add_setting none cheevos_hardcore_mode_enable false
+            add_setting none cheevos_leaderboards_enable disabled
+            add_setting none cheevos_test_unofficial false
+            add_setting none cheevos_start_active false
+        else
+            add_setting none cheevos_custom_host https://retroachievements.org
+            add_setting "retroachievements.hardcore" "cheevos_hardcore_mode_enable"
+            add_setting "retroachievements.leaderboards" "cheevos_leaderboards_enable"
+            add_setting "retroachievements.testunofficial" "cheevos_test_unofficial"
+            add_setting "retroachievements.encore" "cheevos_start_active"
+            add_setting "retroachievements.hardcore" "cheevos_hardcore_mode_enable" "false"
+        fi
         add_setting "retroachievements.verbose" "cheevos_verbose_enable"
         add_setting "retroachievements.screenshot" "cheevos_auto_screenshot"
         add_setting "retroachievements.richpresence" "cheevos_richpresence_enable"
         add_setting "retroachievements.challengeindicators" "cheevos_challenge_indicators"
-        add_setting "retroachievements.testunofficial" "cheevos_test_unofficial"
         add_setting "retroachievements.badges" "cheevos_badges_enable"
-        add_setting "retroachievements.encore" "cheevos_start_active"
         local CHEEVOS_SOUND_ENABLE=$(game_setting "retroachievements.sound")
         if [ -n "${CHEEVOS_SOUND_ENABLE}" ] && [ "${CHEEVOS_SOUND_ENABLE}" != "none" ]; then
             add_setting "none" "cheevos_unlock_sound_enable" "true"
@@ -467,7 +513,6 @@ function set_netplay() {
     then
         add_setting "none" "savestate_auto_load" "false"
         add_setting "none" "savestate_auto_save" "false"
-        add_setting "retroachievements.hardcore" "cheevos_hardcore_mode_enable" "false"
         if [ -n "${NETPLAY_SESSION_NICK}" ]
         then
             add_setting "none" "netplay_nickname" "${NETPLAY_SESSION_NICK}"
@@ -1437,6 +1482,6 @@ flush_settings
 
 ### retroarch.cfg as the game finds it: after the game,
 ### archr-retroarch-unappend takes back what the append config lent.
-cp -f "${RETROARCH_CONFIG}" "${TMP_CONFIG}.base" ||:
+(umask 077; cp -f "${RETROARCH_CONFIG}" "${TMP_CONFIG}.base") ||:
 
 cleanup

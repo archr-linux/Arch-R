@@ -13,7 +13,7 @@ for DEVICE in RK3562 RK3326; do
     printf 'INFO_PKG_NAME="archr"\nINFO_PKG_PACMAN_DEPENDS="%s"\n' \
         "$PKG_PACMAN_DEPENDS" >"$src/.archr-package"
     pkg_identity "$src"
-    for dep in upterm archr-splash; do
+    for dep in upterm archr-splash raofflineproxy; do
         [[ " $depends " == *" $dep "* ]] || { echo "FAIL $DEVICE lost $dep"; exit 1; }
     done
     for dep in arch-player; do

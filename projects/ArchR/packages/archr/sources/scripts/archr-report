@@ -100,6 +100,10 @@ sanitize() {
     }
     {
       line = tolower($0)
+      if (line ~ /(^|[?&[:space:]])t=/ && line ~ /dorequest[.]php|(^|[?&[:space:]])r=/) {
+        print "<RetroAchievements>"
+        next
+      }
       named = 0
       rest = line
       # Words of letters and digits: the first secret one, if any.

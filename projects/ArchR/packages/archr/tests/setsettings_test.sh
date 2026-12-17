@@ -31,7 +31,7 @@ cat >"${SETSETTINGS_PROFILE}" <<PROFILE
 . "${PKG}/profile.d/001-functions"
 J_CONF="${TMP}/system.cfg"
 J_CONF_LOCK="${TMP}/system.cfg.lock"
-PATH="${SCRIPTS}:${TMP}/nopaste:\${PATH}"
+PATH="${TMP}/nopaste:${SCRIPTS}:\${PATH}"
 PROFILE
 mkdir -p "${TMP}/ra" "${TMP}/roms/savestates" "${TMP}/joypads"
 # A USB pad took js0; the built-in one sits on the host bus.
@@ -362,5 +362,47 @@ check "azahar: the game's own latency wins" "has 'audio_latency = \"96\"' '${A}'
 CORE_UNDER_TEST=mgba azahar "global.audiolatency=32"
 check "other cores keep the global latency" "has 'audio_latency = \"32\"' '${A}'"
 
+
+# A private, temporary credential is the only token the offline client sees.
+cat >"$TMP/nopaste/archr-ra-offline" <<'PROXY'
+#!/bin/bash
+echo "$*" >>"$TMP_RA_CALLS"
+[[ $1 == prepare && $2 == Archer && ! -e "$TMP_RA_FAIL" ]] || exit 1
+echo 1234567890abcdef1234567890abcdef
+PROXY
+cat >"$TMP/nopaste/archr-toast" <<'TOAST'
+#!/bin/bash
+echo "$*" >>"$TMP_RA_CALLS.toast"
+TOAST
+chmod +x "$TMP/nopaste/archr-ra-offline" "$TMP/nopaste/archr-toast"
+export TMP_RA_CALLS="$TMP/ra-calls" TMP_RA_FAIL="$TMP/ra-fail"
+ra=(global.retroachievements=1 global.retroachievements.username=Archer global.retroachievements.token=test-real-token global.retroachievements.hardcore=0)
+run "${ra[@]}"
+check 'offline opt-in defaults to off' "test ! -f '$TMP_RA_CALLS' && has 'cheevos_token = \"test-real-token\"' '$A'"
+ra+=(global.retroachievements.offline=1 global.retroachievements.encore=1)
+run "${ra[@]}"
+check 'offline uses loopback only' "has 'cheevos_custom_host = \"http://127.0.0.1:47861\"' '$A'"
+check 'offline hands RetroArch only a temporary token' "has 'cheevos_token = \"1234567890abcdef1234567890abcdef\"' '$A' && ! grep -q test-real-token '$A' '$TMP/stdout'"
+check 'offline disables encore and leaderboards' "has 'cheevos_start_active = \"false\"' '$A' && has 'cheevos_leaderboards_enable = \"disabled\"' '$A'"
+check 'private append' "test \$(stat -c %a '$A') = 600"
+grep '^cheevos_' "$A" >>"$R"
+HOME="$TMP" bash "$UA" "$R" "$A"
+check 'unappend removes proxy and temporary token' "! grep -Eq '127.0.0.1|1234567890abcdef' '$R'"
+run "${ra[@]}" game.wifi=off wifi.enabled=1 system.language=pt_BR
+check 'warns before the Wi-Fi policy prevents first preparation' "grep -q Wi-Fi '$TMP_RA_CALLS.toast'"
+run "${ra[@]}" gba.retroachievements.offline=0
+check 'per-system opt out' "! grep -q 127.0.0.1 '$A'"
+run "${ra[@]}" gba.retroachievements.token=other
+check 'mismatched local token cannot reach the proxy' "has 'cheevos_enable = \"false\"' '$A'"
+run "${ra[@]}" gba.retroachievements.hardcore=1
+check 'per-system hardcore goes directly to RetroAchievements' "has 'cheevos_custom_host = \"https://retroachievements.org\"' '$A' && has 'cheevos_token = \"test-real-token\"' '$A'"
+run "${ra[@]}" 'gba["Game (USA).gba"].retroachievements.hardcore=1'
+check 'per-game hardcore also bypasses the proxy' "has 'cheevos_custom_host = \"https://retroachievements.org\"' '$A'"
+run "${ra[@]/hardcore=0/hardcore=1}" gba.retroachievements.hardcore=0
+check 'global hardcore suspends offline even with a local override' "! grep -q 127.0.0.1 '$A'"
+touch "$TMP_RA_FAIL"
+run "${ra[@]}"
+check 'failed or occupied proxy never receives credentials' "has 'cheevos_enable = \"false\"' '$A' && ! grep -Eq 'test-real-token|127.0.0.1' '$A'"
+check 'only eligible launches contact the service' "test -f '$TMP_RA_CALLS' && test \$(wc -l <'$TMP_RA_CALLS') = 3 && ! grep -q token '$TMP_RA_CALLS'"
 
 exit "${FAILED}"

@@ -1511,6 +1511,9 @@ fi
 ### this game (savestate folder, pads, overlay): put that back, keep
 ### what the user changed.
 if [ "${RA_UNAPPEND}" = 1 ]; then
+  if [ -f /run/archr-ra-offline/game ]; then
+    setsid archr-ra-offline finish >/dev/null 2>&1 </dev/null &
+  fi
   archr-retroarch-unappend "${RETROARCH_TEMP_CONFIG}" "${RETROARCH_APPEND_CONFIG}" ||
     log $0 "retroarch.cfg: the append config could not be taken back"
 fi

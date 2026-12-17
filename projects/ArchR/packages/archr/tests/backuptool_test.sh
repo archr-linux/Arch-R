@@ -129,6 +129,15 @@ ROMS=(storage/roms/snes/Game.sfc storage/roms/nds/Game.nds storage/roms/psp/Game
 put storage/.config/system/configs/system.cfg
 printf 'wifi.ssid=private\nwifi.key=secret\nsystem.language=pt_BR\n' >"${ROOT}/storage/.config/system/configs/system.cfg"
 put storage/.config/retroarch/retroarch.cfg
+printf 'cheevos_token = "RA-test-private"\n' >>"${ROOT}/storage/.config/retroarch/retroarch.cfg"
+printf 'global.retroachievements.token=RA-test-private\ngba.retroachievements.password=RA-test-private\n' >>"${ROOT}/storage/.config/system/configs/system.cfg"
+put storage/.config/ppsspp/ppsspp_retroachievements.dat
+printf 'ApiToken = RA-test-private\nRA_Token=RA-test-private\nToken = RA-test-private\n' >"${ROOT}/storage/.config/ppsspp/example.ini"
+put storage/.config/archr-launcher/cheevos-web-key
+check_private() {
+  unzip -p "${ZIP}" >"${TMP}/private-check"
+  check bash -c '! grep -aEq "RA-test-private|cheevos-web-key|ppsspp_retroachievements.dat|raofflineproxy/" "$1"' _ "${TMP}/private-check"
+}
 put storage/.cache/iwd/private.psk
 for f in "${FILES[@]}" "${ROMS[@]}"; do put "${f}"; done
 # Incompressible and tiny files: Info-ZIP would store both when it can seek.
@@ -154,6 +163,7 @@ done
 echo "ok   ROMs, BIOS and firmware images stay out"
 check test "$(grep -c '/roms/backup/' "${TMP}/entries" || true)" = 0
 check test "$(grep -c 'private.psk' "${TMP}/entries" || true)" = 0
+check_private
 check test "$(unzip -p "${ZIP}" "${R}/storage/.config/system/configs/system.cfg")" = 'system.language=pt_BR'
 check grep -q 'KiB required' "${TMP}/backup.log"
 
@@ -747,7 +757,9 @@ rmdir "${TINY}"
 cp "${GOOD}" "${ZIP}"
 
 # Wi-Fi still needs explicit consent for both collection and restoration.
+printf 'global.retroachievements.token=RA-test-private\n' >>"${ROOT}/storage/.config/system/configs/system.cfg"
 run backup --with-wifi >"${TMP}/wifi.log" 2>&1
+check_private
 check test "$(unzip -p "${ZIP}" "${R}/storage/.cache/iwd/private.psk")" = storage/.cache/iwd/private.psk
 printf 'current network\n' >"${ROOT}/storage/.cache/iwd/private.psk"
 run restore >"${TMP}/restore-no-wifi.log" 2>&1
@@ -865,9 +877,11 @@ check test "$(grep -c '/roms/backup/' "${TMP}/entries" || true)" = 0
 # Even custom locations containing the backup's parent cannot collect it,
 # and files outside /storage are skipped rather than made unrestorable.
 mkdir -p "${ROOT}/elsewhere" && echo x >"${ROOT}/elsewhere/file"
-printf 'LOCATIONS=("%s/storage/roms" "%s/storage/roms/backup/old.srm" "%s/storage/.cache/iwd/"* "%s/elsewhere/file")\n' \
-  "${ROOT}" "${ROOT}" "${ROOT}" "${ROOT}" >"${ROOT}/storage/.config/backuptool.conf"
+put storage/.local/share/raofflineproxy/archer/proxy.sqlite3
+printf 'LOCATIONS=("%s/storage/roms" "%s/storage/roms/backup/old.srm" "%s/storage/.local/share" "%s/storage/.cache/iwd/"* "%s/elsewhere/file")\n' \
+  "${ROOT}" "${ROOT}" "${ROOT}" "${ROOT}" "${ROOT}" >"${ROOT}/storage/.config/backuptool.conf"
 run backup >"${TMP}/custom.log" 2>&1
+check_private
 unzip -Z1 "${ZIP}" >"${TMP}/entries"
 check test "$(grep -c '/roms/backup/' "${TMP}/entries" || true)" = 0
 check test "$(grep -c 'private.psk' "${TMP}/entries" || true)" = 0
