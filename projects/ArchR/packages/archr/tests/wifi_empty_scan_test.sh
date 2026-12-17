@@ -35,7 +35,12 @@ systemd-run() {
 }
 journalctl() {
     case " $* " in
-        *" --show-cursor "*) echo '-- cursor: cursor-before-enable' ;;
+        *" --show-cursor "*)
+            if [ "$CASE" = overlap ]; then
+                CASE=empty "$T/wifictl" enable
+                cp "$T/timer" "$T/latest"
+            fi
+            echo '-- cursor: cursor-before-enable' ;;
         *" --after-cursor=cursor-before-enable "*)
             case "$CASE" in
                 was_online) echo 'event: state, old: connecting, new: connected' ;;
@@ -70,7 +75,14 @@ iwctl() {
                 no_station) return 1 ;;
                 *) echo 'State disconnected' ;;
             esac
-            if [ "$CASE" = scanning ]; then echo 'Scanning yes'; else echo 'Scanning no'; fi ;;
+            echo show >> "$T/shows"
+            case "$CASE" in
+                scanning) echo 'Scanning yes' ;;
+                transient|cancel|replace)
+                    if [ "$(wc -l < "$T/shows")" -le 3 ]; then echo 'Scanning yes'; else echo 'Scanning no'; fi ;;
+                malformed) echo 'Scanning unknown' ;;
+                *) echo 'Scanning no' ;;
+            esac ;;
         *" scan "*) [ "$CASE" != busy ] ;;
     esac
 }
@@ -83,8 +95,12 @@ get_list() {
         bus_error) return 1 ;;
     esac
 }
-iw() { if [ "$CASE" = kernel_bss ]; then echo 'BSS 00:11:22:33:44:55'; fi; }
+iw() { [ "$CASE" != kernel_error ] || return 1; if [ "$CASE" = kernel_bss ]; then echo 'BSS 00:11:22:33:44:55'; fi; }
 sleep() {
+    case "$CASE" in
+        cancel) rm -f "$T/run/archr-wifi-enable" ;;
+        replace) echo newer > "$T/run/archr-wifi-enable" ;;
+    esac
     if [ "$(cat "$T/sys/devices/usb1/1-1/authorized")" = 0 ]; then echo unplug >> "$T/resets"; fi
 }
 MOCK
@@ -98,11 +114,18 @@ arm() {
     grep -qx -- '--on-active=90s' "$T/timer" || { echo "FAIL - no 90 s timer"; exit 1; }
     mapfile -t args < <(sed -n '\|/archr-wifi-usb-guard$|,$p' "$T/timer")
     [ "${args[0]}" = "$guard" ] || exit 1
+    grep -qx -- "--unit=archr-wifi-empty-${args[2]}" "$T/timer" || exit 1
 }
 check() {
     local label=$1 want=$2 got
     : > "$T/resets"
-    "${args[@]}"
+    : > "$T/shows"
+    "${args[@]}" > "$T/log"
+    if [ -z "$want" ] && { [ "$(wc -l < "$T/log")" != 1 ] ||
+        ! grep -Fq "check-empty: ${3:-}" "$T/log" || grep -q LabSSID "$T/log"; }; then
+        echo "FAIL - $label diagnostic: $(cat "$T/log")"
+        failed=1
+    fi
     got=$(paste -sd, "$T/resets")
     if [ "$got" = "$want" ] && { [ ! -e "$usb/authorized" ] || [ "$(cat "$usb/authorized")" = 1 ]; }; then
         echo "ok - $label"
@@ -116,11 +139,26 @@ mv "$T/iwd/LabSSID.psk" "$T/saved"
 [ ! -s "$T/timer" ] || { echo "FAIL - armed without a saved profile"; exit 1; }
 mv "$T/saved" "$T/iwd/LabSSID.psk"
 arm
-for CASE in other appeared kernel_bss bus_error busy scanning joined joining no_station was_online \
+for CASE in other appeared kernel_bss kernel_error bus_error busy malformed joined joining no_station was_online \
             no_history voluntary address soft hard off ap suspend; do
     check "$CASE" ""
 done
+cp "$T/run/archr-wifi-enable" "$T/watch"
+: > "$T/run/archr-wifi-enable"
+check "empty watch" "" "invalid watch"
+head -1 "$T/watch" > "$T/run/archr-wifi-enable"
+check "truncated watch" "" "incomplete watch"
+mv "$T/watch" "$T/run/archr-wifi-enable"
+CASE=scanning
+check "periodic scan never ends" "" "initial: still scanning"
+[ "$(wc -l < "$T/shows")" -eq 31 ] || { echo "FAIL - no 30 s grace period"; failed=1; }
+CASE=cancel
+check "disabled during scan" "" "watch cancelled"
+arm
+CASE=replace
+check "new enable during scan" "" "token substituído"
 CASE=empty
+arm
 touch "$T/run/usbgadget/wifi-held"; check wifi-held ""; rm "$T/run/usbgadget/wifi-held"
 echo wifi=1 > "$T/run/archr-game-services"; check game ""; rm "$T/run/archr-game-services"
 touch "$T/run/archr-sleep-governors"; check asleep ""; rm "$T/run/archr-sleep-governors"
@@ -136,9 +174,16 @@ check disabled ""
 arm
 old=("${args[@]}")
 arm
-new=("${args[@]}")
-args=("${old[@]}"); check "superseded enable" ""
-args=("${new[@]}"); check "empty scan, idle station, one USB adapter" unplug,restart
+args=("${old[@]}"); check "superseded enable" "" "token substituído"
+CASE=overlap
+arm
+CASE=transient
+mapfile -t args < <(sed -n '\|/archr-wifi-usb-guard$|,$p' "$T/latest")
+check "last enable wins even if the first finishes later, scan clears" unplug,restart
+rmdir "$T/run/archr-wifi-empty-used" 2>/dev/null || :
+CASE=empty
+arm
+check "empty scan, idle station, one USB adapter" unplug,restart
 check "timer replay cannot re-plug twice" ""
 : > "$T/timer"
 "$ctl" enable

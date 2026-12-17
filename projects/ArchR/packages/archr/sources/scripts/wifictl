@@ -71,14 +71,30 @@ set_usb_wifi_mux() {
 # so the guard checks that setting at expiry. A stale timer has no authority
 # after disable, a voluntary disconnect or a newer enable.
 WIFI_WATCH=/run/archr-wifi-enable
+# Publish the generation before waiting for the mux, settings or journal.
+# Append through the original descriptor: a slower enable cannot overwrite
+# a newer enable or recreate a watch cancelled by a disconnect.
+begin_wifi_watch() {
+  local tmp
+  watch_token=
+  [ ! -e /run/archr-wifi-empty-used ] || return 0
+  tmp=$(mktemp "$WIFI_WATCH.XXXXXX") || { rm -f "$WIFI_WATCH"; return 0; }
+  watch_token=${tmp##*.}
+  if ! exec {watch_fd}>"$tmp" || ! echo "$watch_token" >&"$watch_fd" ||
+     ! mv -f "$tmp" "$WIFI_WATCH"; then
+    rm -f "$tmp" "$WIFI_WATCH"
+    watch_token=
+  fi
+}
+
 case "$1" in
-  enable|disable|boot-off|disconnect|forget) rm -f "$WIFI_WATCH" ;;
+  enable) begin_wifi_watch ;;
+  disable|boot-off|disconnect|forget) rm -f "$WIFI_WATCH" ;;
 esac
 
 arm_wifi_guard() {
-  local base index cursor tmp token
-  [ -n "$SSID" ] && [ "$WIFI_TYPE" != 1 ] || return 0
-  [ ! -e /run/archr-wifi-empty-used ] || return 0
+  local base index cursor current
+  [ -n "$watch_token" ] && [ -n "$SSID" ] && [ "$WIFI_TYPE" != 1 ] || return 0
   base="/var/lib/iwd/$(encode_iwd_name "$SSID")"
   [ -f "$base.psk" ] || [ -f "$base.open" ] || return 0
   read -r index < "/sys/class/net/$WIFI_DEV/ifindex" || return 0
@@ -86,15 +102,12 @@ arm_wifi_guard() {
   cursor=$(journalctl -b -n 1 -o cat --no-pager --show-cursor 2>/dev/null |
            sed -n 's/^-- cursor: //p' | tail -1)
   [ -n "$cursor" ] || return 0
-  tmp=$(mktemp "$WIFI_WATCH.XXXXXX") || return 0
-  token=${tmp##*.}
-  if ! printf '%s\n' "$token" "$index" "$cursor" "$base" > "$tmp" ||
-     ! mv -f "$tmp" "$WIFI_WATCH"; then
-    rm -f "$tmp"
-    return 0
-  fi
-  systemd-run --quiet --collect --on-active=90s --timer-property=AccuracySec=1s \
-    /usr/bin/archr-wifi-usb-guard check-empty "$token" || :
+  read -r current 2>/dev/null < "$WIFI_WATCH" && [ "$current" = "$watch_token" ] || return 0
+  printf '%s\n' "$index" "$cursor" "$base" >&"$watch_fd" || return 0
+  exec {watch_fd}>&-
+  systemd-run --quiet --collect --unit="archr-wifi-empty-$watch_token" \
+    --on-active=90s --timer-property=AccuracySec=1s \
+    /usr/bin/archr-wifi-usb-guard check-empty "$watch_token" || echo "wifictl: check-empty timer failed" >&2
 }
 
 # Exit the script if the WiFi device isn't available. Non-zero, so a UI

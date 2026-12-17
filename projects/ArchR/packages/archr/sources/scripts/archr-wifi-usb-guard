@@ -67,72 +67,104 @@ wifi_wanted() (
     [ "$(get_setting wifi.enabled)" = 1 ] && [ "$(get_setting wifi.adhoc.enabled)" != 1 ]
 )
 
-eligible() {
+# These checks run only in the one-shot check-empty service. A skipped
+# recovery is a normal exit, with one reason in the journal (never an SSID).
+skip_empty() {
+    log "check-empty: $*"
+    exit 0
+}
+
+require_current() {
+    local current
+    read -r current 2>/dev/null < "$WATCH" || skip_empty "watch cancelled"
+    [ "$current" = "$token" ] || skip_empty "token substituído"
+    [ ! -e "$USED" ] || skip_empty "already attempted this boot"
+}
+
+require_eligible() {
     local radio devices
-    [ ! -e "$USED" ] && [ -f "$WATCH" ] && [ "$(head -1 "$WATCH")" = "$token" ] || return 1
-    [ -f "$base.psk" ] || [ -f "$base.open" ] || return 1
-    [ ! -e /run/usbgadget/wifi-held ] && [ ! -e /run/archr-sleep-governors ] || return 1
-    grep -qx 'wifi=1' /run/archr-game-services 2>/dev/null && return 1
-    systemctl is-active --quiet sleep.target suspend.target systemd-suspend.service && return 1
-    wifi_wanted || return 1
-    radio=$(rfkill list wifi 2>/dev/null) || return 1
+    require_current
+    [ -f "$base.psk" ] || [ -f "$base.open" ] || skip_empty "profile gone"
+    [ ! -e /run/usbgadget/wifi-held ] || skip_empty "USB gadget holds Wi-Fi"
+    [ ! -e /run/archr-sleep-governors ] || skip_empty "sleep in progress"
+    grep -qx 'wifi=1' /run/archr-game-services 2>/dev/null && skip_empty "game holds Wi-Fi"
+    systemctl is-active --quiet sleep.target suspend.target systemd-suspend.service && skip_empty "suspending"
+    wifi_wanted || skip_empty "Wi-Fi off or AP mode"
+    radio=$(rfkill list wifi 2>/dev/null) || skip_empty "rfkill query failed"
     [[ "$radio" == *"Soft blocked: no"* && "$radio" == *"Hard blocked: no"* &&
-       "$radio" != *"blocked: yes"* ]] || return 1
+       "$radio" != *"blocked: yes"* ]] || skip_empty "radio blocked or unknown"
     # Never guess which of several radios the iwd list belongs to. An
     # interface name can be reused after a physical unplug, its index changes.
     devices=(/sys/class/net/wl*)
-    [ "${#devices[@]}" = 1 ] && [ "${devices[0]##*/}" = "$dev" ] || return 1
-    [ "$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null)" = "$index" ] || return 1
-    [ "$(usb_dev "$dev")" = "$usb" ] && [ "$(cat "$usb/authorized")" = 1 ] || return 1
-    ! connected "$dev"
+    [ "${#devices[@]}" = 1 ] && [ "${devices[0]##*/}" = "$dev" ] || skip_empty "ambiguous radio"
+    [ "$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null)" = "$index" ] || skip_empty "interface replaced"
+    [ "$(usb_dev "$dev")" = "$usb" ] && [ "$(cat "$usb/authorized")" = 1 ] || skip_empty "USB device changed"
+    if connected "$dev"; then skip_empty "has IPv4"; fi
 }
 
-idle_station() {
-    local show
-    show=$(timeout -k 1 5 iwctl station "$dev" show 2>/dev/null) || return 1
-    grep -qE '^[[:space:]]*State[[:space:]]+disconnected[[:space:]]*$' <<< "$show" &&
-        grep -qE '^[[:space:]]*Scanning[[:space:]]+no[[:space:]]*$' <<< "$show"
+# autoconnect_full is exposed as disconnected, with periodic scans. Only
+# retry that exact busy state. Never wait out an association or query error.
+require_idle() {
+    local phase=$1 limit=$2 show elapsed=0 deadline=$((SECONDS + $2))
+    while :; do
+        require_current
+        show=$(timeout -k 1 5 iwctl station "$dev" show 2>/dev/null) || skip_empty "$phase: station query failed"
+        grep -qE '^[[:space:]]*State[[:space:]]+disconnected[[:space:]]*$' <<< "$show" ||
+            skip_empty "$phase: station not disconnected"
+        grep -qE '^[[:space:]]*Scanning[[:space:]]+no[[:space:]]*$' <<< "$show" && return 0
+        grep -qE '^[[:space:]]*Scanning[[:space:]]+yes[[:space:]]*$' <<< "$show" ||
+            skip_empty "$phase: unknown scan state"
+        (( elapsed < limit && SECONDS < deadline )) || skip_empty "$phase: still scanning"
+        sleep 1
+        ((elapsed++))
+    done
 }
 
-empty_list() {
+require_empty_list() {
     local list
     # The plain helper exits 0 even on D-Bus failure.
-    list=$(timeout -k 1 10 /usr/bin/iwd_get-networks --detail 2>/dev/null) && [ -z "$list" ]
+    list=$(timeout -k 1 10 /usr/bin/iwd_get-networks --detail 2>/dev/null) || skip_empty "$1: iwd query failed"
+    [ -z "$list" ] || skip_empty "$1: networks visible"
 }
 
 check_empty() {
-    local token index cursor base dev usb history dump i
-    [ -n "$1" ] && [ -f "$WATCH" ] && [ ! -e "$USED" ] || return 0
+    local token=$1 current index cursor base dev usb history dump
+    [ -n "$token" ] || skip_empty "missing token"
+    [ -f "$WATCH" ] || skip_empty "watch cancelled"
     {
-        read -r token && read -r index && read -r cursor && IFS= read -r base
-    } < "$WATCH" || return 0
-    [ "$token" = "$1" ] || return 0
-    dev=$(wifi_dev) || return 0
-    usb=$(usb_dev "$dev") || return 0
-    eligible && idle_station && empty_list || return 0
+        read -r current || skip_empty "invalid watch"
+        [ "$current" = "$token" ] || skip_empty "token substituído"
+        read -r index && read -r cursor && IFS= read -r base || skip_empty "incomplete watch"
+    } < "$WATCH" || skip_empty "watch cancelled"
+    dev=$(wifi_dev) || skip_empty "no Wi-Fi interface"
+    usb=$(usb_dev "$dev") || skip_empty "no USB control"
+    require_eligible
+    require_idle initial 30
+    require_empty_list initial
 
     # Confirm the empty cache with a completed scan. Busy, a lost
     # station or a failed query never counts as an empty result.
-    timeout -k 1 5 iwctl station "$dev" scan >/dev/null 2>&1 || return 0
-    for i in $(seq 1 10); do
-        sleep 1
-        idle_station && break
-    done
-    idle_station && empty_list || return 0
-    dump=$(timeout -k 1 5 iw dev "$dev" scan dump 2>/dev/null) || return 0
-    [ -z "$dump" ] || return 0
-    history=$(journalctl -b -u iwd -o cat --no-pager --after-cursor="$cursor" 2>/dev/null) || return 0
+    require_eligible
+    timeout -k 1 5 iwctl station "$dev" scan >/dev/null 2>&1 || skip_empty "scan request failed"
+    sleep 1
+    require_idle confirm 9
+    require_empty_list confirm
+    dump=$(timeout -k 1 5 iw dev "$dev" scan dump 2>/dev/null) || skip_empty "kernel query failed"
+    [ -z "$dump" ] || skip_empty "kernel sees networks"
+    history=$(journalctl -b -u iwd -o cat --no-pager --after-cursor="$cursor" 2>/dev/null) || skip_empty "iwd history unavailable"
     # A successful join followed by a drop also ends this window. An
     # explicit iwctl disconnect can leave autoconnect without ever joining.
     if grep -Eq -e 'event: (connected|roaming)' \
                 -e 'event: state, old: .*, new: (connected|roaming|ft-roaming|fw-roaming|disconnecting)' \
                 -e 'event: state, old: autoconnect_[^,]*, new: disconnected' <<< "$history"; then
-        return 0
+        skip_empty "joined or disconnected since enable"
     fi
-    eligible && idle_station || return 0
+    require_idle final 0
+    require_eligible
     # Claim the one attempt before touching the USB device, even if restart fails.
-    mkdir "$USED" 2>/dev/null || return 0
-    log "$dev saw no networks for 90 s after enable"
+    require_current
+    mkdir "$USED" 2>/dev/null || skip_empty "attempt unavailable"
+    log "check-empty: $dev saw no networks after enable, attempting recovery"
     replug "$dev" "$usb"
 }
 
