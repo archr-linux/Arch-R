@@ -1,7 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
-# Only the RK3326 image builds the XV20 module. Existing cards need it
-# through an installed package, not just the image's driver list.
+# Existing RK3326 cards pull in new packages through archr on upgrade.
 set -eu
 cd "$(dirname "$0")/../../.."
 . scripts/repo/pkg-identity
@@ -17,10 +16,12 @@ for DEVICE in RK3562 RK3326; do
     for dep in upterm archr-splash; do
         [[ " $depends " == *" $dep "* ]] || { echo "FAIL $DEVICE lost $dep"; exit 1; }
     done
-    if [[ $DEVICE == RK3326 ]]; then
-        [[ " $depends " == *" ZT9101 "* ]] || { echo "FAIL $DEVICE lacks ZT9101"; exit 1; }
-    else
-        [[ " $depends " != *" ZT9101 "* ]] || { echo "FAIL $DEVICE requires ZT9101"; exit 1; }
-    fi
+    for dep in ZT9101 arch-player; do
+        if [[ $DEVICE == RK3326 ]]; then
+            [[ " $depends " == *" $dep "* ]] || { echo "FAIL $DEVICE lacks $dep"; exit 1; }
+        else
+            [[ " $depends " != *" $dep "* ]] || { echo "FAIL $DEVICE requires $dep"; exit 1; }
+        fi
+    done
     echo "ok $DEVICE $name depends on $depends"
 done

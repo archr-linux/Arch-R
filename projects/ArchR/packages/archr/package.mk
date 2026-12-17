@@ -24,10 +24,9 @@ PKG_URL=""
 # upterm: archr-remote-support (Settings › System › Remote support).
 PKG_DEPENDS_TARGET="toolchain autostart mergerfs drm_tool upterm archr-splash"
 PKG_PACMAN_DEPENDS="upterm archr-splash"
-# ADDITIONAL_DRIVERS covers new images. An existing RK3326 card has no
-# ZT9101 package for pacman -Su to upgrade, so pull it in with archr.
+# Existing RK3326 cards acquire the Wi-Fi driver and player through archr.
 if [ "${DEVICE:-}" = "RK3326" ]; then
-  PKG_PACMAN_DEPENDS+=" ZT9101"
+  PKG_PACMAN_DEPENDS+=" ZT9101 arch-player"
 fi
 PKG_LONGDESC="ArcherOS Meta Package"
 PKG_TOOLCHAIN="make"

@@ -1,0 +1,19 @@
+Archer Player is ArcherOS's recreation, in Rust, of KPlayer by kaiaum01
+(GPL-2.0): its features, screens and
+controls follow KPlayer v2.2.1. No KPlayer code is copied; the licence is
+kept (GPL-2.0-or-later) and the credit is theirs.
+
+Sources of the news, scores, weather and smart-home screens (public or
+free services, used under their own terms; KPlayer's choice of ESPN, g1/ge
+and Tuya is kept):
+- g1 and ge (Globo): public RSS feeds, each item credited to its source.
+- Agência Brasil (EBC): public RSS feeds, each item credited.
+- DW (Deutsche Welle): public RSS feeds, each item credited.
+- NewsData.io: optional, with the user's own key.
+- ESPN: public scoreboard JSON, as KPlayer reads it.
+- API-Football (API-Sports): optional, with the user's own key.
+- Tuya / Smart Life: device sharing login (user code and QR), as KPlayer
+  does it; no Tuya project or secret is shipped.
+- Open-Meteo: weather data, CC-BY-4.0.
+- p7zip (7-Zip): system archiver used by Arquivos for .7z, .rar and
+  password-protected archives.
