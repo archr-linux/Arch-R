@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
 # Copyright (C) 2024 ArchR (https://github.com/archr-linux/Arch-R)
 
@@ -89,16 +89,16 @@ select_driver() {
 # need is "I picked panfrost and the system came up in libmali", which
 # is invisible at boot otherwise.
 log_event() {
-  local msg="$1"
-  mkdir -p "$(dirname "${GPUDRIVER_LOG}")" 2>/dev/null
-  echo "$(date '+%Y-%m-%d %H:%M:%S') gpudriver: ${msg}" >>"${GPUDRIVER_LOG}" 2>/dev/null
+  local dir=${GPUDRIVER_LOG%/*}
+  [[ -d $dir ]] || mkdir -p "$dir" 2>/dev/null
+  printf '%(%Y-%m-%d %H:%M:%S)T gpudriver: %s\n' -1 "$1" >>"$GPUDRIVER_LOG" 2>/dev/null
   # Intentionally do NOT call `logger` here. The parallel autostart Phase B
   # bursts hundreds of log messages at once; the journald socket fills, and
   # `logger` (a synchronous binary) blocks waiting for the daemon to drain.
   # That deadlock pinned gpudriver between "calling load_driver panfrost"
   # and the next log step on R36S 20260515 builds — the script never
   # returned, the autostart wait never finished, and the watchdog reset
-  # the board. The on-disk echo above is enough for our post-mortem
+  # the board. The on-disk log above is enough for our post-mortem
   # diagnostic needs.
 }
 
@@ -168,6 +168,17 @@ gpu_is_bound() {
   return 1
 }
 
+# Keep find's recursive, regular-file-only traversal and bind order, but
+# avoid starting a new shell per file. A failed mount still reports its
+# error and the remaining libraries are attempted.
+bind_libraries() {
+  local group=$1 lib
+  find /usr/{lib,lib32}/"$group" -type f -print0 |
+    while IFS= read -r -d '' lib; do
+      mount --bind "$lib" "${lib/"$group/"/}"
+    done
+}
+
 # When loading a driver, do two things:
 #   * ensure needed driver is loaded and other is not
 #   * ensure graphics related libs are overridden (or not)
@@ -200,10 +211,10 @@ load_driver() {
 
       # Bind-mount mali GLES libraries over mesa if not already done.
       # Use mount output (not /proc/mounts) to avoid squashfs false positives.
-      mount | grep -q "on /usr/lib/libEGL.so" || find /usr/{lib,lib32}/mali -type f -exec bash -c 'lib={}; mount --bind $lib ${lib/\/mali\//\/}' ';'
+      mount | grep -q "on /usr/lib/libEGL.so" || bind_libraries mali
       # Portmaster is not ready for SDL in glesonly subdir, so override libs the dirty way
       if [ -d /usr/lib/glesonly ]; then
-        mount | grep -q "on /usr/lib/libSDL2" || find /usr/{lib,lib32}/glesonly -type f -exec bash -c 'lib={}; mount --bind $lib ${lib/\/glesonly\//\/}' ';'
+        mount | grep -q "on /usr/lib/libSDL2" || bind_libraries glesonly
       fi
       mount --bind /dev/null /usr/lib/libGL.so
       mount --bind /dev/null /usr/lib32/libGL.so
