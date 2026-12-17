@@ -3,7 +3,7 @@
 
 PKG_NAME="archr-launcher"
 PKG_VERSION="4875c81e14812ed57336948edeea29a7fdfca118"
-PKG_SHA256="c67433ed140238e124102a89de5b0bb0bde68d5f4a77227b19472faabff17ef8"
+PKG_SHA256="43e34214f3d8f23dab2e50df765016fa4f6dedf11c32c6504bd54ec57e77cef5"
 PKG_ARCH="aarch64"
 # Bundled fonts retain their separate OFL licenses.
 PKG_LICENSE="GPL-2.0-or-later"
