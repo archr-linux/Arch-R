@@ -17,9 +17,39 @@ function get_current_layout() {
     if [ -z "$val" ]; then echo "us"; else echo "$val"; fi
 }
 
-function get_current_variant() {
-    local val=$(get_setting "$CONF_KEY_VARIANT")
-    if [ -z "$val" ] || [ "$val" == "none" ]; then echo ""; else echo "$val"; fi
+# Same precedence as get_setting "$CONF_KEY_LAYOUT" / "$CONF_KEY_VARIANT":
+# first occurrence of each exact key, first non-empty value in priority
+# order. Read both from the same snapshot, even during a config rewrite.
+function get_keyboard() {
+    if [ ! -r "$J_CONF" ]; then
+        printf 'us \n'
+        return
+    fi
+    awk -v layout="$CONF_KEY_LAYOUT" -v variant="$CONF_KEY_VARIANT" '
+    BEGIN {
+        wanted["system." layout] = wanted["system." variant] = 1
+        wanted[layout] = wanted[variant] = 1
+        wanted["global." layout] = wanted["global." variant] = 1
+    }
+    function setting(key) {
+        if (v["system." key] != "") return v["system." key]
+        if (v[key] != "") return v[key]
+        return v["global." key]
+    }
+    {
+        eq = index($0, "=")
+        if (!eq) next
+        key = substr($0, 1, eq - 1)
+        if (key in wanted) {
+            v[key] = substr($0, eq + 1)
+            delete wanted[key]
+        }
+    }
+    END {
+        layout = setting(layout)
+        variant = setting(variant)
+        print (layout == "" ? "us" : layout), (variant == "none" ? "" : variant)
+    }' "$J_CONF"
 }
 
 function list_layouts() {
@@ -69,9 +99,7 @@ case "$1" in
         list_variants "$2"
         ;;
     get)
-        L=$(get_current_layout)
-        V=$(get_current_variant)
-        echo "$L $V"
+        get_keyboard
         ;;
     set)
         LAYOUT="$2"

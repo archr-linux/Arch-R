@@ -7,7 +7,7 @@
 # Applies system.timezone and system.language from system.cfg. Split out
 # of es_settings so any frontend can run it, not only EmulationStation.
 #
-# Usage: archr-apply-locale [--no-generate]
+# Usage: archr-apply-locale [--no-generate [--language LOCALE]]
 #
 #   - timezone: writes /storage/.cache/timezone and restarts tz-data,
 #     only when the zone changed since the last run;
@@ -23,28 +23,43 @@
 #                  locale is already generated. Exits 3 when generation
 #                  is still needed (run again without the option for it).
 #
+#   --language     the session already resolved system.language (even
+#                  when empty). Only valid with --no-generate.
+#
 # Prints the applied variables as KEY=VALUE lines (nothing when no
 # language is set). Exits 1 when the locale cannot be generated; the
 # variables are still applied, as es_settings always did.
 
-. /etc/profile
-
 GENERATE=1
-[ "${1}" = "--no-generate" ] && GENERATE=0
+if [ "${1-}" = --no-generate ]; then
+  GENERATE=0
+  shift
+fi
+
+if [ "${1-}" = --language ]; then
+  [ "$GENERATE" = 0 ] && [ "$#" = 2 ] || exit 2
+  # Only the timezone lookup remains. No quirks or CPU governor here.
+  . /etc/profile.d/001-functions
+  MYLOCALE=$2
+else
+  . /etc/profile
+  MYLOCALE=$(get_setting system.language)
+fi
 
 TZ=$(get_setting system.timezone)
 echo -n "TIMEZONE=${TZ}" > /storage/.cache/timezone
 # Restarting tz-data is synchronous and blocks whoever called us (for ES,
 # a visible chunk of the restart black screen), yet it only matters when
 # the timezone changed. Skip it otherwise.
-PREV_TZ="$(cat /storage/.cache/system_timezone 2>/dev/null)"
+# This cache is written without a newline, so read returns EOF with data.
+PREV_TZ=
+IFS= read -r PREV_TZ 2>/dev/null </storage/.cache/system_timezone || :
 echo -n "${TZ}" >/storage/.cache/system_timezone
 if [ "${TZ}" != "${PREV_TZ}" ]; then
   systemctl restart tz-data.service
 fi
 
 RC=0
-MYLOCALE=$(get_setting system.language)
 if [[ -z "${MYLOCALE}" ]]
 then
   systemctl unset-environment LANG LANGUAGE LOCPATH
