@@ -22,7 +22,7 @@ mkdir -p "${TMP}/bin" "${TMP}/src/PSP/SYSTEM"
 # An SDL with Vulkan, as the image ships it.
 printf 'stuff VK_KHR_wayland_surface stuff' >"${TMP}/libSDL2.so"
 cp "${PKG}/sources/RK3326/ppsspp.ini" "${PKG}/sources/RK3326/controls.ini" "${TMP}/src/PSP/SYSTEM/"
-printf '#!/bin/sh\nexit 0\n' >"${TMP}/bin/ppsspp"
+printf '#!/bin/sh\ncp "%s/conf/PSP/SYSTEM/ppsspp.ini" "%s/playing"\n' "$TMP" "$TMP" >"${TMP}/bin/ppsspp"
 chmod +x "${TMP}/bin/ppsspp"
 cat >"${TMP}/profile" <<PROFILE
 . "${FUNCTIONS}"
@@ -194,10 +194,14 @@ games=(gow.iso ghost.iso ghost.cso)
 cp "$TMP/roms/gow.iso" "$TMP/roms/renamed game.ISO"
 games+=('renamed\ game.ISO')
 for game in "${games[@]}"; do
-  ini SkipBufferEffects False
-  GAMEFILE="$game" ROMDIR="$TMP/roms" run "psp.graphics_backend=vulkan"
-  expect "$game profile" True "$(key SkipBufferEffects "$INI")"
-  expect "$game PanVK skip" 1 "$(key FrameSkip "$INI")"
+  ini SkipBufferEffects True; ini AutoFrameSkip False; ini FrameSkip 5
+  ini GraphicsBackend "0 (OPENGL)"
+  GAMEFILE="$game" ROMDIR="$TMP/roms" run
+  expect "$game glow" False "$(key SkipBufferEffects "$TMP/playing")"
+  expect "$game auto" True "$(key AutoFrameSkip "$TMP/playing")"
+  expect "$game cap" 2 "$(key FrameSkip "$TMP/playing")"
+  expect "$game no PanVK default" "0 (OPENGL)" "$(key GraphicsBackend "$TMP/playing")"
+  expect "$game does not change global frame skip" 5 "$(key FrameSkip "$INI")"
 done
 GAMEFILE=gow.iso ROMDIR="$TMP/roms" run 'psp["gow.iso"].skip_buffer_effects=0'
 expect "renamed game setting wins" False "$(key SkipBufferEffects "$INI")"
@@ -207,11 +211,34 @@ expect "another disc beats the filename" False "$(key SkipBufferEffects "$INI")"
 GAMEFILE="God of War.chd" run
 expect "unreadable CHD name fallback" True "$(key SkipBufferEffects "$INI")"
 GAMEFILE=gow.iso ROMDIR="$TMP/roms" run psp.graphics_backend=vulkan psp.frame_skip=3
-expect "PanVK explicit skip" 3 "$(key FrameSkip "$INI")"
+expect "PanVK explicit skip" 3 "$(key FrameSkip "$TMP/playing")"
 rmdir "$TMP/panfrost"
 
 compat="$TMP/conf/PSP/SYSTEM/compat.ini"
-[ ! -e "$compat" ] || fail "FR30 enabled by default"
+expect "FR30 on by default" 28 "$(grep -c ' = true' "$compat")"
+mkdir -p "$TMP/mali_kbase" "$TMP/vulkan/icd.d" "$TMP/vulkan/implicit_layer.d"
+printf '{}' >"$TMP/vulkan/icd.d/mali.json"
+ini GraphicsBackend "0 (OPENGL)"
+GAMEFILE=gow.iso ROMDIR="$TMP/roms" run
+expect "no WSI: GL" "0 (OPENGL)" "$(key GraphicsBackend "$TMP/playing")"
+printf '{}' >"$TMP/vulkan/implicit_layer.d/VkLayer_window_system_integration.json"
+GAMEFILE=ghost.cso ROMDIR="$TMP/roms" run
+expect "libmali GoW Vulkan" "3 (VULKAN)" "$(key GraphicsBackend "$TMP/playing")"
+GAMEFILE=other.iso ROMDIR="$TMP/roms" run
+expect "other game stays on OpenGL" "0 (OPENGL)" "$(key GraphicsBackend "$TMP/playing")"
+GAMEFILE=gow.iso ROMDIR="$TMP/roms" run 'psp["gow.iso"].graphics_backend=opengl' psp.frame_skip=4 psp.skip_buffer_effects=1
+expect "explicit GL" "0 (OPENGL)" "$(key GraphicsBackend "$TMP/playing")"
+expect "explicit no effects" True "$(key SkipBufferEffects "$TMP/playing")"
+expect "explicit fixed skip" 4 "$(key FrameSkip "$TMP/playing")"
+GAMEFILE=gow.iso ROMDIR="$TMP/roms" run psp.auto_frame_skip=0
+expect "explicit no auto" False "$(key AutoFrameSkip "$TMP/playing")"
+expect "explicit no auto cap" 0 "$(key FrameSkip "$TMP/playing")"
+GAMEFILE=gow.iso ROMDIR="$TMP/roms" run psp.frame_skip=0 'psp["gow.iso"].framerate_hack30=0'
+expect "explicit zero cap" 0 "$(key FrameSkip "$TMP/playing")"
+GAMEFILE=gow.iso ROMDIR="$TMP/roms" run psp.frame_skip=0 psp.auto_frame_skip=1 psp.framerate_hack30=0
+expect "explicit zero with auto" 0 "$(key FrameSkip "$TMP/playing")"
+[ ! -e "$compat" ] || fail "per-game FR30 off"
+rm -rf "$TMP/mali_kbase" "$TMP/vulkan"
 run psp.framerate_hack30=1
 expect "FR30 complete list" 28 "$(grep -c ' = true' "$compat")"
 grep -q '^UCUS98653 = true' "$compat" || fail "Chains FR30"
@@ -225,8 +252,8 @@ run psp.framerate_hack30=1
 expect "FR30 preserves custom override" false "$(key UCUS98653 "$compat")"
 expect "FR30 no duplicate sections" 1 "$(grep -c '^\[FramerateHack30\]' "$compat")"
 expect "FR30 idempotent" 1 "$(grep -c '^UCUS98737 =' "$compat")"
-run
-cmp -s "$compat" "$TMP/own" || fail "FR30 unset restores user's compat.ini"
+run psp.framerate_hack30=0
+cmp -s "$compat" "$TMP/own" || fail "FR30 off restores user's compat.ini"
 
 printf 'rockchip,rk3562\0' >"$TMP/compatible"
 ini SkipBufferEffects False

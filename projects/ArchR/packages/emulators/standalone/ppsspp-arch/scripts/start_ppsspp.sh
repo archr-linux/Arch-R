@@ -134,24 +134,68 @@ gow_compat() {
 RK3326=0
 if grep -qs 'rockchip,rk3326' /proc/device-tree/compatible; then
   RK3326=1
-  gow_compat "$(get_setting framerate_hack30 "${PLATFORM}" "${GAME}")" ||
-    echo "Could not update PPSSPP compat.ini" >&2
+  hack=$(get_setting framerate_hack30 "${PLATFORM}" "${GAME}")
+  gow_compat "${hack:-1}" || echo "Could not update PPSSPP compat.ini" >&2
 fi
-# Keep the filename fallback for missing or unreadable metadata only.
-# Explicit settings still win. The legacy profile stays on other devices.
-if [ -z "${SKIPB}" ]; then
-  disc_id=
-  if [ "$RK3326" = 1 ] && [ -f "$ARG" ]; then
-    case "$GAME" in
-      *.[iI][sS][oO]|*.[cC][sS][oO]|*.[cC][hH][dD]) disc_id=$(psp-disc-id "$ARG") || disc_id= ;;
-    esac
+
+# Apply the measured defaults only to verified discs. A recognizable name
+# with no readable ID retains the old fallback on every platform.
+disc_id=
+if [ "$RK3326" = 1 ] && [ -f "$ARG" ]; then
+  case "$GAME" in
+    *.[iI][sS][oO]|*.[cC][sS][oO]|*.[cC][hH][dD]) disc_id=$(psp-disc-id "$ARG") || disc_id= ;;
+  esac
+fi
+GOW=0
+if [ -n "$disc_id" ]; then
+  for id in $GOW_IDS; do
+    if [ "$id" = "$disc_id" ]; then GOW=1; break; fi
+  done
+elif [ -z "$SKIPB" ]; then
+  case "$GAME" in *"God of War"*) SKIPB=1 ;; esac
+fi
+
+# PPSSPP writes the running settings back to the shared ini on exit.
+# Restore only profile values, leaving edits made in its menu alone.
+restore_profile() {
+  local key before during
+  while IFS='|' read -r key before during; do
+    [ -n "$key" ] || continue
+    [ "$(sed -n "s/^$key = //p" "$INI")" = "$during" ] || continue
+    ini_set "$key" "$before"
+  done <<PROFILE
+$profile
+PROFILE
+}
+profile_default() {
+  local before
+  before=$(sed -n "s/^$1 = //p" "$INI")
+  case "$before" in
+    True|False|[0-9]|"0 (OPENGL)"|"3 (VULKAN)") profile="$profile
+$1|$before|$2" ;;
+  esac
+}
+if [ "$GOW" = 1 ]; then
+  profile=
+  trap restore_profile EXIT
+  if [ -z "$SKIPB" ]; then
+    SKIPB=0
+    profile_default SkipBufferEffects False
   fi
-  if [ -n "$disc_id" ]; then
-    for id in $GOW_IDS; do
-      if [ "$id" = "$disc_id" ]; then SKIPB=1; break; fi
-    done
-  else
-    case "$GAME" in *"God of War"*) SKIPB=1 ;; esac
+  if [ "$SKIPB" = 0 ]; then
+    if [ -z "$ASKIP" ]; then
+      ASKIP=1
+      [ "$FSKIP" != 0 ] || ASKIP=0
+      if [ "$ASKIP" = 1 ]; then
+        profile_default AutoFrameSkip True
+      else
+        profile_default AutoFrameSkip False
+      fi
+    fi
+    if [ "$ASKIP" = 1 ] && [ -z "$FSKIP" ]; then
+      FSKIP=2
+      profile_default FrameSkip 2
+    fi
   fi
 fi
 VSYNC=$(get_setting vsync "${PLATFORM}" "${GAME}")
@@ -189,7 +233,7 @@ fi
 		[ "${ASKIP}" = "0" ] && [ -z "${FSKIP}" ] && FSKIP=${SKIP_FIXED}
 	fi
 	[ "${ASKIP}" = "0" ] && [ -z "${FSKIP}" ] && FSKIP=0
-	[ "${ASKIP}" = "1" ] && [ "${FSKIP}" = "0" ] && FSKIP=2
+	[ "$GOW" = 0 ] && [ "${ASKIP}" = "1" ] && [ "${FSKIP}" = "0" ] && FSKIP=2
 	case "${ASKIP}" in
 		0) ini_set AutoFrameSkip False ;;
 		1) ini_set AutoFrameSkip True ;;
@@ -210,6 +254,11 @@ fi
 		[ -d /sys/module/mali_kbase ] && [ -s /usr/share/vulkan/icd.d/mali.json ] && \
 			[ -s /usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration.json ]
 	}
+	if [ "$GOW" = 1 ] && [ -z "$GRENDERER" ] && [ -d /sys/module/mali_kbase ] &&
+		[ ! -d /sys/module/panfrost ] && gpu_vulkan && sdl_vulkan; then
+		GRENDERER=vulkan
+		profile_default GraphicsBackend "3 (VULKAN)"
+	fi
 	case "${GRENDERER}" in
 		opengl) ini_set GraphicsBackend "0 (OPENGL)" ;;
 		vulkan) ini_set GraphicsBackend "3 (VULKAN)" ;;
