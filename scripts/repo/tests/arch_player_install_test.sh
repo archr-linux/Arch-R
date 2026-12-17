@@ -11,6 +11,9 @@ echo 'INFO_PKG_NAME="arch-player"' > "$src/.archr-package"
 touch "$src/usr/bin/archr-playerd"
 SIGNER='' BUILD_DIR="$tmp/build" OUT_DIR="$tmp/out" bash scripts/repo/gen-pacman-repo >"$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 tar -xOf "$tmp/out/"arch-player-*.pkg.tar.zst .INSTALL >"$tmp/install"
+tar -xOf "$tmp/out/"arch-player-*.pkg.tar.zst .PKGINFO > "$tmp/info"
+grep -qx "replaces = gmu" "$tmp/info"
+grep -qx "conflict = gmu" "$tmp/info"
 . "$tmp/install"
 systemctl() {
     echo "$*" >>"$tmp/actions"

@@ -5,8 +5,6 @@
 # start_archplayer.sh [FILE]
 # Opens Archer Player. With FILE: it plays at once and the app opens straight
 # on the music player (S08a) or the video player (S09a).
-# gmu and mpv stay as they are (plan 4 switches the music and mplayer
-# systems to this script).
 #
 # Arquivos' "executar" (F133, S16k): the app leaves with code 43 after
 # writing a request, one line of JSON with two fixed keys, in a 0600 file in
@@ -25,7 +23,7 @@
 set_kill set "archr-player"
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/var/run/0-runtime-dir}"
-# The daemon is wanted by archr.target; start it if it is not running yet.
+# The daemon is wanted by sway.service; start it if it is not running yet.
 systemctl is-active -q archr-playerd || systemctl start archr-playerd
 
 RUN_REQUEST="${XDG_RUNTIME_DIR}/archer-player-run.json"

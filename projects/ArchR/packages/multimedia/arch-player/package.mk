@@ -2,6 +2,7 @@
 # Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
 
 PKG_NAME="arch-player"
+PKG_REPLACES="gmu"
 # Built from the archr-launcher repository (crates archr-player,
 # archr-playerd, archr-player-proto); same revision pin as the launcher.
 PKG_VERSION="5b4b337df4d48f86198c8c4db21c30f7410b7c38"
@@ -16,7 +17,7 @@ PKG_DEPENDS_TARGET="toolchain SDL2 SDL2_image SDL2_ttf mpv pulseaudio p7zip carg
 # libmpv (mpv built with -Dlibmpv=true), and archr-levels / archr-osd from
 # the base system and the launcher; 7z (p7zip) for the file manager's archives.
 PKG_PACMAN_DEPENDS="mpv p7zip"
-PKG_LONGDESC="Archer Player: music, video, radio and IPTV player (app and playback daemon), test edition"
+PKG_LONGDESC="Archer Player: music, video, radio and IPTV player (app and playback daemon)"
 PKG_TOOLCHAIN="manual"
 
 # Same source mechanism as archr-launcher: a local checkout instead of the
@@ -66,10 +67,6 @@ makeinstall_target() {
   ln -sf ../archr-playerd.service "${INSTALL}/usr/lib/systemd/system/sway.service.wants/archr-playerd.service"
   install -Dm644 "${PKG_BUILD}/LICENSE" "${INSTALL}/usr/share/licenses/arch-player/LICENSE"
   install -Dm644 "${PKG_DIR}/CREDITS" "${INSTALL}/usr/share/licenses/arch-player/CREDITS"
-  # Opt-in entry for testers (docs/arch-player/teste.md): copied by hand
-  # into /storage/roms/ports/; nothing shows for anyone who does not.
-  install -Dm755 "${PKG_DIR}/scripts/Archer Player (teste).sh" \
-    "${INSTALL}/usr/share/arch-player/Archer Player (teste).sh"
   # Data the app reads (plan 3): the built-in official channels, the
   # public-domain movie and series catalogue, the full credits. Nothing
   # is created in /storage at install; user lists stay in /storage/roms.
