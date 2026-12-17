@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0
+# Legacy busybox and dbus packages both listed the booted system's ID.
+# Keep its inode across libalpm's removal of the old package, even if the
+# two owners are upgraded separately. The initramfs can recover this link
+# if power is lost between pre_upgrade and post_upgrade.
+pre_upgrade() {
+    [ -s /etc/machine-id ] || return 0
+    [ /etc/machine-id -ef /etc/.archr-machine-id ] && return 0
+    ln -f /etc/machine-id /etc/.archr-machine-id ||
+        cp -p /etc/machine-id /etc/.archr-machine-id
+}
+
+post_upgrade() {
+    [ -s /etc/.archr-machine-id ] || return 0
+    if [ -s /etc/machine-id ]; then
+        rm -f /etc/.archr-machine-id
+    else
+        mv -f /etc/.archr-machine-id /etc/machine-id
+    fi
+}

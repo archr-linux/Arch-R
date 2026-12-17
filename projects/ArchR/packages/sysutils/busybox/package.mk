@@ -5,7 +5,7 @@
 
 PKG_NAME="busybox"
 PKG_VERSION="1.36.1"
-PKG_REV="9"
+PKG_REV="10"
 # Needs the coreutils that owns /usr/bin/paste and restores it after this
 # busybox drops it (see coreutils' 80-archr-paste.hook).
 PKG_PACMAN_DEPENDS="coreutils>=9.6-2"
@@ -150,10 +150,6 @@ makeinstall_target() {
   # /etc/fstab is needed by...
     touch ${INSTALL}/etc/fstab
 
-  # /etc/machine-id, needed by systemd and dbus
-  # Empty file - systemd generates on first boot (NOT symlink to /storage which may not be mounted)
-    touch ${INSTALL}/etc/machine-id
-
   # /etc/mtab is needed by udisks etc...
     ln -sf /proc/self/mounts ${INSTALL}/etc/mtab
 
@@ -172,6 +168,9 @@ makeinstall_target() {
 }
 
 post_install() {
+  # Only the image needs a first-boot placeholder. Never ship it in an update.
+  touch "${INSTALL}/etc/machine-id"
+
   ### This resolves a conflict with the bash package.
   if [ "$(readlink ${INSTALL}/usr/bin/sh)" = "busybox" ]
   then

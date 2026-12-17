@@ -73,6 +73,16 @@ check "no temporary file is left" '! find "${R}" -name ".archr-image-files.*" | 
 ARCHR_ROOT="${R}" ARCHR_OWNED="${T}/owned" sh "${SCRIPT}" >"${T}/out2" 2>&1
 check "a second run writes nothing" '! grep -q "(archr)$" "${T}/out2"'
 
+# Replay the real sysctl folders. The updater installs Linux first.
+packages="$HERE/../.."
+rm "$L/usr/lib/sysctl.d/memory.conf"
+cp "$packages/linux/sysctl.d/"*.conf "$L/usr/lib/sysctl.d/"
+cp "$packages/sysutils/busybox/sysctl.d/"*.conf "$B/usr/lib/sysctl.d/"
+ARCHR_ROOT="$R" ARCHR_OWNED="$T/owned" sh "$SCRIPT" >"$T/sysctl" 2>&1
+check "one owner per memory setting" '! grep -q "packages disagree" "$T/sysctl"'
+check "the memory reserve remains" 'grep -qx "vm.min_free_kbytes=16384" "$R/usr/lib/sysctl.d/memory.conf"'
+check "the kernel watermark rule remains" 'grep -qx "vm.watermark_boost_factor = 0" "$R/usr/lib/sysctl.d/90-archr-watermarks.conf"'
+
 # No staged files at all: nothing to do, no error.
 ARCHR_ROOT="${T}/empty" ARCHR_OWNED="${T}/owned" sh "${SCRIPT}"
 RC=$?

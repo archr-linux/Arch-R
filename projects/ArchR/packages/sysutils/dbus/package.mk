@@ -1,4 +1,5 @@
 . ${ROOT}/packages/sysutils/dbus/package.mk
+PKG_REV="2"
 
 post_makeinstall_target() {
   # Ensure /run/dbus is created by the socket unit (not dependent on tmpfiles timing)
@@ -27,8 +28,6 @@ SOCKET
   # Ensure /run/dbus is also in tmpfiles as backup
   echo 'd /run/dbus 0755 root root -' >> ${INSTALL}/usr/lib/tmpfiles.d/dbus.conf
 
-  # Fix machine-id: remove symlink to /storage (not available at dbus start time)
-  # systemd will auto-generate machine-id on first boot if the file is empty
-  rm -f ${INSTALL}/etc/machine-id
-  touch ${INSTALL}/etc/machine-id
+  # The image creates the placeholder. D-Bus must not own the live ID.
+  rm -f "${INSTALL}/etc/machine-id"
 }
