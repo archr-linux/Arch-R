@@ -188,9 +188,10 @@ check "genesis_plus_gx host: an older run folder is not reused" "[ ! -e '${RR}/S
 # Hotkeys: once, then RetroArch's own changes stay; --force rewrites.
 HK="${SCRIPTS}/archr-retroarch-hotkeys"
 R="${TMP}/ra/retroarch.cfg"
-rm -f "${TMP}/ra/.archr-hotkeys"
+rm -f "${TMP}/ra/.archr-hotkeys" "${TMP}/ra/.archr-hotkeys-menu-combo"
 run "system.autohotkeys=1"
 check "first game writes the hotkeys" "has 'input_menu_toggle_btn = \"2\"' '${R}' && has 'input_toggle_fast_forward_btn = \"7\"' '${R}'"
+check "no combo by default, SELECT+X still opens the menu" "has 'input_menu_toggle_gamepad_combo = \"0\"' '${R}' && has 'input_enable_hotkey_btn = \"12\"' '${R}'"
 check "stamp written" "[ -e '${TMP}/ra/.archr-hotkeys' ]"
 sed -i 's/^input_menu_toggle_btn = .*/input_menu_toggle_btn = "9"/' "${R}"
 cp "${R}" "${TMP}/saved.cfg"
@@ -212,6 +213,35 @@ check "same pad: hotkeys stay" "has 'input_menu_toggle_btn = \"9\"' '${R}'"
 echo "old-joypad" >"${TMP}/ra/.archr-hotkeys"
 bash "${HK}" "${R}"
 check "another built-in pad: written again" "has 'input_menu_toggle_btn = \"2\"' '${R}'"
+
+# L3+R3 belongs to the player. Upgrades already have the pad stamp, so
+# migrating that combo must not reinstall all the other hotkeys.
+COMBO=input_menu_toggle_gamepad_combo
+for device in RK3326 RK3562 RK3399 RK3588 S922X SM8250; do
+  factory="${PKG}/../emulators/libretro/retroarch/sources/${device}/retroarch.cfg"
+  check "${device} reserves L3+R3 for the player" "has '${COMBO} = \"0\"' '${factory}' && has 'input_menu_toggle_btn = \"2\"' '${factory}'"
+done
+# Use a separate path for each existing installation.
+mkdir -p "${TMP}/upgrade"
+echo odroidgo3-joypad >"${TMP}/upgrade/.archr-hotkeys"
+OLD="${TMP}/upgrade/retroarch.cfg"
+printf '%s\n' 'input_enable_hotkey_btn = "8"' 'input_menu_toggle_btn = "9"' \
+  'network_cmd_enable = "false"' 'input_menu_toggle_gamepad_combo = "2"' >"${OLD}"
+printf '%s\n' "system.autohotkeys=0" >"${TMP}/system.cfg"
+bash "${HK}" --force "${OLD}"
+check "opt-out keeps even the old combo" "has '${COMBO} = \"2\"' '${OLD}'"
+printf '%s\n' "system.autohotkeys=1" >"${TMP}/system.cfg"
+SETSETTINGS_RETROARCH="${TMP}/upgrade" bash "${SCRIPTS}/setsettings.sh" gba x.gba mgba >/dev/null
+check "migrate the old combo even on the same pad" "has '${COMBO} = \"0\"' '${OLD}' && [ \$(grep -c '^${COMBO}' '${OLD}') = 1 ]"
+check "keep the user's menu button, hotkey and network setting" "has 'input_menu_toggle_btn = \"9\"' '${OLD}' && has 'input_enable_hotkey_btn = \"8\"' '${OLD}' && has 'network_cmd_enable = \"false\"' '${OLD}'"
+sed -i "s/^${COMBO} = .*/${COMBO} = \"2\"/" "${OLD}"
+bash "${HK}" "${OLD}"
+check "a later explicit L3+R3 choice stays" "has '${COMBO} = \"2\"' '${OLD}'"
+mkdir -p "${TMP}/custom"
+CUSTOM="${TMP}/custom/retroarch.cfg"
+printf '%s\n' 'video_smooth = "true"' 'input_menu_toggle_gamepad_combo = "9"' >"${CUSTOM}"
+bash "${HK}" --force "${CUSTOM}"
+check "a different combo survives --force" "has '${COMBO} = \"9\"' '${CUSTOM}' && [ \$(grep -c '^${COMBO}' '${CUSTOM}') = 1 ]"
 
 # After the game: what RetroArch saved from the append config goes back to
 # the user's value; what the user changed in the game stays.

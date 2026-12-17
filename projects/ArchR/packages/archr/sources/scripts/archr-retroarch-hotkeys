@@ -28,6 +28,25 @@ DEVICES="${ARCHR_INPUT_DEVICES:-/proc/bus/input/devices}"
 [ "$(get_setting system.autohotkeys)" = "1" ] || exit 0
 [ -f "${CONFIG}" ] || exit 1
 
+# Reserve L3+R3 for Archer Player. Old cards already have the pad stamp,
+# so migrate just this key once, without resetting the user's hotkeys.
+# A later choice of L3+R3 in RetroArch is intentional, even across --force.
+if [ ! -e "${STAMP}-menu-combo" ]; then
+    if awk '
+        /^[[:space:]]*input_menu_toggle_gamepad_combo[[:space:]]*=/ {
+            if ($0 ~ /^[^=]*=[[:space:]]*("2"|2)[[:space:]]*(#.*)?$/) next
+            custom = 1
+        }
+        { print }
+        END { if (!custom) print "input_menu_toggle_gamepad_combo = \"0\"" }
+    ' "${CONFIG}" >"${CONFIG}.combo" && mv -f "${CONFIG}.combo" "${CONFIG}"; then
+        touch "${STAMP}-menu-combo" || exit 1
+    else
+        rm -f "${CONFIG}.combo"
+        exit 1
+    fi
+fi
+
 # The built-in pad: a joystick on the host bus (0019), never just js0, which
 # may be a USB pad. Else the InputPlumber virtual DualSense (SM8550/SM8650),
 # else a joystick named like a joypad.
