@@ -3,7 +3,7 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="11"
+PKG_REV="12"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
@@ -15,6 +15,8 @@ PKG_TOOLCHAIN="manual"
 case "${DEVICE}" in
   RK3326|RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr" ;;
 esac
+# 3DS (andr36oid's Azahar in Vulkan) on the RK3326 only for now.
+[ "${DEVICE}" = "RK3326" ] && PKG_PACMAN_DEPENDS+=" azahar-andr36oid"
 
 PKG_EMUS="amiberry flycast-sa gzdoom-arch hatarisa hypseus-singe moonlight mupen64plus-arch openbor pico-8 ppsspp-arch touchhle-sa vice-sa wine"
 EMUS_32BIT=""
@@ -50,6 +52,7 @@ case "${DEVICE}" in
     PKG_DEPENDS_TARGET+=" common-shaders glsl-shaders"
     PKG_EMUS+=" box64 drastic-arch dsperate-arch mednafen melonds-sa portmaster scummvmsa yabasanshiro-arch duckstation-sa"
     LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr"
+    [ "${DEVICE}" = "RK3326" ] && LIBRETRO_CORES+=" azahar-andr36oid"
     PKG_RETROARCH+=" retropie-shaders"
     ;;
   RK3399)
@@ -175,6 +178,11 @@ EOF
   case ${DEVICE} in
     SDM845|SM8250|SM8550|SM8650|S922X|RK3588)
       add_emu_core 3ds azahar azahar-sa true
+      add_es_system 3ds
+      ;;
+    RK3326)
+      # Azahar libretro with andr36oid's patches (azahar-andr36oid), Vulkan.
+      add_emu_core 3ds retroarch azahar true
       add_es_system 3ds
       ;;
   esac

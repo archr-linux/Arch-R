@@ -385,13 +385,26 @@ function set_ra_menudriver() {
 # asked for on libmali it is ignored, so the game opens in GL instead of on
 # a black screen. The 32-bit RetroArch is built without Vulkan: its cores
 # stay on gl too. Nothing set: RetroArch keeps its own video_driver.
+# Azahar (3DS, andr36oid's core) is the exception: with nothing set it runs
+# in Vulkan, the way andr36oid ships it, on the Arm driver too (libmali's
+# Vulkan, tested with this core only).
+function azahar_on_libmali_vulkan() {
+    [ "${CORE}" = "azahar" ] && [ -e "${SETSETTINGS_MALI_DEV:-/dev/mali0}" ] &&
+        [ -e "${SETSETTINGS_MALI_ICD:-/usr/share/vulkan/icd.d/mali.json}" ]
+}
+
 function set_ra_videodriver() {
-    case "$(game_setting graphics_backend)" in
+    local backend
+    backend=$(game_setting graphics_backend)
+    if [ -z "${backend}" ] && azahar_on_libmali_vulkan; then
+        backend=vulkan
+    fi
+    case "${backend}" in
         vulkan)
             if ra32_core; then
                 log "graphics_backend vulkan: ${CORE} runs in the 32-bit RetroArch, which has no Vulkan; staying on gl"
                 add_setting "none" "video_driver" "gl"
-            elif [ -d /sys/module/panfrost ]; then
+            elif [ -d /sys/module/panfrost ] || azahar_on_libmali_vulkan; then
                 add_setting "none" "video_driver" "vulkan"
             else
                 log "graphics_backend vulkan needs the panfrost driver; staying on gl"
