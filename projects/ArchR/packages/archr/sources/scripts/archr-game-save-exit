@@ -40,7 +40,7 @@
 #   mupen64plus  slot 9 on a short-lived uinput keyboard (archr-keypress):
 #                9 and F5 (save); once the .st9 file is complete, the key of
 #                the slot it had, then SIGTERM closes the game.
-#   gmu          the music player holds no progress: the switcher's tap
+#   archplayer          the music player holds no progress: the switcher's tap
 #                just closes it, with no record and no switcher, as the
 #                exit hotkey does (a player who only knew that tap was left
 #                with the power button).
@@ -163,7 +163,7 @@ save_method() {
     duckstation)
       grep -qE '^SaveStateOnExit *= *true' "${DUCK_CFG}" 2>/dev/null && METHOD="exit"
       ;;
-    gmu) [ "${REASON}" = switch ] && METHOD=close ;;
+    archplayer) [ "${REASON}" = switch ] && METHOD=close ;;
   esac
 }
 
@@ -183,7 +183,7 @@ case "$1" in
     STEM="${ROM##*/}"
     STEM="${STEM%.*}"
     save_method
-    [ "${METHOD}" != none ] || [ "${EMULATOR}" = gmu ] && exit 0
+    [ "${METHOD}" != none ] || [ "${EMULATOR}" = archplayer ] && exit 0
     exit 3
     ;;
   --forget)

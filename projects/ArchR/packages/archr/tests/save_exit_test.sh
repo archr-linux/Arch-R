@@ -105,8 +105,8 @@ rm -f "${SWITCHER}"
 # The music player holds no progress: the tap just closes it, with no
 # record, no picture and no switcher.
 rm -f "${SWITCHER}" "${TMP}/osd" "${RESUME_DIR}/resume-last"
-emulator gmu.bin ":"
-game "/storage/.config/gmu/playlists/Start Music Player.sh" music gmu ""
+emulator archr-player ":"
+game "/storage/roms/music/Album 1.flac" music archplayer archplayer
 "${SAVE_EXIT}" switch >/dev/null 2>&1
 check "the music player: closed by the tap" "$?|$(running)" "0|closed"
 check "the music player: no record" "$([ -e "${RESUME_DIR}/resume-last" ] && echo yes || echo no)" "no"
@@ -578,7 +578,7 @@ check "can-save, a core without states: 3" "$?" "3"
 game "/roms/ports/Stardew Valley.sh" ports portmaster ""
 "${SAVE_EXIT}" --can-save
 check "can-save, a port: 3" "$?" "3"
-game "/roms/music/a.mp3" music gmu ""
+game "/roms/music/a.mp3" music archplayer archplayer
 "${SAVE_EXIT}" --can-save
 check "can-save, the music player: 0" "$?" "0"
 

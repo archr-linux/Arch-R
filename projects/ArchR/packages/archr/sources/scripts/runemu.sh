@@ -230,6 +230,11 @@ if [ -z "${CORE}" ] && [ -n "${PLATFORM}" ]; then
   fi
 fi
 
+# Native media systems also cover older system catalogs and saved core choices.
+case "${PLATFORM}" in
+  music|mplayer) EMULATOR=archplayer; CORE=archplayer ;;
+esac
+
 ### Other launchers (game hubs, older scripts) pass only --core: a libretro
 ### core with no --emulator is RetroArch's, not a start_<core>.sh that does
 ### not exist.
@@ -499,6 +504,7 @@ function port_programs() {
 ### No player installed, or a daemon that does not answer, costs nothing:
 ### at most 1 s, and runemu never waits on it.
 function player_game_started() {
+  [ "${EMULATOR:-}" != archplayer ] || return 0
   command -v archr-playerd >/dev/null 2>&1 || return 0
   XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/var/run/0-runtime-dir}" \
     timeout 1 archr-playerd send '{"id":1,"cmd":"game_started"}' >/dev/null 2>&1
