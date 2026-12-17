@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# sway.service.wants handles the next boot. Adding the link to a running
+# session does not start the daemon, so cover that session here as well.
+post_install() {
+    systemctl daemon-reload || return 0
+    systemctl enable archr-playerd.service || return 0
+    systemctl is-active --quiet sway.service || return 0
+    # An active daemon replaces itself once playback and the app are idle.
+    systemctl is-active --quiet archr-playerd.service ||
+        systemctl start --no-block archr-playerd.service
+}
+
+post_upgrade() {
+    post_install
+}
