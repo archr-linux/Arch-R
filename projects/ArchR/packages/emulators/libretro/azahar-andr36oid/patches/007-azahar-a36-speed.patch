@@ -1,0 +1,4391 @@
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -24,6 +24,7 @@
+ #include "audio_core/libretro_input.h"
+ #include "audio_core/libretro_sink.h"
+ #include "video_core/gpu.h"
++#include "video_core/pica/frame_skip.h"
+ #ifdef ENABLE_OPENGL
+ #include "video_core/renderer_opengl/renderer_opengl.h"
+ #endif
+@@ -435,11 +436,27 @@
+     }
+ }
+ 
++// andr36oid A36WAIT, debug.a36.ahead: finished frames waiting when RetroArch came for one, and
++// retro_runs that showed the last picture again.
++static std::atomic<u32> a36_ahead_queued{0}, a36_ahead_dups{0};
++
++static int SliceMs() {
++    static const int ms = std::clamp(Common::A36::Switch("slice_ms", 60), 16, 200);
++    return ms;
++}
++
+ /// Emulates until a frame was handed over or a threaded job's slice ended.
+ static void EmulateFrame() {
+     namespace FT = LibRetro::FrameThread;
+     const bool threaded = FT::OnEmuThread();
+-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(32);
++    // andr36oid debug.a36.slice_ms: how long RetroArch waits for a frame before it shows the last
++    // one again (a repeat costs a GPU pass and up to a whole display refresh).
++    const auto begin = std::chrono::steady_clock::now();
++    // andr36oid frame skipping: only every second refresh has a picture, do not ask for a repeat.
++    const auto deadline = [begin] {
++        const bool skipping = Pica::g_frame_skipping.load(std::memory_order_relaxed);
++        return begin + std::chrono::milliseconds(skipping ? std::max(SliceMs(), 66) : SliceMs());
++    };
+     if (std::exchange(emu_instance->reset_frame_timing, false)) {
+         Core::System::GetInstance().ResetFrameTiming();
+     }
+@@ -487,7 +504,7 @@
+                 break;
+             }
+         }
+-        if (threaded && std::chrono::steady_clock::now() >= deadline) {
++        if (threaded && std::chrono::steady_clock::now() >= deadline()) {
+             // Consume a frame submitted by the final slice; the Output still holds its image.
+             emu_instance->emu_window->HasSubmittedFrame();
+             if (!FT::out.has_frame) {
+@@ -557,6 +574,7 @@
+     FT::out.present = nullptr;
+     FT::out.audio.clear();
+     FT::out.messages.clear();
++    FT::runner.DropReady(); // debug.a36.ahead
+     if (emu_instance->emu_window) {
+         emu_instance->emu_window->HasSubmittedFrame();
+     }
+@@ -581,13 +599,114 @@
+     emu_instance->first_run_loop = true;
+ }
+ 
++/// debug.a36.ahead: something only the old way can do (with the emulation idle) is due:
++/// changed options, the screen swap button, the microphone.
++static bool FrontendChangesPending() {
++    return LibRetro::HasUpdatedConfig() || AudioCore::GetLibRetroInput() != nullptr ||
++           !!LibRetro::CheckInput(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3) !=
++               emu_instance->screen_swap_button_state;
++}
++
++// andr36oid debug.a36.ahead=N. The emulation thread makes frames on its own (a session in
++// Runner), up to 1 + N of them finished ahead of RetroArch; this shows the oldest one. The
++// emulation never waits for RetroArch's audio and video callbacks unless that queue is full, and
++// a frame that takes longer than 32 ms no longer stalls it behind the presentation of a repeat.
++// False: the old way has to handle this retro_run (RunThreadedFrame); the session is over then.
++static bool RunAheadFrame() {
++    namespace FT = LibRetro::FrameThread;
++    LibRetro::PollInput();
++    const auto end_session = [] {
++        FT::runner.WaitIdle();
++        RecordWorkerFailure();
++        FT::runner.DropReady(&FT::out); // drawn with the old settings; its sound is kept
++        return false;
++    };
++    if (emu_instance->frame_failed || FrontendChangesPending()) {
++        return end_session();
++    }
++    LibRetro::VulkanAcquireFrontendIndex();
++    if (FT::session && !FT::runner.Busy()) {
++        FT::session = false; // a savestate or an unload ended it, or it ended by itself
++    }
++    if (!FT::session && !FT::runner.EndReady()) {
++        // A frame of the old way may be under way or done; it goes first in the queue.
++        FT::runner.WaitIdle();
++        RecordWorkerFailure();
++        if (emu_instance->frame_failed || FT::out.reset_requested || FT::out.fatal) {
++            return end_session();
++        }
++        if (FT::out.completed) {
++            FT::runner.PushReady(std::move(FT::out));
++            FT::out = {};
++        }
++        FT::session = true;
++        FT::runner.StartSession(EmulateFrame, LibRetro::VulkanReserveAhead, FT::Ahead());
++    } else {
++        FT::runner.Kick(); // the sync index just acquired may have freed a picture
++    }
++    const int queued = FT::runner.ReadyFrames();
++    FT::Output o;
++    {
++        Common::A36::Scope wait{Common::A36::RaFrame};
++        FT::runner.TakeReady(
++            o, std::chrono::milliseconds(
++                   (Pica::g_frame_skipping.load(std::memory_order_relaxed) ? std::max(SliceMs(), 66)
++                                                                           : SliceMs()) +
++                   8));
++    }
++    if (!FT::runner.Busy()) {
++        // It ended by itself (an exception, a fatal error, a reset) or WaitIdle ended it
++        // (a savestate): the next retro_run starts a new one.
++        FT::session = false;
++        if (!RecordWorkerFailure() && o.reset_requested) {
++            FT::out.reset_requested = true;
++        }
++    }
++    if (FT::out.reset_requested) {
++        ResetFromGuest();
++        LibRetro::UploadVideoFrame(nullptr, 0, 0, 0);
++        return true;
++    }
++    emu_instance->frame_failed |= o.fatal;
++    for (const auto& msg : o.messages) {
++        LibRetro::DisplayMessage(msg.c_str());
++    }
++    const bool frame =
++        !emu_instance->frame_failed && o.has_frame && o.present && o.present();
++    o.present = nullptr; // its slot is RetroArch's now (or free)
++    if (!frame) {
++        LibRetro::VulkanDuplicateFrame();
++    }
++    if (Common::A36::On()) {
++        a36_ahead_queued.fetch_add(queued, std::memory_order_relaxed);
++        a36_ahead_dups.fetch_add(!frame, std::memory_order_relaxed);
++    }
++    if (!emu_instance->frame_failed) {
++        constexpr std::size_t kChunk = 512;
++        for (std::size_t at = 0, n = o.audio.size() / 2; at < n; at += kChunk) {
++            LibRetro::SubmitAudio(o.audio.data() + at * 2, std::min(kChunk, n - at), true);
++        }
++    }
++    LibRetro::UploadVideoFrame(frame ? RETRO_HW_FRAME_BUFFER_VALID : nullptr, frame ? o.width : 0,
++                               frame ? o.height : 0, 0);
++    return true;
++}
++
+ static void RunThreadedFrame() {
+     namespace FT = LibRetro::FrameThread;
++    if (FT::Ahead() > 0) {
++        if (RunAheadFrame()) {
++            return;
++        }
++        FT::session = false;
++    }
+     {
+         Common::A36::Scope wait{Common::A36::RaFrame};
+         FT::runner.WaitIdle();
+     }
+-    LibRetro::PollInput();
++    if (FT::Ahead() == 0) { // RunAheadFrame polled already
++        LibRetro::PollInput();
++    }
+     RecordWorkerFailure();
+     if (FT::out.reset_requested) {
+         ResetFromGuest();
+@@ -641,7 +760,7 @@
+     // retro_run emulated synchronously while the emulation thread had sat idle through this
+     // one's audio and video callbacks. The emulation simply continues: nothing was presented,
+     // RetroArch shows the previous picture, and the new job draws into a free slot.
+-    static const bool pipe2 = Common::A36::Switch("pipe2", 1) == 1;
++    static const bool pipe2 = Common::A36::Switch("pipe2", 0) == 1;
+     bool started = false;
+     if (frame && !changed && LibRetro::VulkanReserveFrame(false)) {
+         FT::runner.Start(EmulateFrame); // overlap the frontend audio and video callbacks
+@@ -724,7 +843,12 @@
+                                      {A::GpuPipe, "pipeline"}, {A::GpuWorker, "vkworker"}});
+     const std::string vk = part({{A::VkIdle, "idle"}, {A::VkPipe, "pipeline"},
+                                  {A::VkLock, "queue-lock"}, {A::VkSubmit, "submit"}});
+-    std::string why;
++    std::string why, more;
++    for (auto& c : A::g_counts) {
++        if (const std::uint64_t v = c.n.exchange(0, std::memory_order_relaxed)) {
++            more += fmt::format(" | {} {:.2f}", c.name, v / n);
++        }
++    }
+     {
+         static constexpr std::array<const char*, WhyCount> names{
+             "deadline", "noframe", "present", "slot", "changed", "failed", "drop", "pipe2-start"};
+@@ -737,6 +861,10 @@
+         if (!why.empty()) {
+             why = " | sync-why" + why;
+         }
++        if (const u32 q = a36_ahead_queued.exchange(0), d = a36_ahead_dups.exchange(0);
++            LibRetro::FrameThread::Ahead() > 0) {
++            more += fmt::format(" | ahead queued {:.2f} repeats {:.2f}", q / n, d / n);
++        }
+         // RetroArch's audio callbacks: their CPU time and the part with the emulation idle.
+         for (const auto& [slot, name] : {std::pair{A::RaAudioCpu, "audio-cpu"},
+                                          std::pair{A::RaAudioCrit, "audio-emu-idle"}}) {
+@@ -753,11 +881,11 @@
+         LOG_WARNING(Render_Vulkan,
+                     "A36WAIT run {:.1f} game {:.1f} fps, {:.1f} ms/run | GPU busy {:.1f} idle "
+                     "{:.1f} submits {:.1f} | EMU cpu {:.1f}{} | RA{} | GPUTHREAD cpu {:.1f}{} | "
+-                    "VKWORKER cpu {:.1f}{}{}",
++                    "VKWORKER cpu {:.1f}{}{} | vblank {:.1f}/s{}",
+                     n * 1000 / wall, game >= game_last ? (game - game_last) * 1000.0 / wall : 0.0,
+                     wall / n, (gpu - gpu_last) / 1e6 / n, (wall - (gpu - gpu_last) / 1e6) / n,
+                     (submits - submits_last) / n, cpu[A::RoleEmu], emu, ra, cpu[A::RoleGpu], worker,
+-                    cpu[A::RoleVk], vk, why);
++                    cpu[A::RoleVk], vk, why, A::g_vblanks.exchange(0) * 1000.0 / wall, more);
+     }
+     last = now;
+     gpu_last = gpu;
+@@ -813,9 +941,16 @@
+     if (dt >= 1.0) {
+         long live_mb = 0, mapped_mb = 0;
+         A36Heap(live_mb, mapped_mb);
+-        LOG_INFO(Frontend, "A36PERF game_fps={:.2f} sys_fps={:.2f} game_frames={} jit_clears={} rss_kb={} heap_live_mb={} heap_arena_x1000_free={}",
++        // Pictures of the top screen; without frame skipping nobody counts them apart.
++        const u32 skipped = Pica::g_frames_skipped.exchange(0);
++        u32 drawn = Pica::g_frames_drawn.exchange(0);
++        if (drawn == 0 && skipped == 0) {
++            drawn = static_cast<u32>(game - last_game);
++        }
++        LOG_INFO(Frontend, "A36PERF game_fps={:.2f} sys_fps={:.2f} game_frames={} jit_clears={} rss_kb={} heap_live_mb={} heap_arena_x1000_free={} vblank_fps={:.2f} drawn_fps={:.2f} skipped_fps={:.2f}",
+                  (game - last_game) / dt, sys_frames / dt, game,
+-                 a36_jit_clears.load(std::memory_order_relaxed), A36RssKb(), live_mb, mapped_mb);
++                 a36_jit_clears.load(std::memory_order_relaxed), A36RssKb(), live_mb, mapped_mb,
++                 Common::A36::g_vblanks_perf.exchange(0) / dt, drawn / dt, skipped / dt);
+         t0 = now;
+         last_game = game;
+         sys_frames = 0;
+@@ -1350,6 +1485,16 @@
+     savestate.reset();
+ }
+ 
++/// andr36oid debug.a36.idle_async=2 / slice_fast: a state reads and writes every timer, parked
++/// ones included (System::RunLoop does the same for its own states).
++static void UnparkTimers(Core::System& system) {
++    auto& timing = system.CoreTiming();
++    if (timing.AnyParked()) {
++        timing.SnapshotParkLead();
++        timing.UnparkTimers(false);
++    }
++}
++
+ static bool MakeSavestate() {
+     if (savestate.has_value())
+         return true;
+@@ -1358,7 +1503,8 @@
+         return false;
+     auto& system = Core::System::GetInstance();
+     LibRetro::FrameThread::runner.WaitIdle();
+-    if (LibRetro::FrameThread::out.reset_requested || !system.IsPoweredOn())
++    if (LibRetro::FrameThread::out.reset_requested ||
++        LibRetro::FrameThread::runner.EndReady() || !system.IsPoweredOn())
+         return false;
+ 
+     if (system.KernelRunning() && system.Kernel().AreAsyncOperationsPending()) {
+@@ -1375,6 +1521,7 @@
+         if (!DrainAsyncOperations(system))
+             return;
+         try {
++            UnparkTimers(system);
+             savestate = system.SaveStateBuffer();
+             ok = true;
+         } catch (const std::exception& e) {
+@@ -1426,6 +1573,7 @@
+             return;
+         }
+         try {
++            UnparkTimers(system);
+             ok = system.LoadStateBuffer(std::move(buffer));
+         } catch (const std::exception& e) {
+             LOG_ERROR(Frontend, "Error loading state: {}", e.what());
+--- a/src/citra_libretro/core_settings.cpp
++++ b/src/citra_libretro/core_settings.cpp
+@@ -16,6 +16,7 @@
+ #include "common/file_util.h"
+ #include "common/settings.h"
+ #include "core/hle/service/cfg/cfg.h"
++#include "video_core/pica/frame_skip.h"
+ 
+ namespace BaseKeys = Settings::HKeys;
+ 
+@@ -117,9 +118,9 @@
+ static constexpr const char* pair_clears = "citra_a36_pair_clears";
+ static constexpr const char* no_sample_shading = "citra_a36_no_sample_shading";
+ static constexpr const char* idvs = "citra_a36_idvs";
++static constexpr const char* frame_skip = "citra_a36_frame_skip";
+ static constexpr const char* implicit_lod = "citra_a36_implicit_lod";
+ static constexpr const char* mediump = "citra_a36_mediump";
+-static constexpr const char* spirv_fix = "citra_a36_spirv_fix";
+ static constexpr const char* present_noclear = "citra_a36_present_noclear";
+ static constexpr const char* perflog = "citra_a36_perflog";
+ static constexpr const char* jit_cache = "citra_a36_jit_cache";
+@@ -883,6 +884,20 @@
+         config::disabled
+     },
+     {
++        config::a36::frame_skip,
++        "Frame Skip",
++        "Frame Skip",
++        "Automatic: when a game runs too slowly, only every second picture is drawn, so the game itself runs faster. Pictures look less smooth while that is on. Applies at once.",
++        nullptr,
++        config::category::graphics,
++        {
++            { config::disabled, "Off" },
++            { "auto", "Automatic" },
++            { nullptr, nullptr }
++        },
++        "auto"
++    },
++    {
+         config::a36::idvs,
+         "Indexed Draws for Mali (IDVS)",
+         "Indexed Draws for Mali (IDVS)",
+@@ -1316,9 +1331,15 @@
+     v.a36_pair_clears = A36Option(config::a36::pair_clears, "pair_full_clears");
+     v.a36_no_sample_shading = A36Option(config::a36::no_sample_shading, "no_sample_shading");
+     v.a36_idvs = A36Option(config::a36::idvs, "idvs");
++    // For comparing pictures between two runs: file reads take no real time.
++    v.deterministic_async_operations = Common::A36::Switch("deterministic", 0) == 1;
++    // debug.a36.fskip overrides it, at any time (FrameSkip::ReadSwitches)
++    Pica::g_frame_skip_option =
++        LibRetro::FetchVariable(config::a36::frame_skip, "auto") == "auto" ? 1 : 0;
+     v.a36_implicit_lod = A36Option(config::a36::implicit_lod, "tex_implicit_lod");
+     v.a36_mediump = A36Option(config::a36::mediump, "fs_mediump");
+-    v.a36_spirv_fix = A36Option(config::a36::spirv_fix, "spv_fix");
++    // Without it A Link Between Worlds crashes in the Mali driver's shader compiler.
++    v.a36_spirv_fix = Common::A36::Switch("spv_fix", 1) == 1;
+     v.a36_present_noclear = A36Option(config::a36::present_noclear, "present_noclear");
+     LibRetro::settings.a36_perflog = A36Option(config::a36::perflog, "perflog");
+     v.a36_perflog = LibRetro::settings.a36_perflog.load();
+--- a/src/citra_libretro/frame_thread.h
++++ b/src/citra_libretro/frame_thread.h
+@@ -14,6 +14,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdint>
++#include <deque>
+ #include <exception>
+ #include <functional>
+ #include <string>
+@@ -23,6 +24,7 @@
+ #include <pthread.h>
+ 
+ #include "common/a36_wait.h"
++#include "video_core/pica/frame_skip.h"
+ 
+ namespace LibRetro::FrameThread {
+ 
+@@ -31,8 +33,42 @@
+     return on;
+ }
+ 
++/// andr36oid debug.a36.ahead=N (0 to 3, 0 = the old way): how many finished frames more than one
++/// may wait for RetroArch while the emulation goes on. With 0 the emulation thread makes one
++/// frame and then sleeps until RetroArch's thread is back from video_cb ("hand" in A36WAIT);
++/// with N it keeps going (RunAheadFrame in citra_libretro.cpp, Runner::SessionLoop here).
++inline int Ahead() {
++    static const int n = [] {
++        const int v = Common::A36::Switch("ahead", 1);
++        return Wanted() ? (v < 0 ? 0 : v > 3 ? 3 : v) : 0;
++    }();
++    return n;
++}
++
+ inline thread_local bool t_emu = false;
+ 
++/// What the emulation thread leaves for RetroArch's thread. `out` below is touched by the
++/// emulation thread while it runs and by RetroArch's thread while it is idle, so it needs no
++/// lock; with debug.a36.ahead the emulation thread moves each finished one to Runner's queue.
++struct Output {
++    std::vector<std::int16_t> audio;
++    bool completed = false;
++    bool fatal = false;
++    bool reset_requested = false;
++    bool has_frame = false;
++    bool deadline = false; // andr36oid: the job's slice ended before a frame was presented
++    std::vector<std::string> messages;
++    unsigned width = 0, height = 0;
++    std::function<bool()> present; // waits for the submit, then hands the picture over
++
++    /// Puts what another one collected (an earlier one) in front of this one's sound and messages.
++    void Prepend(Output&& earlier) {
++        audio.insert(audio.begin(), earlier.audio.begin(), earlier.audio.end());
++        messages.insert(messages.begin(), earlier.messages.begin(), earlier.messages.end());
++    }
++};
++inline Output out;
++
+ /// True on the emulation thread of this mode.
+ inline bool OnEmuThread() {
+     return Wanted() && t_emu;
+@@ -66,9 +102,89 @@
+         }
+         cv.notify_all();
+     }
++    /// Frontend thread only. An open-ended session (debug.a36.ahead) is asked to end; it does
++    /// after the frame (or slice) it is in, at the latest after its 32 ms.
+     void WaitIdle() {
+         std::unique_lock lock{mutex};
++        stop_session = true;
++        cv.notify_all();
+         cv.wait(lock, [this] { return !busy; });
++        stop_session = false;
++    }
++
++    // --- debug.a36.ahead: the emulation thread makes frames until it is asked to stop. ---
++
++    /// Frontend thread; the emulation must be idle. slice emulates until a frame is in `out` or
++    /// 32 ms passed; reserve finds a free picture for the next frame (false: none) and is called
++    /// with the runner's lock held, so it must not call back into the runner or RetroArch.
++    void StartSession(std::function<void()> slice, std::function<bool()> reserve, int depth) {
++        Start([this, slice = std::move(slice), reserve = std::move(reserve), depth] {
++            SessionLoop(slice, reserve, depth);
++        });
++    }
++    bool Busy() {
++        std::scoped_lock lock{mutex};
++        return busy;
++    }
++    /// Something the session's reserve looks at changed (a picture came back from RetroArch).
++    void Kick() {
++        { std::scoped_lock lock{mutex}; }
++        cv.notify_all();
++    }
++    /// Frontend thread: queues an Output made by a plain job before a session starts.
++    void PushReady(Output&& o) {
++        std::scoped_lock lock{mutex};
++        ready_frames += o.has_frame;
++        ready.push_back(std::move(o));
++    }
++    /// Frontend thread: the oldest finished frame, with the sound of everything before it. False
++    /// when there was nothing at all within the time, or nothing can come (no session, or the
++    /// session has no free picture to draw into).
++    bool TakeReady(Output& o, std::chrono::milliseconds timeout) {
++        std::unique_lock lock{mutex};
++        cv.wait_for(lock, timeout, [this] { return !ready.empty() || !busy || starved; });
++        const bool any = !ready.empty();
++        while (!ready.empty() && !o.has_frame) {
++            Output next = std::move(ready.front());
++            ready.pop_front();
++            ready_frames -= next.has_frame;
++            next.Prepend(std::move(o));
++            next.fatal |= o.fatal;
++            next.reset_requested |= o.reset_requested;
++            o = std::move(next);
++        }
++        lock.unlock();
++        cv.notify_all(); // there is room in the queue again
++        return any;
++    }
++    /// Drops the finished frames and hands over their sound (the emulation must be idle).
++    void DropReady(Output* keep_sound = nullptr) {
++        std::deque<Output> drop;
++        {
++            std::scoped_lock lock{mutex};
++            drop.swap(ready);
++            ready_frames = 0;
++        }
++        if (keep_sound) {
++            for (auto it = drop.rbegin(); it != drop.rend(); ++it) {
++                keep_sound->Prepend(std::move(*it));
++            }
++        }
++        // The pictures' slots are released here (Output::present), without the lock.
++    }
++    /// A finished one says the emulation stopped for good or wants a reset.
++    bool EndReady() {
++        std::scoped_lock lock{mutex};
++        for (const auto& o : ready) {
++            if (o.reset_requested || o.fatal) {
++                return true;
++            }
++        }
++        return false;
++    }
++    int ReadyFrames() {
++        std::scoped_lock lock{mutex};
++        return ready_frames;
+     }
+     /// Runs fn on the emulation thread, after what it is doing, and waits for it.
+     void Call(std::function<void()> fn) {
+@@ -81,7 +197,8 @@
+                                                  std::chrono::steady_clock::time_point end) {
+         std::scoped_lock lock{mutex};
+         const auto idle_begin = begin < idle_since ? idle_since : begin;
+-        return busy || end <= idle_begin ? std::chrono::steady_clock::duration{} : end - idle_begin;
++        return (busy && !session_idle) || end <= idle_begin ? std::chrono::steady_clock::duration{}
++                                                            : end - idle_begin;
+     }
+     // Read only after WaitIdle, on the frontend thread.
+     std::exception_ptr TakeFailure() {
+@@ -104,6 +221,61 @@
+     }
+ 
+ private:
++    void SessionLoop(const std::function<void()>& slice, const std::function<bool()>& reserve,
++                     int depth) {
++        // A plain job's leftovers (a drained savestate): keep its sound, not its picture.
++        out.present = nullptr;
++        out.has_frame = false;
++        out.completed = false;
++        while (true) {
++            {
++                std::unique_lock lock{mutex};
++                const auto room = [&] { return ready_frames <= depth && reserve(); };
++                if (!stop_session && !room()) {
++                    session_idle = true;
++                    idle_since = std::chrono::steady_clock::now();
++                    {
++                        Common::A36::Scope wait{Common::A36::EmuHand};
++                        bool go = false;
++                        while (!stop_session && !go) {
++                            // RetroArch's thread must not wait for a frame that needs it first.
++                            starved = ready.empty();
++                            if (starved) {
++                                cv.notify_all();
++                            }
++                            cv.wait(lock);
++                            go = !stop_session && room();
++                        }
++                    }
++                    CountIdle();
++                    starved = false;
++                    session_idle = false;
++                }
++                if (stop_session) {
++                    return;
++                }
++            }
++            slice();
++            const bool end = out.fatal || out.reset_requested;
++            {
++                std::scoped_lock lock{mutex};
++                ready_frames += out.has_frame;
++                ready.push_back(std::move(out));
++            }
++            out = Output{};
++            cv.notify_all();
++            if (end) {
++                return;
++            }
++        }
++    }
++    void CountIdle() {
++        Pica::g_emulation_idle_ns.fetch_add(
++            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                           std::chrono::steady_clock::now() - idle_since)
++                                           .count()),
++            std::memory_order_relaxed);
++    }
+     static void* Entry(void* self) {
+         static_cast<Runner*>(self)->Run();
+         return nullptr;
+@@ -116,7 +288,9 @@
+         while (true) {
+             if (!busy && !stop) {
+                 Common::A36::Scope wait{Common::A36::EmuHand};
++                idle_since = std::chrono::steady_clock::now();
+                 cv.wait(lock, [this] { return busy || stop; });
++                CountIdle();
+             }
+             if (!busy) {
+                 return;
+@@ -145,8 +319,16 @@
+     std::exception_ptr failure;
+     std::chrono::steady_clock::time_point idle_since{};
+     bool busy = false, stop = false;
++    // debug.a36.ahead, all under mutex.
++    std::deque<Output> ready;
++    int ready_frames = 0;      // those of them that hold a frame
++    bool stop_session = false; // WaitIdle wants the session to end
++    bool session_idle = false; // the session waits for room
++    bool starved = false;      // ... and has nothing for RetroArch to show meanwhile
+ };
+ inline Runner runner;
++/// debug.a36.ahead, frontend thread only: a session was started and nothing ended it yet.
++inline bool session = false;
+ 
+ /// The inputs the emulation asked for, sampled on RetroArch's thread after each poll.
+ struct InputTable {
+@@ -188,19 +370,4 @@
+ };
+ inline InputTable input;
+ 
+-/// What the emulation thread leaves for RetroArch's thread. Touched by the emulation thread
+-/// while it runs and by RetroArch's thread while it is idle, so it needs no lock.
+-struct Output {
+-    std::vector<std::int16_t> audio;
+-    bool completed = false;
+-    bool fatal = false;
+-    bool reset_requested = false;
+-    bool has_frame = false;
+-    bool deadline = false; // andr36oid: the job's slice ended before a frame was presented
+-    std::vector<std::string> messages;
+-    unsigned width = 0, height = 0;
+-    std::function<bool()> present; // waits for the submit, then hands the picture over
+-};
+-inline Output out;
+-
+ } // namespace LibRetro::FrameThread
+--- a/src/citra_libretro/libretro_vk.cpp
++++ b/src/citra_libretro/libretro_vk.cpp
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <bit>
+ #include <memory>
++#include <mutex>
+ #include <stdexcept>
+ #include <vector>
+ #include <boost/container/static_vector.hpp>
+@@ -37,6 +38,11 @@
+ static std::array<u32, kFrameSlots> frontend_indices{};
+ static unsigned last_frame_slot = kFrameSlots;
+ static unsigned render_slot;
++// andr36oid debug.a36.ahead: the emulation thread picks its next slot while RetroArch's thread
++// hands back old ones, so the slot table needs a lock there (it is taken in both modes, it is
++// never held while calling out). ready_slots: finished frames RetroArch was not given yet.
++static std::mutex slot_mutex;
++static std::array<bool, kFrameSlots> ready_slots{};
+ 
+ static const retro_hw_render_interface_vulkan* CurrentVulkanInterface() {
+     const retro_hw_render_interface_vulkan* current = nullptr;
+@@ -181,6 +187,8 @@
+         merged_features.fragmentStoresAndAtomics = VK_TRUE;
+     if (device_features.shaderClipDistance)
+         merged_features.shaderClipDistance = VK_TRUE;
++    if (device_features.textureCompressionETC2 && Common::A36::Switch("etc2", 0) != 0)
++        merged_features.textureCompressionETC2 = VK_TRUE;
+ 
+     // Find queue family with graphics support
+     PFN_vkGetPhysicalDeviceQueueFamilyProperties vkGetPhysicalDeviceQueueFamilyProperties =
+@@ -287,7 +295,10 @@
+     if (use_frame_thread && Common::A36::Switch("pipe", 1) == 1 && current->get_sync_index_mask) {
+         const unsigned images =
+             static_cast<unsigned>(std::popcount(current->get_sync_index_mask(current->handle)));
+-        frame_slots = std::clamp(images + 2, 4u, kFrameSlots);
++        // ahead=N: images - 1 with RetroArch, up to 1 + N waiting, one being drawn.
++        const unsigned ahead = static_cast<unsigned>(FrameThread::Ahead());
++        frame_slots = std::clamp(std::max(images + 2, ahead > 0 ? images + 1 + ahead : 0u), 4u,
++                                 kFrameSlots);
+         LOG_INFO(Render_Vulkan, "A36PIPE frontend sync indices {}, frame slots {}", images,
+                  frame_slots);
+     }
+@@ -305,6 +316,7 @@
+     if (const auto* current = CurrentVulkanInterface()) {
+         current->set_image(current->handle, nullptr, 0, nullptr, VK_QUEUE_FAMILY_IGNORED);
+     }
++    std::scoped_lock lock{slot_mutex};
+     frontend_indices = {};
+     last_frame_slot = kFrameSlots;
+     render_slot = 0;
+@@ -312,6 +324,7 @@
+ 
+ void VulkanClearContext() {
+     vulkan_intf = nullptr;
++    std::scoped_lock lock{slot_mutex};
+     frontend_indices = {};
+     last_frame_slot = kFrameSlots;
+     render_slot = 0;
+@@ -328,9 +341,11 @@
+         return;
+     }
+     const u32 index = FrontendIndexBit(*current);
++    // Only this thread changes frontend_indices.
+     if (std::any_of(frontend_indices.begin(), frontend_indices.end(),
+                     [index](u32 used) { return (used & index) != 0; })) {
+         current->wait_sync_index(current->handle);
++        std::scoped_lock lock{slot_mutex};
+         for (u32& used : frontend_indices) {
+             used &= ~index;
+         }
+@@ -341,11 +356,8 @@
+     if (!CurrentVulkanInterface()) {
+         return false;
+     }
+-    for (unsigned slot = 0; slot < frame_slots; ++slot) {
+-        if (slot != last_frame_slot && !frontend_indices[slot]) {
+-            render_slot = slot;
+-            return true;
+-        }
++    if (VulkanReserveAhead()) {
++        return true;
+     }
+     if (!allow_queue_idle) {
+         return false;
+@@ -355,15 +367,33 @@
+         Common::A36::Scope wait{Common::A36::RaQueueIdle};
+         WaitFrontendQueue();
+     }
++    std::scoped_lock lock{slot_mutex};
+     frontend_indices = {};
+     render_slot = (last_frame_slot + 1) % frame_slots;
++    // ahead=N: not one that still waits for RetroArch (RetroArch itself reads none any more).
++    for (unsigned i = 0; i < frame_slots && ready_slots[render_slot]; ++i) {
++        render_slot = (render_slot + 1) % frame_slots;
++    }
+     return true;
+ }
+ 
++bool VulkanReserveAhead() {
++    std::scoped_lock lock{slot_mutex};
++    for (unsigned slot = 0; slot < frame_slots; ++slot) {
++        if (slot != last_frame_slot && !frontend_indices[slot] && !ready_slots[slot]) {
++            render_slot = slot;
++            return true;
++        }
++    }
++    return false;
++}
++
+ void VulkanDuplicateFrame() {
+     const auto* current = CurrentVulkanInterface();
+     if (current && last_frame_slot < frame_slots) {
+-        frontend_indices[last_frame_slot] |= FrontendIndexBit(*current);
++        const u32 bit = FrontendIndexBit(*current);
++        std::scoped_lock lock{slot_mutex};
++        frontend_indices[last_frame_slot] |= bit;
+     }
+ }
+ 
+@@ -924,8 +954,23 @@
+         vk::ImageViewCreateInfo view_info = output_view_create_info;
+         view_info.image = frame->image;
+         auto* semaphore = static_cast<MasterSemaphoreLibRetro*>(scheduler.GetMasterSemaphore());
++        // ahead=N: the slot is taken until this frame was shown (then RetroArch's sync indices
++        // hold it) or dropped; either way `present` goes away and gives it back.
++        std::shared_ptr<void> hold;
++        if (LibRetro::FrameThread::Ahead() > 0) {
++            LibRetro::FrameThread::out.present = nullptr; // one replaced (a drained savestate)
++            const unsigned slot = render_slot;
++            {
++                std::scoped_lock lock{slot_mutex};
++                ready_slots[slot] = true;
++            }
++            hold = std::shared_ptr<void>(nullptr, [slot](void*) {
++                std::scoped_lock lock{slot_mutex};
++                ready_slots[slot] = false;
++            });
++        }
+         LibRetro::FrameThread::out.present = [this, view = frame->image_view, view_info, semaphore,
+-                                              slot = render_slot,
++                                              hold, slot = render_slot,
+                                               tick = scheduler.CurrentTick() - 1] {
+             const auto* current = CurrentVulkanInterface();
+             if (!current || !current->set_image) {
+@@ -937,7 +982,10 @@
+             persistent_libretro_image.create_info = static_cast<VkImageViewCreateInfo>(view_info);
+             current->set_image(current->handle, &persistent_libretro_image, 0, nullptr,
+                                instance.GetGraphicsQueueFamilyIndex());
+-            last_frame_slot = slot;
++            {
++                std::scoped_lock lock{slot_mutex};
++                last_frame_slot = slot;
++            }
+             LibRetro::VulkanDuplicateFrame(); // mark the sync index this callback will use
+             return true;
+         };
+@@ -945,6 +993,10 @@
+         return;
+     }
+ 
++    // andr36oid: the picture is RetroArch's from here on, so its work has to be in the queue.
++    static_cast<MasterSemaphoreLibRetro*>(scheduler.GetMasterSemaphore())
++        ->WaitSubmitted(scheduler.CurrentTick() - 1);
++
+     // CRITICAL: Use persistent struct to avoid stack lifetime issues!
+     // RetroArch may cache this pointer for frame duping during pause
+     persistent_libretro_image.image_view = static_cast<VkImageView>(frame->image_view);
+@@ -1086,7 +1138,7 @@
+         throw;
+     }
+ 
+-    if (LibRetro::VulkanUsesFrameThread()) {
++    {
+         {
+             std::scoped_lock lock{submitted_mutex};
+             submitted_tick.store(signal_value, std::memory_order_release);
+--- a/src/citra_libretro/libretro_vk.h
++++ b/src/citra_libretro/libretro_vk.h
+@@ -32,6 +32,8 @@
+ extern void VulkanAcquireFrontendIndex();
+ extern bool VulkanReserveFrame(bool allow_queue_idle);
+ extern void VulkanDuplicateFrame();
++/// debug.a36.ahead, emulation thread: a free picture for the next frame, without waiting.
++extern bool VulkanReserveAhead();
+ 
+ /// Returns VkApplicationInfo for negotiation interface
+ const VkApplicationInfo* GetVulkanApplicationInfo();
+--- a/src/common/a36_wait.h
++++ b/src/common/a36_wait.h
+@@ -142,6 +142,34 @@
+     std::uint64_t start = 0, gpu = 0;
+ };
+ 
++/// Emulated refreshes (vblanks): the emulated speed is this against 60 (59.83). retro_run calls
++/// ("run", sys_fps) also count the repeats RetroArch shows while a frame takes longer.
++inline std::atomic<std::uint32_t> g_vblanks{0}, g_vblanks_perf{0};
++
++/// Plain counters, printed per retro_run at the end of the A36WAIT line when not zero.
++struct Count {
++    const char* name;
++    std::atomic<std::uint64_t> n{0};
++};
++enum CountId : int {
++    CountKick, CountSplit, CountIdleSkip, CountPass, CountFlushDrain, CountFlushNarrow,
++    CountFlushClear, CountFlushRing, CountJob, NumCounts
++};
++inline std::array<Count, NumCounts> g_counts{{{"kick"},
++                                             {"kick-split"},
++                                             {"idle-core-skip"},
++                                             {"passes"},
++                                             {"flush-drains"},
++                                             {"flush-narrowed"},
++                                             {"flush-free"},
++                                             {"flush-ring"},
++                                             {"gpu-jobs"}}};
++inline void Add(CountId id) {
++    if (On()) {
++        g_counts[id].n.fetch_add(1, std::memory_order_relaxed);
++    }
++}
++
+ /// The slot of a wait for a GPU fence (or a pipeline) on the calling thread.
+ inline Slot FenceSlot() {
+     return t_role == RoleGpu ? GpuFence : EmuFence;
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -230,8 +230,16 @@
+     // it (no switch to the last core at the end). A thread created on a parked core, an event
+     // scheduled on one, svc_stats sampling, the async GPU worker or a save state operation
+     // unpark them first, at the point of the pass where the full visits would have continued.
++    // andr36oid debug.a36.idle_async=1: a core with nothing to do is also passed by while the GPU
++    // worker has work (with the interrupts raised at submit, async GPU mode 3, nearly always). The
++    // full visit of an idle core then only differs in handing over interrupts the worker
++    // raised; the pass does that at its start (AsyncPoll), so they come at most one pass later.
++    // 2: slice_fast as well (which the GPU worker otherwise rules out for the same reason).
++    static const int idle_async = Common::A36::Switch("idle_async", 0);
+     static const bool slice_fast =
+-        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.slice_fast", false);
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.slice_fast", false) ||
++        idle_async == 2;
++    const bool eager_worker = idle_async != 0 && gpu && gpu->AsyncEager();
+ 
+     Signal signal{Signal::None};
+     u32 param{};
+@@ -372,8 +380,8 @@
+     // persist.gammaos.azahar_nano.idle_cores=0 visits every core; default Mali only.
+     static const bool skip_idle_cores =
+         Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.idle_cores");
+-    const auto core_is_idle = [this](const std::shared_ptr<ARM_Interface>& core) {
+-        return skip_idle_cores && !(gpu && gpu->AsyncPending()) &&
++    const auto core_is_idle = [this, eager_worker](const std::shared_ptr<ARM_Interface>& core) {
++        return skip_idle_cores && (eager_worker || !(gpu && gpu->AsyncPending())) &&
+                kernel->GetThreadManager(core->GetID()).GetThreadList().empty() &&
+                core->GetTimer().HasNoEvents();
+     };
+@@ -382,8 +390,10 @@
+     // the due events, pick the thread, find the slice every core can run) and run.
+     s64 max_slice = Timing::MAX_SLICE_LENGTH;
+     bool last_core_skipped = false;
++    Common::A36::Add(Common::A36::CountPass);
+     const auto visit_advance = [&](const std::shared_ptr<ARM_Interface>& cpu_core) {
+         if (core_is_idle(cpu_core)) {
++            Common::A36::Add(Common::A36::CountIdleSkip);
+             cpu_core->GetTimer().Advance();
+             max_slice = std::min(max_slice, cpu_core->GetTimer().GetMaxSliceLength());
+             return;
+@@ -467,7 +477,7 @@
+     // GammaOS slice_fast: the pass with the other cores parked.
+     const auto park_allowed = [&] {
+         return slice_fast && skip_idle_cores && !gamma_pc_sampling &&
+-               !(gpu && gpu->AsyncActive()) &&
++               (eager_worker || !(gpu && gpu->AsyncActive())) &&
+                save_state_request_status == SaveStateStatus::NONE;
+     };
+     const auto park_dirty = [&] {
+--- a/src/core/hle/service/gsp/gsp_gpu.cpp
++++ b/src/core/hle/service/gsp/gsp_gpu.cpp
+@@ -479,6 +479,9 @@
+         rb.Push(ResultInvalidBuffer);
+         return;
+     }
++    if (!allow_vram) {
++        system.GPU().GuestFlush(address, size); // andr36oid debug.a36.flush_overlap
++    }
+     rb.Push(ResultSuccess);
+ }
+ 
+--- a/src/video_core/CMakeLists.txt
++++ b/src/video_core/CMakeLists.txt
+@@ -25,6 +25,8 @@
+     pica/geometry_pipeline.h
+     pica/dead_work.cpp
+     pica/dead_work.h
++    pica/frame_skip.cpp
++    pica/frame_skip.h
+     pica/pica_core.cpp
+     pica/pica_core.h
+     pica/output_vertex.cpp
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -148,6 +148,11 @@
+     }
+     return on.load();
+ }
++// andr36oid debug.a36.flush_overlap (GPU::Execute, CacheFlush).
++bool FlushOverlap() {
++    static const bool on = Common::A36::Switch("flush_overlap", 0) == 1;
++    return on;
++}
+ // The GPU whose worker AsyncGpuDrain waits for (one emulated system per process).
+ std::atomic<GPU*> s_async_gpu{nullptr};
+ } // Anonymous namespace
+@@ -186,11 +191,13 @@
+     // last one that may read list words from guest memory.
+     u64 enqueued = 0;
+     u64 live_mark = 0;
+-    void MarkLive(bool live) {
+-        if (live) {
+-            live_mark = enqueued;
+-        }
+-    }
++    // andr36oid flush_overlap (emulation thread only): the live lists queued, oldest first.
++    struct LiveList {
++        u64 mark;
++        std::vector<std::pair<PAddr, u32>> ranges;
++        bool open;
++    };
++    std::deque<LiveList> live_lists;
+     // andr36oid debug.a36.spin_us: look at the queue for this long before going to sleep, so a
+     // short wait does not pay for a sleep and a wakeup. 0 = off.
+     static bool Spin(const std::atomic<int>& pending, bool until_empty) {
+@@ -295,6 +302,12 @@
+         idle_cv.wait(lock, [this] { return jobs.empty() && !busy; });
+     }
+ 
++    // Waits until the first n jobs ever queued are finished.
++    void WaitDone(u64 n) {
++        std::unique_lock lock{mutex};
++        idle_cv.wait(lock, [this, n] { return done.load(std::memory_order_acquire) >= n; });
++    }
++
+     // Waits until at most n jobs are queued or running.
+     void WaitPendingAtMost(int n) {
+         std::unique_lock lock{mutex};
+@@ -647,8 +660,13 @@
+                 // keep smart_flush's CacheFlush drain; a null or empty target ends the chain
+                 // without a read. A chain left uncopied (depth limit, unmapped) stays live.
+                 static const bool chain_flush = Common::A36::Switch("chain_flush", 0) == 1;
+-                if (chain_flush && (caddr == 0 || csize == 0)) {
++                if ((chain_flush || FlushOverlap()) && (caddr == 0 || csize == 0)) {
+                     live_chain = false;
++                } else if (FlushOverlap() && !chain_copy) {
++                    u32 next[6];
++                    std::copy_n(cb, 6, next);
++                    copy.chain_open =
++                        !WalkChain(caddr, csize & 0x007FFFF8, next, copy.chain);
+                 }
+                 if (caddr != 0 && csize != 0 && depth < 64 && chain_copy) {
+                     u32 cirqs = 0;
+@@ -728,6 +746,136 @@
+     return copy;
+ }
+ 
++// andr36oid flush_overlap: the guest memory a chain of lists is read from, following it as the
++// worker will. Only the command buffer registers are replayed, nothing is copied. False when
++// it cannot be told (more than 64 lists, a list that comes twice, unmapped memory).
++bool GPU::WalkChain(PAddr addr, u32 size, u32* cb, std::vector<std::pair<PAddr, u32>>& out) {
++    constexpr u32 cb_first = PICA_REG_INDEX(pipeline.command_buffer.size[0]);
++    constexpr u32 cb_trigger = PICA_REG_INDEX(pipeline.command_buffer.trigger[0]);
++    static_assert(cb_trigger == cb_first + 4);
++    for (u32 hop = 0; hop < 64; hop++) {
++        if (addr == 0 || size == 0) {
++            return true; // the chain ends here
++        }
++        for (const auto& [a, s] : out) {
++            if (a == addr) {
++                return false;
++            }
++        }
++        const auto [src, avail] = impl->memory.GetPhysicalSpan(addr);
++        if (!src || avail < size) {
++            return false;
++        }
++        out.emplace_back(addr, size);
++        const u32 n = size / sizeof(u32);
++        const u32* in = reinterpret_cast<const u32*>(src);
++        bool jump = false;
++        for (u32 i = 0; i + 1 < n && !jump;) {
++            if (i % 2 != 0) {
++                i++;
++                continue;
++            }
++            const u32 header = in[i + 1];
++            const u32 id = header & 0xFFFF;
++            const u32 extra = (header >> 20) & 0xFF;
++            const bool group = (header >> 31) != 0;
++            if (id < cb_first + 6 && id + (group ? extra : 0) >= cb_first) [[unlikely]] {
++                for (u32 k = 0; k <= extra && i + 1 + k < n && !jump; k++) {
++                    const u32 reg = group ? id + k : id;
++                    const u32 value = k == 0 ? in[i] : in[i + 1 + k];
++                    if (reg < cb_first || reg >= cb_first + 6) {
++                        continue;
++                    }
++                    cb[reg - cb_first] = value;
++                    if (reg >= cb_trigger) {
++                        const u32 slot = reg - cb_trigger;
++                        addr = (cb[2 + slot] & 0x0FFFFFFF) << 3;
++                        size = (cb[slot] & 0x000FFFFF) << 3;
++                        jump = true;
++                    }
++                }
++            }
++            i += 2 + extra;
++        }
++        if (!jump) {
++            return true;
++        }
++    }
++    return false;
++}
++
++void GPU::MarkLive(const CmdListCopy& copy) {
++    if (!copy.live) {
++        return;
++    }
++    async->live_mark = async->enqueued;
++    if (FlushOverlap()) {
++        // A list without a copy is read from guest memory itself.
++        const bool open = copy.chain_open || copy.words.empty();
++        async->live_lists.push_back({async->enqueued, copy.chain, open});
++        if (open) {
++            Common::A36::Add(Common::A36::CountFlushRing);
++        }
++        // Games that never flush: do not keep more than the last few.
++        const u64 done = async->done.load(std::memory_order_acquire);
++        while (!async->live_lists.empty() && async->live_lists.front().mark <= done) {
++            async->live_lists.pop_front();
++        }
++    }
++}
++
++bool GPU::WaitForListsIn(PAddr addr, u32 size) {
++    const u64 done = async->done.load(std::memory_order_acquire);
++    while (!async->live_lists.empty() && async->live_lists.front().mark <= done) {
++        async->live_lists.pop_front();
++    }
++    u64 mark = 0;
++    for (const auto& list : async->live_lists) {
++        bool hit = list.open;
++        for (std::size_t i = 0; i < list.ranges.size() && !hit; i++) {
++            const auto& [a, s] = list.ranges[i];
++            hit = static_cast<u64>(a) < static_cast<u64>(addr) + size &&
++                  static_cast<u64>(addr) < static_cast<u64>(a) + s;
++        }
++        if (hit) {
++            mark = list.mark;
++        }
++    }
++    if (mark != 0) {
++        Common::A36::Scope wait{Common::A36::DrainFlush};
++        Common::A36::Add(Common::A36::CountFlushNarrow);
++        async->WaitDone(mark);
++        return true;
++    }
++    return false;
++}
++
++// The physical address of a GPU visible virtual one without the error log, 0 for any other.
++static PAddr ListAddress(VAddr addr) {
++    if (addr >= Memory::LINEAR_HEAP_VADDR && addr < Memory::LINEAR_HEAP_VADDR_END) {
++        return addr - Memory::LINEAR_HEAP_VADDR + Memory::FCRAM_PADDR;
++    }
++    if (addr >= Memory::NEW_LINEAR_HEAP_VADDR && addr < Memory::NEW_LINEAR_HEAP_VADDR_END) {
++        return addr - Memory::NEW_LINEAR_HEAP_VADDR + Memory::FCRAM_PADDR;
++    }
++    if (addr >= Memory::VRAM_VADDR && addr < Memory::VRAM_VADDR_END) {
++        return addr - Memory::VRAM_VADDR + Memory::VRAM_PADDR;
++    }
++    if (addr >= Memory::N3DS_EXTRA_RAM_VADDR && addr < Memory::N3DS_EXTRA_RAM_VADDR_END) {
++        return addr - Memory::N3DS_EXTRA_RAM_VADDR + Memory::N3DS_EXTRA_RAM_PADDR;
++    }
++    return 0;
++}
++
++void GPU::GuestFlush(VAddr addr, u32 size) {
++    if (!FlushOverlap() || !AsyncQueued() || !async->eager) {
++        return;
++    }
++    if (const PAddr paddr = ListAddress(addr); paddr != 0 && size != 0) {
++        WaitForListsIn(paddr, size); // no Deliver: no interrupt inside the guest's service call
++    }
++}
++
+ // Merges the draws' intervals and copies them from guest memory (valid now: the guest has not
+ // had the list's interrupt yet).
+ void GPU::TakeSnapshot(CmdListCopy& copy, DrawRanges& ranges) {
+@@ -837,6 +985,10 @@
+     return (async && async->pending.load(std::memory_order_acquire) != 0) || (draw && draw->pending.load(std::memory_order_acquire) != 0);
+ }
+ 
++bool GPU::AsyncEager() const {
++    return async && async->eager;
++}
++
+ bool GPU::AsyncActive() const {
+     return async != nullptr;
+ }
+@@ -934,6 +1086,10 @@
+     return impl->pica_draw ? impl->pica_draw->dead_work : impl->pica.dead_work;
+ }
+ 
++Pica::FrameSkip& GPU::FrameSkip() {
++    return impl->pica_draw ? impl->pica_draw->frame_skip : impl->pica.frame_skip;
++}
++
+ // On the walker: mirrors what the rasterizer reads into a job and queues the draw.
+ void GPU::EnqueueDraw(bool is_indexed, const void* immediate_vertex, bool reset_geometry_pipeline) {
+     std::unique_ptr<DrawJob> job;
+@@ -1324,6 +1480,19 @@
+ void GPU::CpuAccess(PAddr addr, u32 size, bool read, bool write) {
+     // The dead work tracker is also fed by the worker's fills, transfers and draws.
+     AsyncDrain(nullptr, Common::A36::DrainMem);
++    if (FrameSkip().Active()) {
++        const auto copy = FrameSkip().OnCpuAccess(addr, size, read, write);
++        if (copy.size != 0) {
++            Pica::DisplayTransferConfig config{};
++            config.input_address = copy.from >> 3;
++            config.output_address = copy.to >> 3;
++            config.is_texture_copy.Assign(1);
++            config.texture_copy.size = copy.size;
++            if (!impl->rasterizer->AccelerateTextureCopy(config)) {
++                impl->sw_blitter->TextureCopy(config);
++            }
++        }
++    }
+     if (read) {
+         Dead().OnCpuRead(addr, size);
+     }
+@@ -1357,6 +1526,7 @@
+ void GPU::ResetForLoad() {
+     AsyncDrain();
+     if (async) {
++        async->live_lists.clear();
+         for (auto& c : async->credit) {
+             c.store(0, std::memory_order_relaxed);
+         }
+@@ -1430,7 +1600,7 @@
+             GammaSnapshot::t_owner.reset();
+             impl->cmd_copy = nullptr;
+         });
+-        async->MarkLive(held->live);
++        MarkLive(*held);
+         return ResultSuccess;
+     }
+     // Diagnostics: persist.gammaos.azahar_nano.async_gpu_flush=0 makes CacheFlush wait for the
+@@ -1521,6 +1691,41 @@
+         async->Deliver();
+         return ResultSuccess;
+     }
++    // andr36oid debug.a36.flush_overlap=1: wait only when the guest flushes memory that a queued
++    // list still has to be read from (the guest must flush what it rewrote before the GPU
++    // sees it), and then only for that list. A ring or a chain that cannot be followed at submit
++    // (Kirby) waits as before.
++    if (FlushOverlap() && AsyncQueued() && async->eager && !draw &&
++        command.id == CommandId::CacheFlush) {
++        bool waited = false;
++        for (const auto& region : command.cache_flush.regions) {
++            const PAddr paddr = region.size != 0 ? ListAddress(region.address) : 0;
++            if (paddr != 0) {
++                waited |= WaitForListsIn(paddr, region.size);
++            }
++        }
++        if (!waited) {
++            Common::A36::Add(Common::A36::CountFlushClear);
++        }
++        async->Deliver();
++        return ResultSuccess;
++    }
++    // andr36oid debug.a36.flush_narrow=1: wait for the last list that may read its words from
++    // guest memory, not for the fills, transfers and copied lists queued after it.
++    static const bool flush_narrow = Common::A36::Switch("flush_narrow", 0) == 1;
++    if (flush_narrow && AsyncQueued() && async->eager && !draw &&
++        command.id == CommandId::CacheFlush) {
++        {
++            Common::A36::Scope wait{Common::A36::DrainFlush};
++            Common::A36::Add(Common::A36::CountFlushNarrow);
++            async->WaitDone(async->live_mark);
++        }
++        async->Deliver();
++        return ResultSuccess;
++    }
++    if (AsyncQueued() && command.id == CommandId::CacheFlush) {
++        Common::A36::Add(Common::A36::CountFlushDrain);
++    }
+     if (AsyncQueued() && command.id == CommandId::CacheFlush && flush_lag > 0) {
+         if (async->pending.load(std::memory_order_acquire) > flush_lag) {
+             Common::A36::Scope wait{Common::A36::Lag};
+@@ -1712,7 +1917,11 @@
+ }
+ 
+ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info) {
+-    if (AsyncQueued()) {
++    // andr36oid frame skipping: a swap at the refresh itself (GSP applies the game's there, with
++    // the worker idle) must be in the registers when this refresh decides what it shows.
++    static const bool deterministic = Common::A36::Switch("deterministic", 0) == 1;
++    const bool now = (deterministic || FrameSkip().Active()) && !AsyncPending();
++    if (AsyncQueued() && !now) {
+         // The framebuffer registers change in queue order with the transfers that fill them;
+         // the frame counter stays on the emulation thread.
+         if (screen_id == 0) {
+@@ -1722,7 +1931,9 @@
+         async->Enqueue([this, screen_id, info] { SetBufferSwapNow(screen_id, info, false); });
+         return;
+     }
+-    AsyncDrain();
++    if (!now) {
++        AsyncDrain();
++    }
+     SetBufferSwapNow(screen_id, info, true);
+ }
+ 
+@@ -1760,6 +1971,9 @@
+     framebuffer.format = (framebuffer.format & 0xFFFF0000) | (info.format & 0xFFFF);
+     framebuffer.active_fb = info.shown_fb & 0xFF;
+ 
++    if (FrameSkip().Active()) {
++        FrameSkip().OnSwap(screen_id, *phys_address_left);
++    }
+     // Notify debugger about the buffer swap.
+     if (impl->debug_context) {
+         impl->debug_context->OnEvent(Pica::DebugContext::Event::BufferSwapped, nullptr);
+@@ -1812,7 +2026,7 @@
+             GammaSnapshot::t_owner.reset();
+             impl->cmd_copy = nullptr;
+         });
+-        async->MarkLive(held->live);
++        MarkLive(*held);
+         return;
+     }
+     WriteReg(addr, (ReadReg(addr) & ~mask) | (value & mask));
+@@ -1917,7 +2131,7 @@
+                     GammaSnapshot::t_owner.reset();
+                     impl->cmd_copy = nullptr;
+                 });
+-                async->MarkLive(held->live);
++                MarkLive(*held);
+                 return;
+             }
+         }
+@@ -2082,6 +2296,9 @@
+ }
+ 
+ void GPU::ExecuteFill(const Pica::MemoryFillConfig& config, u32 intr_index) {
++    if (FrameSkip().Active()) {
++        FrameSkip().OnFill(config);
++    }
+     // Perform memory fill (unless nothing ever reads it, see Pica::DeadWork).
+     if (!Dead().OnFill(config) && !impl->rasterizer->AccelerateFill(config)) {
+         impl->sw_blitter->MemoryFill(config);
+@@ -2132,13 +2349,23 @@
+     // Perform memory transfer (unless nothing ever reads it, see Pica::DeadWork).
+     const bool dead = Dead().OnTransfer(config);
+     if (dead) {
++        if (!config.is_texture_copy) {
++            impl->rasterizer->NoteTransferLeftOut(config); // the right eye's pass ends with it
++            impl->rasterizer->TakeLeftEyeLost();           // nothing was shown
++        }
+         delay = DelayGenerator::CalculateDelayNanoseconds(
+             DelayGenerator::GetCopyMode(config.IsInputVRAM(), config.IsOutputVRAM()), true,
+             config.is_texture_copy ? static_cast<u32>(config.texture_copy.size)
+                                    : config.input_width * config.input_height *
+                                          BytesPerPixel(config.input_format));
+     } else if (config.is_texture_copy) {
+-        if (!impl->rasterizer->AccelerateTextureCopy(config)) {
++        Pica::DisplayTransferConfig stand_in{};
++        const bool leave_out = FrameSkip().Active() && FrameSkip().OnTransfer(config, &stand_in);
++        if (stand_in.output_address != 0 &&
++            !impl->rasterizer->AccelerateDisplayTransfer(stand_in)) {
++            impl->sw_blitter->DisplayTransfer(stand_in);
++        }
++        if (!leave_out && !impl->rasterizer->AccelerateTextureCopy(config)) {
+             impl->sw_blitter->TextureCopy(config);
+         }
+         delay = DelayGenerator::CalculateDelayNanoseconds(
+@@ -2148,9 +2375,19 @@
+         if (right_eye_disabler->ShouldAllowDisplayTransfer(config.GetPhysicalInputAddress(),
+                                                            config.GetPhysicalOutputAddress(),
+                                                            config.input_height)) {
+-            if (!impl->rasterizer->AccelerateDisplayTransfer(config)) {
++            if (FrameSkip().Active() && FrameSkip().OnTransfer(config)) {
++                impl->rasterizer->NoteTransferLeftOut(config);
++            } else if (!impl->rasterizer->AccelerateDisplayTransfer(config)) {
+                 impl->sw_blitter->DisplayTransfer(config);
+             }
++            if (impl->rasterizer->TakeLeftEyeLost() && FrameSkip().Active()) {
++                FrameSkip().OnLostPicture(config.GetPhysicalOutputAddress());
++            }
++        } else {
++            // It ends the right eye's pass all the same: without it the next left eye was taken
++            // for it and left out (A Link Between Worlds: the top screen showed the bottom one).
++            impl->rasterizer->NoteTransferLeftOut(config);
++            impl->rasterizer->TakeLeftEyeLost(); // nothing was shown
+         }
+         delay = DelayGenerator::CalculateDelayNanoseconds(
+             DelayGenerator::GetCopyMode(config.IsInputVRAM(), config.IsOutputVRAM()), true,
+@@ -2168,6 +2405,12 @@
+     impl->signal_interrupt(Service::GSP::InterruptId::PDC0, 0);
+     impl->signal_interrupt(Service::GSP::InterruptId::PDC1, 0);
+ 
++    const auto& pica_regs = impl->pica.regs;
++    const auto picture =
++        FrameSkip().OnVBlank(pica_regs.framebuffer_config[0], pica_regs.framebuffer_config[1],
++                             impl->pica.regs_lcd.color_fill_top.is_enabled != 0);
++    impl->renderer->hold_picture = picture.hold;
++    impl->renderer->show_top_instead = picture.top;
+     Dead().OnVBlank(impl->pica.regs.framebuffer_config[0],
+                                   impl->pica.regs.framebuffer_config[1]);
+     // Present renderered frame.
+--- a/src/video_core/gpu.h
++++ b/src/video_core/gpu.h
+@@ -33,6 +33,7 @@
+ struct MemoryFillConfig;
+ struct DisplayTransferConfig;
+ class DeadWork;
++class FrameSkip;
+ } // namespace Pica
+ 
+ namespace Frontend {
+@@ -155,6 +156,11 @@
+     bool AsyncWaitProgress();
+     /// True while command lists are queued or being processed.
+     bool AsyncPending() const;
++    /// Async GPU mode 3: queued work raised its interrupts when the guest submitted it.
++    bool AsyncEager() const;
++    /// andr36oid flush_overlap: the guest flushes this range from its caches (a GSP service
++    /// call, not a command).
++    void GuestFlush(VAddr addr, u32 size);
+     /// GammaOS: the async command list worker is in use.
+     bool AsyncActive() const;
+     /// Mode 2 and called from the emulation thread: register writes and commands are queued.
+@@ -174,8 +180,17 @@
+         // andr36oid smart_flush: the worker may read list words from guest memory for this one
+         // (a chained list, or a list that could not be copied).
+         bool live = false;
++        // andr36oid flush_overlap: the lists in guest memory a live one goes on to, and whether
++        // there may be more than those (a ring, a long chain, unmapped memory).
++        std::vector<std::pair<PAddr, u32>> chain;
++        bool chain_open = true;
+     };
+     struct DrawRanges;
++    bool WalkChain(PAddr addr, u32 size, u32* cb, std::vector<std::pair<PAddr, u32>>& out);
++    void MarkLive(const CmdListCopy& copy);
++    /// andr36oid flush_overlap: waits for the queued lists that still read guest memory in this
++    /// range as list words; true when nothing else has to wait for the worker.
++    bool WaitForListsIn(PAddr addr, u32 size);
+     CmdListCopy CopyCmdList(PAddr addr, u32 size, u32& irqs, u32 depth = 0,
+                             DrawRanges* ranges = nullptr, u32* cb_parent = nullptr,
+                             std::vector<PAddr>* visited = nullptr);
+@@ -224,6 +239,7 @@
+     void ExecuteFill(const Pica::MemoryFillConfig& config, u32 intr_index);
+     void ExecuteTransfer(Pica::DisplayTransferConfig config);
+     Pica::DeadWork& Dead();
++    Pica::FrameSkip& FrameSkip();
+ 
+ private:
+     friend class RightEyeDisabler;
+--- a/src/video_core/pica/frame_skip.cpp
++++ b/src/video_core/pica/frame_skip.cpp
+@@ -0,0 +1,906 @@
++// andr36oid: adaptive frame skipping, see frame_skip.h.
++
++#include <algorithm>
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <utility>
++#include <fmt/format.h>
++#include <sys/system_properties.h>
++#include "common/hash.h"
++#include "common/logging/log.h"
++#include "video_core/pica/frame_skip.h"
++#include "video_core/pica/regs_external.h"
++#include "video_core/pica/regs_internal.h"
++
++namespace Pica {
++
++namespace {
++
++constexpr s32 kNeed = 8;          ///< good frames in a row before a pass may be left out
++constexpr u32 kJudgeAfter = 6;    ///< frames until a generation's consumers are all known
++constexpr u32 kJudgedFor = 30;    ///< frames a judgement stays valid without a new one
++constexpr s32 kPenalty = -300;    ///< frames a pass is drawn after a wrong guess
++constexpr u32 kShownFor = 240;    ///< refreshes a framebuffer counts as one after it was shown
++constexpr u32 kForget = 120;      ///< refreshes without use after which a block is dropped
++constexpr u32 kMaxHold = 8;       ///< refreshes one picture is kept over frames left out
++
++constexpr u32 ReachTop = 1, ReachBad = 2;
++// Why, for the log: read by the CPU or on the bottom screen, never cleared, shown a frame later.
++constexpr u32 WhyRead = 4, WhyKept = 8, WhyLate = 16;
++
++int Property(const char* name, int def) {
++    char v[PROP_VALUE_MAX] = {};
++    __system_property_get(name, v);
++    return v[0] ? std::atoi(v) : def;
++}
++
++bool Overlaps(u64 a0, u64 a1, u64 b0, u64 b1) {
++    return a0 < b1 && b0 < a1;
++}
++
++u32 TextureBytes(const TexturingRegs::FullTextureConfig& t) {
++    u32 nibbles;
++    switch (t.format) {
++    case TexturingRegs::TextureFormat::ETC1:
++        nibbles = 1;
++        break;
++    case TexturingRegs::TextureFormat::ETC1A4:
++        nibbles = 2;
++        break;
++    case TexturingRegs::TextureFormat::RGBA8:
++        nibbles = 8;
++        break;
++    case TexturingRegs::TextureFormat::RGB8:
++        nibbles = 6;
++        break;
++    case TexturingRegs::TextureFormat::I4:
++    case TexturingRegs::TextureFormat::A4:
++        nibbles = 1;
++        break;
++    case TexturingRegs::TextureFormat::I8:
++    case TexturingRegs::TextureFormat::A8:
++    case TexturingRegs::TextureFormat::IA4:
++        nibbles = 2;
++        break;
++    default:
++        nibbles = 4;
++        break;
++    }
++    return std::max<u32>(t.config.width * t.config.height * nibbles / 2, 1);
++}
++
++bool UsesDepth(const FramebufferRegs& fb) {
++    const auto& om = fb.output_merger;
++    return fb.framebuffer.GetDepthBufferPhysicalAddress() != 0 && !fb.IsShadowRendering() &&
++           (om.depth_test_enable || (om.depth_write_enable &&
++                                     fb.framebuffer.allow_depth_stencil_write != 0) ||
++            (fb.HasStencil() && om.stencil_test.enable));
++}
++
++/// The draw replaces every pixel it covers, whatever was there (a game's own clear or its sky).
++bool Replaces(const RegsInternal& regs) {
++    using Om = FramebufferRegs;
++    const auto& om = regs.framebuffer.output_merger;
++    if (regs.framebuffer.IsShadowRendering() || !om.red_enable || !om.green_enable ||
++        !om.blue_enable || regs.framebuffer.framebuffer.allow_color_write == 0) {
++        return false;
++    }
++    if (om.alpha_test.enable && om.alpha_test.func != Om::CompareFunc::Always) {
++        return false;
++    }
++    if (om.depth_test_enable && om.depth_test_func != Om::CompareFunc::Always) {
++        return false;
++    }
++    const auto& sc = regs.rasterizer.scissor_test;
++    if (sc.mode != RasterizerRegs::ScissorMode::Disabled) {
++        const auto vp = regs.rasterizer.GetViewportRect();
++        if (sc.mode != RasterizerRegs::ScissorMode::Include || static_cast<s32>(sc.x1) > vp.left ||
++            static_cast<s32>(sc.y1) > vp.bottom || static_cast<s32>(sc.x2) + 1 < vp.right ||
++            static_cast<s32>(sc.y2) + 1 < vp.top) {
++            return false;
++        }
++    }
++    if (!om.alphablend_enable) {
++        return om.logic_op == Om::LogicOp::Copy;
++    }
++    const auto& b = om.alpha_blending;
++    return b.blend_equation_rgb == Om::BlendEquation::Add &&
++           b.factor_source_rgb == Om::BlendFactor::One &&
++           b.factor_dest_rgb == Om::BlendFactor::Zero;
++}
++
++bool ReplacesDepth(const RegsInternal& regs) {
++    const auto& om = regs.framebuffer.output_merger;
++    return Replaces(regs) && om.depth_write_enable &&
++           regs.framebuffer.framebuffer.allow_depth_stencil_write != 0;
++}
++
++/// A quad that sets the depth whatever was there.
++bool ClearsDepth(const RegsInternal& regs) {
++    const auto& om = regs.framebuffer.output_merger;
++    return om.depth_test_enable && om.depth_test_func == FramebufferRegs::CompareFunc::Always &&
++           om.depth_write_enable && regs.framebuffer.framebuffer.allow_depth_stencil_write != 0 &&
++           regs.pipeline.num_vertices <= 6;
++}
++
++} // namespace
++
++// --------------------------------------------------------------------------- SkipPacer
++
++void SkipPacer::OnVBlank(u64 now, u64 idle) {
++    const u64 gap = now - last;
++    const bool restart = last == 0 || gap > 250'000'000; // the start, a pause, a long load
++    last = now;
++    const u32 refreshes = trial > 0 ? kTrialWindow : kWindow;
++    if (!restart && ++window_count < refreshes) {
++        return;
++    }
++    if (!restart) {
++        const u64 wall = std::max<u64>(now - window_start, 1);
++        const u64 waited = std::min<u64>(idle - window_idle, wall);
++        Window(static_cast<u32>(std::min<u64>(refreshes * 16'715'000ull * 100 / wall, 999)),
++               static_cast<u32>(waited * 100 / wall));
++    }
++    window_start = now;
++    window_idle = idle;
++    window_count = 0;
++}
++
++void SkipPacer::Window(u32 percent, u32 idle) {
++    speed = percent;
++    if (settle > 0) {
++        settle--;
++        return;
++    }
++    // A game that draws 30 pictures a second keeps 20 of them (15 with fskip_low).
++    const u32 top = steps ? (low ? 3 : 2) : max_skip >= 2 ? 4 : 3;
++    level = std::min(level, top);
++    if (trial > 0) {
++        // More pictures than before: is it still fast enough? One window is too short to tell a
++        // slow game from an unsteady one, unless it is far off.
++        trial_slow = percent < 96 ? trial_slow + 1 : 0;
++        if (trial_slow >= 2 || percent < 85) {
++            level = trial_from;
++            patience = std::min<u32>(patience * 2, 120);
++            idle_failed = trial_idle;
++            trial = 0;
++            settle = 1;
++            slow = full = full_sum = 0;
++        } else if (--trial == 0) {
++            patience = kPatience;
++            idle_failed = 100;
++        }
++        return;
++    }
++    slow = percent < 93 ? slow + 1 : 0;
++    // Full speed on average: single windows are up to 4 % off.
++    full = slow > 0 ? 0 : full + 1;
++    full_sum = slow > 0 ? 0 : full_sum + std::min<u32>(percent, 104);
++    if (full > 2 * patience) {
++        full /= 2;
++        full_sum /= 2;
++    }
++    const bool fast = full > 0 && full_sum >= full * 98;
++    if (slow >= 2 && level < top) {
++        // A 60 fps game goes straight to every second frame: an even 30 pictures a second, not
++        // an uneven rhythm. A 30 fps game loses one picture in four first, then one in three.
++        level = steps || level >= 3 ? level + 1 : 3;
++        settle = 1;
++        slow = full = full_sum = 0;
++    } else if (level > 0 && fast &&
++               (full >= patience ||
++                (full >= kPatience && idle_failed < 85 && idle >= idle_failed + 15))) {
++        // Fast for a while, or the emulation has much more time left than when that failed.
++        trial_from = level;
++        trial_idle = idle;
++        level = steps || level > 3 ? level - 1 : 0;
++        trial = 10;
++        trial_slow = 0;
++        full = full_sum = 0;
++    }
++}
++
++bool SkipPacer::OnFrame(u32 vblanks_per_frame) {
++    // Refreshes a picture stays, on average (in 1/64): twice a second or so this may change.
++    average += (static_cast<s32>(vblanks_per_frame) * 64 - average) / 8;
++    steps = average > 100;
++    phase++;
++    switch (level) {
++    case 0:
++        return false;
++    case 1:
++        return phase % 4 == 0;
++    case 2:
++        return phase % 3 == 0;
++    case 3:
++        return phase % 2 == 0;
++    default:
++        return phase % 3 != 0;
++    }
++}
++
++// --------------------------------------------------------------------------- FrameSkip
++
++struct FrameSkip::Key {
++    u32 faults = 0;
++    u64 id = 0;
++    s32 streak = 0;
++    u32 judged = 0; ///< frame of the last judgement
++    u32 reach = 0;  ///< the last one
++    u64 left_out = 0;
++};
++
++/// What a piece of memory holds between two clears.
++struct FrameSkip::Gen {
++    u32 epoch = 0;
++    u32 serial = 0;
++    u32 owner = 0;         ///< of a depth buffer: the colour generation it began with
++    bool ended = false;    ///< cleared or fully overwritten since
++    bool consumed = false; ///< something read it
++    bool shown_out = false;///< transferred to a screen's framebuffer
++    bool top = false;      ///< shown on the top screen
++    bool bad = false;      ///< read by the CPU, shown on the bottom screen, ...
++    bool tainted = false;  ///< draws into it were left out
++    u32 visit = 0;
++    u32 visit_reach = 0;
++    PAddr start = 0, end = 0;
++    struct Use {
++        GenPtr gen;
++        bool late; ///< in a later frame, which may be drawn when this one was not
++    };
++    boost::container::small_vector<Use, 4> consumers;
++    boost::container::small_vector<Key*, 4> keys;
++};
++
++FrameSkip::FrameSkip() {
++    ReadSwitches();
++}
++FrameSkip::~FrameSkip() = default;
++
++void FrameSkip::ReadSwitches() {
++    mode = forced_mode >= 0 ? forced_mode
++                            : Property("debug.a36.fskip", g_frame_skip_option.load());
++    skip_bottom = Property("debug.a36.fskip_bottom", 0) == 1;
++    log = Property("debug.a36.fskip_log", 0) == 1;
++    pacer.SetMaxSkip(std::clamp(Property("debug.a36.fskip_max", 1), 1, 2));
++    pacer.SetLow(Property("debug.a36.fskip_low", 0) == 1);
++    const bool want = mode != Off;
++    if (want) {
++        active = true;
++        drain = 60;
++    } else if (active && drain == 0) {
++        active = false;
++        Reset();
++    }
++}
++
++void FrameSkip::Reset() {
++    blocks.clear();
++    for (auto& gen : pending) {
++        gen->consumers.clear(); // overlaps link both ways
++    }
++    pending.clear();
++    keys.clear();
++    last = DrawState{};
++    version++;
++    skip_now = false;
++    held = 0;
++    good_top = 0;
++    good_start = good_end = 0;
++    good_vblank = 0;
++    ban = 0;
++    pacer = SkipPacer{};
++    g_frame_skipping.store(false, std::memory_order_relaxed);
++}
++
++FrameSkip::Block& FrameSkip::GetBlock(PAddr start, PAddr end, bool depth) {
++    for (auto& b : blocks) {
++        if (b->start == start && b->depth == depth) {
++            b->end = std::max(b->end, end);
++            b->used = vblanks;
++            return *b;
++        }
++    }
++    if (blocks.size() >= 64) {
++        auto oldest = std::min_element(blocks.begin(), blocks.end(), [](const auto& a, const auto& b) {
++            return a->used < b->used;
++        });
++        if ((*oldest)->used + 2 < vblanks) { // the caller may hold newer ones
++            version++;
++            EndGen(**oldest);
++            blocks.erase(oldest);
++        } else if (blocks.size() >= 256) {
++            too_many = true;
++        }
++    }
++    auto b = std::make_unique<Block>();
++    b->start = start;
++    b->end = end;
++    b->depth = depth;
++    b->used = vblanks;
++    blocks.push_back(std::move(b));
++    return *blocks.back();
++}
++
++FrameSkip::Block* FrameSkip::BlockAt(PAddr addr) {
++    Block* best = nullptr;
++    for (auto& b : blocks) {
++        if (addr >= b->start && addr < b->end && b->cur && (!best || b->cur->serial > best->cur->serial)) {
++            best = b.get();
++        }
++    }
++    return best;
++}
++
++FrameSkip::GenPtr FrameSkip::NewGen(Block& block) {
++    EndGen(block);
++    block.cur = std::make_shared<Gen>();
++    block.cur->epoch = epoch;
++    block.cur->serial = ++tick;
++    block.cur->start = block.start;
++    block.cur->end = block.end;
++    pending.push_back(block.cur);
++    version++;
++    return block.cur;
++}
++
++void FrameSkip::EndGen(Block& block) {
++    if (block.cur) {
++        block.cur->ended = true;
++        block.cur = nullptr;
++        version++;
++    }
++}
++
++void FrameSkip::Link(const GenPtr& producer, const GenPtr& consumer) {
++    if (!producer || producer == consumer) {
++        return;
++    }
++    producer->consumed = true;
++    const bool late = producer->epoch != epoch;
++    for (auto& use : producer->consumers) {
++        if (use.gen == consumer) {
++            use.late |= late;
++            return;
++        }
++    }
++    if (producer->consumers.size() >= 256) {
++        producer->bad = true;
++        return;
++    }
++    producer->consumers.push_back({consumer, late});
++}
++
++/// Memory the game uses as two different things: what one holds may show up in the other.
++void FrameSkip::LinkOverlaps(Block& block, const GenPtr& gen) {
++    for (auto& b : blocks) {
++        if (b.get() == &block || !b->cur || !Overlaps(b->start, b->end, gen->start, gen->end)) {
++            continue;
++        }
++        if (vblanks - b->used > 12 || (gen->start <= b->start && gen->end >= b->end)) {
++            EndGen(*b); // what it was before
++            continue;
++        }
++        Link(b->cur, gen);
++        Link(gen, b->cur);
++    }
++}
++
++FrameSkip::Key* FrameSkip::GetKey(u64 id) {
++    for (auto& k : keys) {
++        if (k->id == id) {
++            return k.get();
++        }
++    }
++    // Keys stay where they are while generations name them.
++    if (keys.size() >= 512) {
++        too_many = true; // start over at the next refresh
++        return keys.back().get();
++    }
++    keys.push_back(std::make_unique<Key>());
++    keys.back()->id = id;
++    return keys.back().get();
++}
++
++bool FrameSkip::Skippable(const Key& key) const {
++    return mode == All || (ban == 0 && key.streak >= kNeed && epoch - key.judged <= kJudgedFor);
++}
++
++void FrameSkip::AddKey(Gen& gen, Key* key) {
++    if (std::find(gen.keys.begin(), gen.keys.end(), key) == gen.keys.end()) {
++        gen.keys.push_back(key);
++    }
++}
++
++bool FrameSkip::OnDraw(const RegsInternal& regs) {
++    const auto& fbr = regs.framebuffer;
++    const auto& fb = fbr.framebuffer;
++    const auto& rr = regs.rasterizer;
++    const bool uses_depth = UsesDepth(fbr);
++    std::array<u32, 12> now{};
++    now[0] = fb.GetColorBufferPhysicalAddress();
++    now[1] = fb.GetDepthBufferPhysicalAddress();
++    now[2] = fb.GetWidth() | (fb.GetHeight() << 16);
++    now[3] = static_cast<u32>(fb.color_format.Value()) | (static_cast<u32>(fb.depth_format.Value()) << 8);
++    now[4] = rr.viewport_size_x;
++    now[5] = rr.viewport_size_y;
++    now[6] = static_cast<u32>(rr.viewport_corner.x.Value());
++    now[7] = static_cast<u32>(rr.viewport_corner.y.Value());
++    const bool clears_depth = uses_depth && ClearsDepth(regs);
++    now[8] = uses_depth;
++    now[9] = clears_depth;
++    const u32 w = fb.GetWidth(), h = fb.GetHeight();
++    const bool same_target = last.version == version && last.regs == now;
++    if (!same_target) {
++        const u32 size = w * h * FramebufferRegs::BytesPerColorPixel(fb.color_format);
++        Block& color = GetBlock(now[0], now[0] + size, false);
++        u64 id = Common::ComputeHash64(now.data(), 8 * sizeof(u32));
++        Key* key = GetKey(id);
++        bool fresh = false;
++        if (color.cur) {
++            const Gen& g = *color.cur;
++            const bool other_pass =
++                std::find(g.keys.begin(), g.keys.end(), key) == g.keys.end();
++            // A game that clears by drawing: the first draw after the picture was used that
++            // covers what was there. And one target that serves both screens in turn: the
++            // second screen's pass does not show what the first one's left in it.
++            if ((g.consumed && (g.shown_out || g.epoch != epoch) && Replaces(regs)) ||
++                (g.shown_out && other_pass)) {
++                EndGen(color);
++            }
++        }
++        if (!color.cur) {
++            NewGen(color);
++            fresh = true;
++        }
++        color.cur->end = std::max(color.cur->end, now[0] + size);
++        if (fresh) {
++            LinkOverlaps(color, color.cur);
++        }
++        AddKey(*color.cur, key);
++        Block* depth = nullptr;
++        if (uses_depth) {
++            const u32 dsize = w * h * FramebufferRegs::BytesPerDepthPixel(fb.depth_format);
++            depth = &GetBlock(now[1], now[1] + dsize, true);
++            if (depth->cur && depth->cur->owner != color.cur->serial &&
++                ((fresh && ReplacesDepth(regs)) || clears_depth)) {
++                EndGen(*depth);
++            }
++            if (!depth->cur) {
++                NewGen(*depth)->owner = color.cur->serial;
++            }
++            depth->cur->end = std::max(depth->cur->end, now[1] + dsize);
++            AddKey(*depth->cur, key);
++            Link(depth->cur, color.cur);
++            depth->cur->consumed = false;
++            depth->used = vblanks;
++        }
++        color.used = vblanks;
++        last.version = version;
++        last.regs = now;
++        last.color = &color;
++        last.depth = depth;
++        last.color_gen = color.cur;
++        last.depth_gen = depth ? depth->cur : nullptr;
++        last.key = key;
++        last.textures = {};
++    }
++
++    Gen& color = *last.color_gen;
++    Key& key = *last.key;
++    const bool leave_out = (skip_now || color.tainted) && Skippable(key);
++
++    // What it samples.
++    const auto& tex = regs.texturing;
++    const auto textures = tex.GetTextures();
++    for (u32 i = 0; i < 3; i++) {
++        const auto& t = textures[i];
++        const PAddr addr = t.enabled ? t.config.GetPhysicalAddress() : 0;
++        if (addr == 0) {
++            last.textures[i] = 0;
++            continue;
++        }
++        if (addr == last.textures[i]) {
++            continue;
++        }
++        last.textures[i] = addr;
++        const auto sample = [&](PAddr from, u32 bytes) {
++            for (auto& b : blocks) {
++                if (!b->cur || b->cur == last.color_gen ||
++                    !Overlaps(b->cur->start, b->cur->end, from, static_cast<u64>(from) + bytes)) {
++                    continue;
++                }
++                b->used = vblanks;
++                Link(b->cur, last.color_gen);
++                if (!leave_out && b->cur->tainted && !color.tainted) {
++                    Violation(*b->cur, "sampled by a draw");
++                }
++            }
++        };
++        const u32 bytes = TextureBytes(t);
++        sample(addr, bytes);
++        if (i == 0 && (t.config.type == TexturingRegs::TextureConfig::TextureCube ||
++                       t.config.type == TexturingRegs::TextureConfig::ShadowCube)) {
++            for (u32 face = 1; face < 6; face++) {
++                sample(tex.GetCubePhysicalAddress(static_cast<TexturingRegs::CubeFace>(face)), bytes);
++            }
++        }
++    }
++    if (leave_out) {
++        color.tainted = true;
++        if (last.depth_gen) {
++            last.depth_gen->tainted = true;
++        }
++        key.left_out++;
++        draws_left_out++;
++        return true;
++    }
++    if (last.depth_gen && last.depth_gen->tainted && !color.tainted) {
++        Violation(*last.depth_gen, "depth tested against");
++    }
++    return false;
++}
++
++void FrameSkip::OnFill(const MemoryFillConfig& config) {
++    const PAddr start = config.GetStartAddress(), end = config.GetEndAddress();
++    if (start == 0 || end <= start) {
++        return;
++    }
++    for (auto& b : blocks) {
++        if (b->cur && start <= b->cur->start && end >= b->cur->end) {
++            EndGen(*b);
++        }
++    }
++}
++
++bool FrameSkip::OnTransfer(const DisplayTransferConfig& config, DisplayTransferConfig* stand_in) {
++    version++;
++    const PAddr in = config.GetPhysicalInputAddress(), out = config.GetPhysicalOutputAddress();
++    u64 in_size, out_size;
++    bool packed = true;
++    if (config.is_texture_copy) {
++        const u64 size = config.texture_copy.size & ~0xFu;
++        const auto span = [size](u64 width, u64 gap) {
++            width *= 16;
++            gap *= 16;
++            return gap == 0 || width == 0 || width >= size
++                       ? size
++                       : (size + width - 1) / width * (width + gap);
++        };
++        in_size = span(config.texture_copy.input_width, config.texture_copy.input_gap);
++        out_size = span(config.texture_copy.output_width, config.texture_copy.output_gap);
++        packed = out_size == size;
++    } else {
++        // It reads the lines it needs; the declared input is often larger than that.
++        const u32 lines = std::min<u32>(
++            config.input_height,
++            config.output_height * (config.scaling == DisplayTransferConfig::ScaleXY ? 2 : 1));
++        in_size = static_cast<u64>(config.input_width.Value()) * lines *
++                  BytesPerPixel(config.input_format);
++        out_size = static_cast<u64>(config.output_width.Value()) * config.output_height.Value() *
++                   BytesPerPixel(config.output_format);
++        if (config.scaling == DisplayTransferConfig::ScaleX) {
++            out_size /= 2;
++        } else if (config.scaling == DisplayTransferConfig::ScaleXY) {
++            out_size /= 4;
++        }
++    }
++    if (out == 0 || out_size == 0) {
++        return false;
++    }
++    // Who made what it reads.
++    boost::container::small_vector<GenPtr, 4> sources;
++    bool tainted = mode == All && !config.is_texture_copy;
++    for (auto& b : blocks) {
++        if (b->cur && Overlaps(b->cur->start, b->cur->end, in, in + in_size)) {
++            b->used = vblanks;
++            sources.push_back(b->cur);
++            tainted |= b->cur->tainted;
++        }
++    }
++    if (sources.empty() && std::none_of(blocks.begin(), blocks.end(), [&](const auto& b) {
++            return Overlaps(b->start, b->end, out, out + out_size);
++        })) {
++        return false; // a texture the game unpacks: nothing of ours
++    }
++    Block& dst = GetBlock(out, static_cast<PAddr>(out + out_size), false);
++    const bool top = dst.top_seen != 0 && vblanks - dst.top_seen < kShownFor;
++    const bool bottom = dst.bottom_seen != 0 && vblanks - dst.bottom_seen < kShownFor;
++    if (sources.empty() && !top && !bottom) {
++        if (dst.cur && packed) {
++            EndGen(dst);
++        }
++        return false;
++    }
++    if (packed || !dst.cur) {
++        NewGen(dst);
++    }
++    dst.cur->end = std::max<PAddr>(dst.cur->end, static_cast<PAddr>(out + out_size));
++    LinkOverlaps(dst, dst.cur);
++    dst.cur->top |= top;
++    dst.cur->bad |= bottom && !skip_bottom;
++    dst.cur->tainted |= tainted;
++    Key* key = GetKey((static_cast<u64>(out) << 32 | in) ^ 0x5A5A'0000'0000'0001ull);
++    AddKey(*dst.cur, key);
++    if (top) {
++        top_out_size = config.output_size;
++        top_flags = config.flags;
++    }
++    // The right eye's picture, which nothing shows, is as much the end of a picture.
++    const bool picture = top || bottom ||
++                         (!config.is_texture_copy && config.output_size == top_out_size &&
++                          config.flags == top_flags);
++    for (auto& s : sources) {
++        Link(s, dst.cur);
++        s->shown_out |= picture;
++    }
++    const bool leave_out = tainted && Skippable(*key);
++    if (top && !tainted) {
++        good_transfer = config;
++        good_vblank = vblanks;
++    }
++    const auto& good = good_transfer;
++    if (tainted && !leave_out && mode != All && stand_in && good_vblank != 0 &&
++        vblanks - good_vblank < 8 && !good.is_texture_copy &&
++        good.GetPhysicalInputAddress() == in && good.GetPhysicalOutputAddress() != out &&
++        good.scaling == DisplayTransferConfig::NoScale && !good.input_linear &&
++        !good.dont_swizzle && !good.crop_input_lines && good.input_width == good.output_width) {
++        *stand_in = good;
++        stand_in->input_address = good.output_address;
++        stand_in->output_address = good.input_address;
++        stand_in->input_size = good.output_size;
++        stand_in->input_linear.Assign(1);
++        stand_in->input_format.Assign(good.output_format);
++        stand_in->output_format.Assign(good.input_format);
++        dst.cur->tainted = false;
++    }
++    if (top) {
++        (tainted ? g_frames_skipped : g_frames_drawn).fetch_add(1, std::memory_order_relaxed);
++        NextFrame();
++    }
++    return leave_out;
++}
++
++void FrameSkip::NextFrame() {
++    epoch++;
++    vblanks_per_frame = std::clamp(vblanks - epoch_vblank, 1u, 4u);
++    epoch_vblank = vblanks;
++    if (ban > 0) {
++        ban--;
++    }
++    Evaluate();
++    bool next = false;
++    switch (mode) {
++    case Auto:
++        next = pacer.OnFrame(vblanks_per_frame);
++        break;
++    case Half:
++        next = !skip_now;
++        break;
++    case All:
++        next = true;
++        break;
++    default:
++        break;
++    }
++    skip_now = next && ban == 0;
++    version++;
++}
++
++u32 FrameSkip::Reach(Gen& gen) {
++    if (gen.visit == tick) {
++        return gen.visit_reach;
++    }
++    gen.visit = tick;
++    u32 r = (gen.bad ? ReachBad | WhyRead : 0) | (gen.top ? ReachTop : 0);
++    if (!gen.ended && !gen.top) {
++        r |= ReachBad | WhyKept; // what it holds may still be read
++    }
++    gen.visit_reach = r;
++    for (auto& use : gen.consumers) {
++        const u32 c = Reach(*use.gen);
++        r |= c;
++        if (use.late && c != 0) {
++            r |= ReachBad | WhyLate; // a later frame shows it
++        }
++    }
++    gen.visit_reach = r;
++    return r;
++}
++
++void FrameSkip::Evaluate() {
++    ++tick;
++    std::size_t n = 0;
++    while (n < pending.size() && (pending[n]->epoch + kJudgeAfter <= epoch || pending.size() - n > 400)) {
++        Gen& gen = *pending[n++];
++        const u32 r = Reach(gen);
++        for (Key* key : gen.keys) {
++            if (epoch - key->judged > kJudgedFor) {
++                key->streak = std::min(key->streak, 0);
++            }
++            key->judged = epoch;
++            key->reach = r;
++            if ((r & ReachBad) != 0) {
++                key->streak = std::min(key->streak, 0);
++            } else {
++                key->streak = std::min(key->streak + 1, 1000);
++            }
++        }
++    }
++    for (std::size_t i = 0; i < n; i++) {
++        pending[i]->consumers.clear();
++        // Judged; a target that lives on keeps its generation, whose later readers do not count.
++        pending[i]->keys.clear();
++        pending[i]->bad = true;
++    }
++    pending.erase(pending.begin(), pending.begin() + n);
++    ++tick;
++    for (std::size_t i = blocks.size(); i-- > 0;) {
++        if (vblanks - blocks[i]->used > kForget) {
++            EndGen(*blocks[i]);
++            blocks.erase(blocks.begin() + i);
++            version++;
++        }
++    }
++}
++
++void FrameSkip::Violation(Gen& gen, const char* what) {
++    if (mode == All) {
++        return;
++    }
++    if (violations++ < 50) {
++        LOG_WARNING(HW_GPU, "A36FSKIP {:08X}: what was left out was {}, drawn from now on", gen.start,
++                    what);
++    }
++    for (Key* key : gen.keys) {
++        key->streak = kPenalty << std::min(key->faults++, 8u); // longer each time
++    }
++    gen.tainted = false; // reported once
++}
++
++void FrameSkip::OnLostPicture(PAddr out) {
++    if (Block* b = BlockAt(out)) {
++        b->cur->tainted = true; // the last picture stays until the next one
++        good_vblank = 0;
++    }
++}
++
++void FrameSkip::OnSwap(u32 screen, PAddr left) {
++    if (Block* b = BlockAt(left)) {
++        b->used = vblanks;
++        if (screen == 0) {
++            b->top_seen = vblanks;
++            b->bottom_seen = 0;
++            b->cur->top = true;
++        } else {
++            b->bottom_seen = vblanks;
++            b->top_seen = 0;
++            b->cur->bad |= !skip_bottom;
++        }
++    }
++}
++
++FrameSkip::Copy FrameSkip::OnCpuAccess(PAddr addr, u32 size, bool read, bool write) {
++    Copy copy;
++    for (auto& b : blocks) {
++        if (!b->cur || !Overlaps(b->cur->start, b->cur->end, addr, static_cast<u64>(addr) + size)) {
++            continue;
++        }
++        if (read && b->cur->tainted && b->top_seen != 0 && size >= 0x1000 && good_start != 0 &&
++            good_start != b->start) {
++            copy = {good_start, b->start, std::min(good_end - good_start, b->end - b->start)};
++            b->cur->tainted = false;
++        }
++        if (read) {
++            b->cur->bad = true;
++            if (b->cur->tainted && b->top_seen == 0) {
++                Violation(*b->cur, "read by the game");
++            }
++        }
++        if (write && b->top_seen != 0) {
++            b->cur->tainted = false; // the game paints its framebuffer itself
++        }
++    }
++    return copy;
++}
++
++FrameSkip::Picture FrameSkip::OnVBlank(const FramebufferConfig& top, const FramebufferConfig& bottom,
++                                       bool top_filled) {
++    if ((++vblanks & 15) == 0) {
++        drain = drain > 16 ? drain - 16 : 0;
++        ReadSwitches();
++        if (mode == Off && skip_now) {
++            skip_now = false;
++            version++;
++        }
++    }
++    if (!active) {
++        return {};
++    }
++    if (std::exchange(too_many, false)) {
++        LOG_WARNING(HW_GPU, "A36FSKIP too many render targets, starting over");
++        Reset();
++    }
++    if (mode == Auto) {
++        pacer.OnVBlank(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                            std::chrono::steady_clock::now().time_since_epoch())
++                                            .count()),
++                       g_emulation_idle_ns.load(std::memory_order_relaxed));
++    }
++    if (log && vblanks - log_vblank >= 600) {
++        log_vblank = vblanks;
++        LogState();
++    }
++    g_frame_skipping.store(skip_now || mode == Half || pacer.Level() > 0, std::memory_order_relaxed);
++    const PAddr top_addr = top.active_fb == 0 ? top.address_left1 : top.address_left2;
++    const PAddr bottom_addr = bottom.active_fb == 0 ? bottom.address_left1 : bottom.address_left2;
++    OnSwap(0, top_addr);
++    OnSwap(1, bottom_addr);
++    if (mode == All) {
++        return {.hold = true};
++    }
++    const auto stale = [this](PAddr addr, u32 size) {
++        for (auto& b : blocks) {
++            if (b->cur && b->cur->tainted && !b->depth &&
++                ((addr >= b->start && addr < b->end) ||
++                 (b->top_seen != 0 && Overlaps(b->start, b->end, addr, static_cast<u64>(addr) + size)))) {
++                return true;
++            }
++        }
++        return false;
++    };
++    const bool top_stale = !top_filled && stale(top_addr, top.stride * top.height);
++    const bool bottom_stale = skip_bottom && stale(bottom_addr, bottom.stride * bottom.height);
++    if (!top_stale) {
++        good_top = top_addr;
++        const Block* b = BlockAt(top_addr);
++        good_start = b ? b->start : 0;
++        good_end = b ? b->end : 0;
++        good_stride = top.stride;
++        good_format = top.format & 7;
++    }
++    if (!top_stale && !bottom_stale) {
++        held = 0;
++        return {};
++    }
++    if (++held <= kMaxHold) {
++        return {.hold = true};
++    }
++    // The game has stopped drawing its top screen after a frame that was left out (it may go on
++    // with the bottom one), or this game's way of showing pictures is not understood.
++    if (held == kMaxHold + 1 && ban == 0 && epoch_vblank + 2 * vblanks_per_frame >= vblanks) {
++        LOG_WARNING(HW_GPU, "A36FSKIP no complete picture for {} refreshes, resting", kMaxHold);
++        ban = 600;
++        skip_now = false;
++        version++;
++    }
++    if (top_stale && good_top != 0 && good_stride == top.stride && good_format == (top.format & 7)) {
++        return {.top = good_top};
++    }
++    return {};
++}
++
++void FrameSkip::LogState() {
++    std::string line;
++    for (const auto& k : keys) {
++        if (epoch - k->judged <= kJudgedFor) {
++            line += fmt::format(" [{:04X} streak {} reach {} out {}]", k->id & 0xFFFF, k->streak,
++                                k->reach, k->left_out);
++            k->left_out = 0;
++        }
++    }
++    LOG_WARNING(HW_GPU, "A36FSKIP mode {} level {} speed {}pc frame {} ({} refreshes) violations {} ban {} "
++                        "blocks {} pending {} passes{}",
++                mode, pacer.Level(), pacer.SpeedPercent(), epoch, vblanks_per_frame, violations, ban,
++                blocks.size(), pending.size(), line);
++    line.clear();
++    for (const auto& b : blocks) {
++        line += fmt::format(" {:08X}-{:08X}{}{}{}{}", b->start, b->end, b->depth ? " depth" : "",
++                            b->top_seen ? " top" : "", b->bottom_seen ? " bottom" : "",
++                            b->cur && b->cur->tainted ? " stale" : "");
++    }
++    LOG_WARNING(HW_GPU, "A36FSKIP memory{}", line);
++}
++
++} // namespace Pica
+--- a/src/video_core/pica/frame_skip.h
++++ b/src/video_core/pica/frame_skip.h
+@@ -0,0 +1,210 @@
++// andr36oid: adaptive frame skipping (debug.a36.fskip, core option citra_a36_frame_skip).
++//
++// Leaves out the draws of a frame while everything else goes on: the emulated CPU, its interrupts
++// and timing, the command lists and their register and uniform writes. The picture of a frame
++// that was left out is never shown, the last drawn one stays.
++//
++// What may be left out is learned from the game, per pass (a colour target and a viewport). The
++// GPU's work is followed as generations of memory: a generation of a render target begins when the
++// target is cleared and ends when it is cleared again; draws that sample it and transfers that
++// read it are its consumers, and so are the pictures it ends up in. A pass may be left out once
++// several frames in a row have shown that what it draws reaches nothing but the top screen of the
++// same frame: no CPU, no later frame, and (unless asked for) not the bottom screen, which many
++// games redraw only when it changes. Anything else, or anything new, is drawn.
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <memory>
++#include <string>
++#include <vector>
++#include <boost/container/small_vector.hpp>
++#include "common/common_types.h"
++#include "video_core/pica/regs_external.h"
++
++namespace Pica {
++
++struct RegsInternal;
++struct DisplayTransferConfig;
++struct FramebufferConfig;
++struct MemoryFillConfig;
++
++/// The frames to leave out when the emulation is behind (automatic mode); no GPU knowledge here.
++class SkipPacer {
++public:
++    /// One emulated refresh (every 16.7 ms when at full speed), at this time; idle_ns is the time
++    /// the emulation thread has had nothing to do so far.
++    void OnVBlank(u64 now_ns, u64 idle_ns);
++    /// A frame begins that covers about this many refreshes; true when it is to be left out.
++    bool OnFrame(u32 vblanks_per_frame);
++    /// Games that draw 30 pictures a second may go down to 15.
++    void SetLow(bool on) {
++        low = on;
++    }
++    void SetMaxSkip(u32 n) {
++        max_skip = n;
++    }
++    u32 Level() const {
++        return level;
++    }
++    u32 SpeedPercent() const {
++        return speed;
++    }
++
++private:
++    void Window(u32 percent, u32 idle_percent);
++
++    static constexpr u32 kWindow = 30; ///< refreshes a speed measurement covers
++    static constexpr u32 kTrialWindow = 15;
++    static constexpr u32 kPatience = 12;
++    u64 window_start = 0, window_idle = 0, last = 0;
++    u32 window_count = 0;
++    u32 speed = 0;
++    u32 max_skip = 1;
++    bool low = false;
++    u32 level = 0;        ///< 0 draw all, 1 skip 1 of 4, 2 1 of 3, 3 1 of 2, 4 2 of 3
++    u32 settle = 0;       ///< windows to ignore after a change
++    u32 slow = 0;         ///< slow windows in a row
++    u32 full = 0;         ///< windows in a row that were not slow
++    u32 full_sum = 0;     ///< their speeds
++    u32 trial_slow = 0;   ///< slow windows in a row during a trial
++    u32 patience = kPatience; ///< full speed windows before trying a lower level
++    u32 trial = 0;        ///< windows left of such a trial
++    u32 trial_from = 0, trial_idle = 0;
++    u32 idle_failed = 100; ///< how idle the emulation was (percent) when the last trial failed
++    s32 average = 64;
++    bool steps = false;   ///< a 30 fps game: use the levels between
++    u32 phase = 0;
++};
++
++class FrameSkip {
++public:
++    FrameSkip();
++    ~FrameSkip();
++
++    enum Mode : int { Off = 0, Auto = 1, Half = 2, All = 3 };
++
++    /// False: nothing below needs to be called.
++    bool Active() const {
++        return active;
++    }
++    // In the order the GPU works (on the GPU worker, or with it idle).
++    /// True when the draw is to be left out.
++    bool OnDraw(const RegsInternal& regs);
++    void OnFill(const MemoryFillConfig& config);
++    /// True when the transfer or copy is to be left out.
++    /// When the game copies a picture that was left out (to show it behind a menu, say), the last
++    /// drawn picture is put in its place first: `stand_in` is then a transfer to do before this one.
++    bool OnTransfer(const DisplayTransferConfig& config, DisplayTransferConfig* stand_in = nullptr);
++    void OnSwap(u32 screen, PAddr left);
++    /// What was just transferred there is not the picture (its draws were left out by mistake).
++    void OnLostPicture(PAddr out);
++    /// The emulated CPU touches memory the GPU may have written (worker idle).
++    /// A copy to make before that: the game reads a framebuffer whose picture was left out (the
++    /// system's applets show what was on the screen); the last drawn one stands in.
++    struct Copy {
++        PAddr from = 0, to = 0;
++        u32 size = 0;
++    };
++    Copy OnCpuAccess(PAddr addr, u32 size, bool read, bool write);
++
++    struct Picture {
++        bool hold = false;  ///< do not draw and present the screens, the last picture stays
++        PAddr top = 0;      ///< show this top screen framebuffer instead
++    };
++    /// Every refresh, with the worker idle and the framebuffer registers as they will be shown.
++    Picture OnVBlank(const FramebufferConfig& top, const FramebufferConfig& bottom, bool top_filled);
++    void Reset();
++
++    /// For tests: the mode without the property.
++    void ForceMode(int m) {
++        forced_mode = m;
++    }
++    u64 DrawsLeftOut() const {
++        return draws_left_out;
++    }
++    bool SkippingNow() const {
++        return skip_now;
++    }
++
++private:
++    struct Gen;
++    using GenPtr = std::shared_ptr<Gen>;
++    struct Key;
++    struct Block {
++        PAddr start = 0, end = 0;
++        GenPtr cur;
++        u32 used = 0;             ///< tick of the last use
++        u32 top_seen = 0;         ///< refresh it was last shown on the top screen (0: never)
++        u32 bottom_seen = 0;
++        bool depth = false;
++    };
++
++    void ReadSwitches();
++    Block& GetBlock(PAddr start, PAddr end, bool depth);
++    Block* BlockAt(PAddr addr);
++    GenPtr NewGen(Block& block);
++    void EndGen(Block& block);
++    void Link(const GenPtr& producer, const GenPtr& consumer);
++    void LinkOverlaps(Block& block, const GenPtr& gen);
++    Key* GetKey(u64 id);
++    bool Skippable(const Key& key) const;
++    void AddKey(Gen& gen, Key* key);
++    u32 Reach(Gen& gen);
++    void Evaluate();
++    void Violation(Gen& gen, const char* what);
++    void NextFrame();
++    void LogState();
++
++    bool active = false;
++    int mode = Off, forced_mode = -1;
++    bool skip_bottom = false;
++    bool log = false;
++    u32 drain = 0;          ///< refreshes to keep following the game after switching off
++    u32 ban = 0;            ///< frames without skipping after something went wrong
++    SkipPacer pacer;
++
++    std::vector<std::unique_ptr<Block>> blocks;
++    std::vector<std::unique_ptr<Key>> keys;
++    std::vector<GenPtr> pending; ///< generations to judge, oldest first
++    u32 tick = 0;
++    u32 epoch = 1;          ///< frames so far; one ends with the transfer to the top screen
++    u32 vblanks = 1;
++    u32 epoch_vblank = 0;
++    u32 vblanks_per_frame = 1;
++    bool skip_now = false;
++    u32 version = 0;        ///< bumped by everything that ends the cached draw below
++
++    // The last draw's target and what it resolved to.
++    struct DrawState {
++        u32 version = ~0u;
++        std::array<u32, 12> regs{};
++        Block* color = nullptr;
++        Block* depth = nullptr;
++        GenPtr color_gen, depth_gen;
++        Key* key = nullptr;
++        std::array<PAddr, 3> textures{};
++    } last;
++
++    u32 held = 0;
++    u32 top_out_size = 0, top_flags = 0; ///< of the transfer to the top screen
++    DisplayTransferConfig good_transfer{}; ///< the last one of a drawn picture
++    u32 good_vblank = 0;
++    PAddr good_top = 0, good_start = 0, good_end = 0;
++    u32 good_stride = 0, good_format = 0;
++    u64 draws_left_out = 0;
++    u32 violations = 0;
++    bool too_many = false;
++    u32 log_vblank = 0;
++};
++
++/// The core option (0 off, 1 automatic); the property debug.a36.fskip overrides it.
++inline std::atomic<int> g_frame_skip_option{0};
++/// Frames (top screen pictures) left out and drawn since the last A36PERF line.
++inline std::atomic<u32> g_frames_skipped{0}, g_frames_drawn{0};
++/// Frames are being left out now (the libretro side waits longer for a picture then).
++inline std::atomic<bool> g_frame_skipping{false};
++/// How long the emulation thread has waited for RetroArch so far.
++inline std::atomic<u64> g_emulation_idle_ns{0};
++
++} // namespace Pica
+--- a/src/video_core/pica/pica_core.cpp
++++ b/src/video_core/pica/pica_core.cpp
+@@ -1139,7 +1139,12 @@
+ 
+     // Flush the immediate triangle.
+     dead_work.OnImmediateDraw(regs.internal);
+-    rasterizer->DrawTriangles();
++    if (frame_skip.Active() && frame_skip.OnDraw(regs.internal)) {
++        rasterizer->NoteDrawLeftOut();
++        rasterizer->DiscardTriangles();
++    } else {
++        rasterizer->DrawTriangles();
++    }
+     immediate.current_attribute = 0;
+ 
+     if (debug_context) {
+@@ -1253,6 +1258,11 @@
+         twin_skip_pending = false;
+         return;
+     }
++    if (frame_skip.Active() && frame_skip.OnDraw(regs.internal)) {
++        twin_skip_pending = false;
++        LeaveOutDraw(is_indexed);
++        return;
++    }
+     // GammaOS stereo twins (on by default; persist.gammaos.azahar_nano.stereo_twin=0 turns them
+     // off): while the two eye
+     // buffers hold the same content, a pair of identical draws to them is drawn once into
+@@ -1413,27 +1423,7 @@
+         debug_context->OnEvent(DebugContext::Event::IncomingPrimitiveBatch, nullptr);
+     }
+ 
+-    const bool accelerate_draw = [this] {
+-        // Geometry shaders cannot be accelerated due to register preservation.
+-        if (regs.internal.pipeline.use_gs == PipelineRegs::UseGS::Yes) {
+-            return false;
+-        }
+-
+-        // TODO (wwylele): for Strip/Fan topology, if the primitive assember is not restarted
+-        // after this draw call, the buffered vertex from this draw should "leak" to the next
+-        // draw, in which case we should buffer the vertex into the software primitive assember,
+-        // or disable accelerate draw completely. However, there is not game found yet that does
+-        // this, so this is left unimplemented for now. Revisit this when an issue is found in
+-        // games.
+-
+-        bool accelerate_draw = Settings::values.use_hw_shader && primitive_assembler.IsEmpty();
+-        const auto topology = primitive_assembler.GetTopology();
+-        if (topology == PipelineRegs::TriangleTopology::Shader ||
+-            topology == PipelineRegs::TriangleTopology::List) {
+-            accelerate_draw = accelerate_draw && (regs.internal.pipeline.num_vertices % 3) == 0;
+-        }
+-        return accelerate_draw;
+-    }();
++    const bool accelerate_draw = CanAccelerateDraw();
+ 
+     // Add vertices to the delay generator.
+     delay_generator.AddVertices(regs.internal.pipeline.num_vertices,
+@@ -1455,6 +1445,49 @@
+     }
+ }
+ 
++bool PicaCore::CanAccelerateDraw() const {
++    // Geometry shaders cannot be accelerated due to register preservation.
++    if (regs.internal.pipeline.use_gs == PipelineRegs::UseGS::Yes) {
++        return false;
++    }
++
++    // TODO (wwylele): for Strip/Fan topology, if the primitive assember is not restarted
++    // after this draw call, the buffered vertex from this draw should "leak" to the next
++    // draw, in which case we should buffer the vertex into the software primitive assember,
++    // or disable accelerate draw completely. However, there is not game found yet that does
++    // this, so this is left unimplemented for now. Revisit this when an issue is found in
++    // games.
++
++    bool accelerate_draw = Settings::values.use_hw_shader && primitive_assembler.IsEmpty();
++    const auto topology = primitive_assembler.GetTopology();
++    if (topology == PipelineRegs::TriangleTopology::Shader ||
++        topology == PipelineRegs::TriangleTopology::List) {
++        accelerate_draw = accelerate_draw && (regs.internal.pipeline.num_vertices % 3) == 0;
++    }
++    return accelerate_draw;
++}
++
++/// andr36oid frame skipping: everything DrawArrays does to the emulated state, without the picture.
++void PicaCore::LeaveOutDraw(bool is_indexed) {
++    rasterizer->NoteDrawLeftOut();
++    if (!CanAccelerateDraw()) {
++        const auto topology = primitive_assembler.GetTopology();
++        const bool lists = topology == PipelineRegs::TriangleTopology::List ||
++                           topology == PipelineRegs::TriangleTopology::Shader;
++        if (regs.internal.pipeline.use_gs == PipelineRegs::UseGS::Yes || !lists ||
++            !primitive_assembler.IsEmpty() || regs.internal.pipeline.num_vertices % 3 != 0) {
++            // Vertices of this draw may stay behind for the next one.
++            delay_generator.AddVertices(regs.internal.pipeline.num_vertices,
++                                        regs.internal.pipeline.triangle_topology);
++            LoadVertices(is_indexed);
++            rasterizer->DiscardTriangles();
++            return;
++        }
++    }
++    delay_generator.AddVertices(regs.internal.pipeline.num_vertices,
++                                regs.internal.pipeline.triangle_topology);
++}
++
+ void PicaCore::LoadVertices(bool is_indexed) {
+     // Read and validate vertex information from the loaders
+     const auto& pipeline = regs.internal.pipeline;
+--- a/src/video_core/pica/pica_core.h
++++ b/src/video_core/pica/pica_core.h
+@@ -8,6 +8,7 @@
+ #include "common/common_types.h"
+ #include "core/hle/service/gsp/gsp_interrupt.h"
+ #include "video_core/pica/dead_work.h"
++#include "video_core/pica/frame_skip.h"
+ #include "video_core/pica/dirty_regs.h"
+ #include "video_core/pica/geometry_pipeline.h"
+ #include "video_core/pica/packed_attribute.h"
+@@ -157,10 +158,14 @@
+     /// GammaOS: skips GPU work whose result is never displayed (see DeadWork).
+     DeadWork dead_work;
+ 
++    /// andr36oid: frame skipping (see FrameSkip).
++    FrameSkip frame_skip;
++
+     /// GammaOS: forgets the state kept between command lists (stereo twins, skip learning),
+     /// for a save state load.
+     void ResetForLoad() {
+         dead_work = DeadWork{};
++        frame_skip.Reset();
+         twin_skip_pending = false;
+         twin_probe_misses = 0;
+         twin_expect_color = twin_expect_depth = 0;
+@@ -201,6 +206,8 @@
+ 
+     void DrawArrays(bool is_indexed);
+     void DrawArraysInternal(bool is_indexed);
++    bool CanAccelerateDraw() const;
++    void LeaveOutDraw(bool is_indexed);
+ 
+     /// GammaOS stereo twins: scans the command list from the current position to the next
+     /// draw. True when that draw differs from the current one only in its colour and depth
+--- a/src/video_core/rasterizer_accelerated.cpp
++++ b/src/video_core/rasterizer_accelerated.cpp
+@@ -200,6 +200,20 @@
+         }
+     }
+ 
++    // andr36oid debug.a36.vdepth: the vertex stage writes the depth for the decal draws only
++    // (Pica::Shader::A36DepthMode; always Fragment, so nothing changes, with the switch off).
++    if (a36_vertex_depth) {
++        const u32 want = Pica::Shader::A36DepthMode(regs) == Pica::Shader::A36Depth::Vertex;
++        if (vs_data.vertex_depth != want ||
++            (want && (vs_data.depth_scale != fs_data.depth_scale ||
++                      vs_data.depth_offset != fs_data.depth_offset))) {
++            vs_data.vertex_depth = want;
++            vs_data.depth_scale = fs_data.depth_scale;
++            vs_data.depth_offset = fs_data.depth_offset;
++            vs_data_dirty = true;
++        }
++    }
++
+     // Sync alpha testing and blending uniforms
+     if (dirty.CheckBlend()) {
+         fs_data.alphatest_ref = regs.framebuffer.output_merger.alpha_test.ref;
+--- a/src/video_core/rasterizer_accelerated.h
++++ b/src/video_core/rasterizer_accelerated.h
+@@ -27,6 +27,10 @@
+     void AddTriangle(const Pica::OutputVertex& v0, const Pica::OutputVertex& v1,
+                      const Pica::OutputVertex& v2) override;
+ 
++    void DiscardTriangles() override {
++        vertex_batch.clear();
++    }
++
+ #ifdef ENABLE_FREECAM
+     void SetFreeCam(const std::array<f32, 16>& matrix, bool skip_2d) override;
+ #endif
+@@ -74,6 +78,7 @@
+     Pica::Shader::Generator::FSUniformData fs_data{};
+     bool vs_data_dirty = true;
+     bool vertex_depth_enabled = false;   // GammaOS tweak, set by the backend
++    bool a36_vertex_depth = false;       // andr36oid debug.a36.vdepth, set by the backend
+     bool fs_data_dirty = true;
+ };
+ 
+--- a/src/video_core/rasterizer_cache/a36_etc2.h
++++ b/src/video_core/rasterizer_cache/a36_etc2.h
+@@ -0,0 +1,192 @@
++// andr36oid debug.a36.etc2: ETC1 textures go to the GPU as ETC2 blocks instead of being decoded
++// to RGBA8 (4 bits per texel instead of 32; ETC1A4: 8). Header only, no dependencies, so it can be
++// tested on the host.
++//
++// A PICA ETC1 block is a standard ETC1 one stored as a little endian number (the standard is big
++// endian). The surfaces hold textures bottom row first (see MortonCopy), so each block is turned
++// upside down as well:
++//  - the texel selectors swap their rows, always exact;
++//  - a block split into an upper and a lower half swaps the halves' colours. With the second
++//    colour stored as a 3 bit difference (-4 to 3) the swapped difference is its negative, and
++//    the one value that does not fit (4) becomes 3: one channel of eight texels moves by one step
++//    of its 5 bits. Everything else is exact.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstring>
++#include <span>
++#include "common/common_types.h"
++
++namespace VideoCore::A36Etc2 {
++
++/// Standard ETC1/ETC2 colour block (as the number its big endian bytes spell) of the upside down
++/// PICA block. inexact counts the blocks that moved by a step.
++inline u64 FlipColorBlock(u64 block, u32& inexact) {
++    // Texel selectors: bit 4 * x + y of both halves; y becomes 3 - y.
++    u32 sel = static_cast<u32>(block);
++    sel = ((sel & 0x55555555u) << 1) | ((sel >> 1) & 0x55555555u);
++    sel = ((sel & 0x33333333u) << 2) | ((sel >> 2) & 0x33333333u);
++
++    u32 head = static_cast<u32>(block >> 32);
++    const bool flip = head & 1;
++    const bool differential = head & 2;
++    if (differential) {
++        bool moved = false;
++        u32 colors = 0;
++        for (u32 shift = 8; shift <= 24; shift += 8) {
++            s32 first = static_cast<s32>((head >> (shift + 3)) & 0x1F);
++            s32 delta = static_cast<s32>((head >> shift) & 7);
++            delta = delta >= 4 ? delta - 8 : delta;
++            // Out of range is no valid ETC1, and in ETC2 it selects another kind of block.
++            const s32 second = std::clamp(first + delta, 0, 31);
++            moved |= second != first + delta;
++            delta = second - first;
++            if (flip) {
++                first = second;
++                delta = -delta;
++                if (delta > 3) {
++                    moved = true;
++                    delta = 3;
++                    first += 1; // the lower half keeps its colour, the upper one moves a step
++                }
++            }
++            colors |= (static_cast<u32>(first) << 3 | (static_cast<u32>(delta) & 7)) << shift;
++        }
++        inexact += moved;
++        head = (head & 0xFF) | colors;
++    } else if (flip) {
++        const u32 colors = head & 0xFFFFFF00u;
++        head = (head & 0xFF) | ((colors & 0xF0F0F000u) >> 4) | ((colors & 0x0F0F0F00u) << 4);
++    }
++    if (flip) {
++        const u32 table_1 = (head >> 5) & 7;
++        const u32 table_2 = (head >> 2) & 7;
++        head = (head & ~0xFCu) | table_2 << 5 | table_1 << 2;
++    }
++    return static_cast<u64>(head) << 32 | sel;
++}
++
++/// Marks (in its lowest bit) every 4 bit digit that is not zero.
++inline u64 NonZeroDigits(u64 v) {
++    v |= v >> 2;
++    v |= v >> 1;
++    return v & 0x1111111111111111ull;
++}
++
++/// True when the 16 alpha values (4 bits each) are at most two different ones: an EAC block
++/// holds those exactly.
++inline bool AlphaIsExact(u64 alpha) {
++    constexpr u64 ones = 0x1111111111111111ull;
++    const u64 other = NonZeroDigits(alpha ^ ((alpha & 0xF) * ones));
++    if (other == 0) {
++        return true;
++    }
++    const u64 second = (alpha >> __builtin_ctzll(other)) & 0xF;
++    return (other & NonZeroDigits(alpha ^ (second * ones))) == 0;
++}
++
++/// The EAC alpha block (as the number its big endian bytes spell) of the upside down alpha
++/// values. Exact when AlphaIsExact, otherwise each value's nearest of eight.
++inline u64 EncodeAlphaBlock(u64 alpha) {
++    // Modifier table 15: base + multiplier * {-3, -5, -7, -9, 2, 4, 6, 8}. From the lowest value
++    // (index 3) the eight are 0, 2, 4, 6, 11, 13, 15 and 17 multipliers up, and a 4 bit alpha
++    // step is 17: with the multiplier set to the range, index 3 is the lowest and 7 the highest.
++    constexpr u64 table = 15;
++    u32 low = 15, high = 0;
++    for (u32 t = 0; t < 16; t++) {
++        const u32 v = (alpha >> (4 * t)) & 0xF;
++        low = std::min(low, v);
++        high = std::max(high, v);
++    }
++    const auto indices = [&](auto&& index_of) {
++        u64 bits = 0;
++        // Column by column from the top, the first texel in the highest bits.
++        for (u32 x = 0; x < 4; x++) {
++            for (u32 y = 0; y < 4; y++) {
++                bits = bits << 3 | index_of((alpha >> (4 * (4 * x + 3 - y))) & 0xF);
++            }
++        }
++        return bits;
++    };
++    if (low == high) {
++        constexpr u64 all_3 = 03333333333333333ull, all_7 = 07777777777777777ull;
++        return low == 15 ? (247ull << 56 | 1ull << 52 | table << 48 | all_7)
++                         : (static_cast<u64>(17 * low + 9) << 56 | 1ull << 52 | table << 48 | all_3);
++    }
++    const u32 range = high - low;
++    constexpr std::array<u32, 8> steps = {0, 2, 4, 6, 11, 13, 15, 17};
++    constexpr std::array<u32, 8> step_index = {3, 2, 1, 0, 4, 5, 6, 7};
++    std::array<u8, 16> nearest{};
++    for (u32 v = low; v <= high; v++) {
++        u32 best = ~0u;
++        for (u32 s = 0; s < 8; s++) {
++            const s32 off = static_cast<s32>(steps[s] * range) - static_cast<s32>(17 * (v - low));
++            const u32 error = static_cast<u32>(off < 0 ? -off : off);
++            if (error < best) {
++                best = error;
++                nearest[v] = static_cast<u8>(step_index[s]);
++            }
++        }
++    }
++    return static_cast<u64>(17 * low + 9 * range) << 56 | static_cast<u64>(range) << 52 |
++           table << 48 | indices([&](u64 v) -> u64 { return nearest[v]; });
++}
++
++inline u64 LoadLE(const u8* p) {
++    u64 v;
++    std::memcpy(&v, p, sizeof(v));
++    return v;
++}
++
++inline void StoreBE(u8* p, u64 v) {
++    v = __builtin_bswap64(v);
++    std::memcpy(p, &v, sizeof(v));
++}
++
++/// True when every block of an ETC1A4 texture has an alpha an EAC block holds exactly.
++inline bool TextureAlphaIsExact(std::span<const u8> source) {
++    for (std::size_t at = 0; at + 16 <= source.size(); at += 16) {
++        if (!AlphaIsExact(LoadLE(source.data() + at))) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/// Converts whole 8x8 tiles (width x height texels, tiles in memory order) to the block rows of
++/// an image upload, bottom row of tiles first as MortonCopy does. Returns how many blocks are not
++/// exact.
++template <bool has_alpha>
++inline u32 ConvertTiles(u32 width, u32 height, std::span<const u8> source, std::span<u8> dest) {
++    constexpr std::size_t block_size = has_alpha ? 16 : 8;
++    const std::size_t row_size = width / 4 * block_size;
++    const u32 tiles_x = width / 8;
++    const u32 tiles_y = height / 8;
++    if (source.size() < tiles_x * tiles_y * 4 * block_size ||
++        dest.size() < tiles_x * tiles_y * 4 * block_size) {
++        return 0;
++    }
++    u32 inexact = 0;
++    const u8* src = source.data();
++    for (u32 ty = 0; ty < tiles_y; ty++) {
++        // The tile's upper half in the image holds its second pair of blocks.
++        u8* const upper = dest.data() + (tiles_y - 1 - ty) * 2 * row_size;
++        u8* const lower = upper + row_size;
++        for (u32 tx = 0; tx < tiles_x; tx++) {
++            for (u32 i = 0; i < 4; i++) {
++                u8* dst = (i < 2 ? lower : upper) + (tx * 2 + (i & 1)) * block_size;
++                if constexpr (has_alpha) {
++                    StoreBE(dst, EncodeAlphaBlock(LoadLE(src)));
++                    src += 8;
++                    dst += 8;
++                }
++                StoreBE(dst, FlipColorBlock(LoadLE(src), inexact));
++                src += 8;
++            }
++        }
++    }
++    return inexact;
++}
++
++} // namespace VideoCore::A36Etc2
+--- a/src/video_core/rasterizer_cache/rasterizer_cache.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
+@@ -17,6 +17,7 @@
+ #include "core/memory.h"
+ #include "video_core/renderer_vulkan/vk_gammaos_stats.h"
+ #include "video_core/custom_textures/custom_tex_manager.h"
++#include "video_core/rasterizer_cache/a36_etc2.h"
+ #include "video_core/pica/regs_external.h"
+ #include "video_core/pica/regs_internal.h"
+ #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
+@@ -916,7 +917,59 @@
+ }
+ 
+ template <class T>
++bool RasterizerCache<T>::WantsEtc2Blocks(const SurfaceParams& params,
++                                         const SurfaceFlagBits& initial_flags) {
++    if constexpr (requires { runtime.Etc2Mode(); }) {
++        const int mode = runtime.Etc2Mode();
++        const bool has_alpha = params.pixel_format == PixelFormat::ETC1A4;
++        if (mode == 0 || (params.pixel_format != PixelFormat::ETC1 && !(has_alpha && mode == 1))) {
++            return false;
++        }
++        // Whole tiles on every level of a plain 2D texture at the 3DS's own size; nothing that
++        // looks at or replaces the decoded texels.
++        const u32 min_width = params.width >> (params.levels - 1);
++        const u32 min_height = params.height >> (params.levels - 1);
++        if (!params.is_tiled || params.texture_type != TextureType::Texture2D ||
++            params.res_scale != 1 || params.sample_count > 1 || params.stride != params.width ||
++            min_width == 0 || min_height == 0 || min_width % 8 != 0 || min_height % 8 != 0 ||
++            True(initial_flags & SurfaceFlagBits::ShadowSource) || use_custom_textures ||
++            dump_textures || filter != Settings::TextureFilter::NoFilter) {
++            return false;
++        }
++        if (has_alpha) {
++            // Only textures whose alpha the blocks hold exactly.
++            MemoryRef source = memory.GetPhysicalRef(params.addr);
++            if (!source) {
++                return false;
++            }
++            return A36Etc2::TextureAlphaIsExact(source.GetWriteBytes(params.size));
++        }
++        return true;
++    } else {
++        return false;
++    }
++}
++
++template <class T>
++void RasterizerCache<T>::EnsureDecoded(SurfaceId surface_id) {
++    if constexpr (requires { runtime.Etc2Mode(); }) {
++        Surface& surface = slot_surfaces[surface_id];
++        if (False(surface.flags & SurfaceFlagBits::Etc2Blocks)) {
++            return;
++        }
++        RemoveFramebuffers(surface_id);
++        fb_memo.epoch = ~0ull;
++        ++cache_epoch;
++        surface.DropEtc2Blocks();
++        surface.flags &= ~SurfaceFlagBits::Etc2Blocks;
++        surface.MarkInvalid(surface.GetInterval());
++        ValidateSurface(surface_id, surface.addr, surface.size);
++    }
++}
++
++template <class T>
+ void RasterizerCache<T>::EnsureStorage(SurfaceId surface_id) {
++    EnsureDecoded(surface_id);
+     if (slot_surfaces[surface_id].EnsureStorage()) {
+         RemoveFramebuffers(surface_id);
+         fb_memo.epoch = ~0ull;
+@@ -963,6 +1016,7 @@
+         }
+         const auto [src_surface_id, rect] =
+             GetSurfaceSubRect(params, ScaleMatch::Ignore, true, initial_flags);
++        EnsureDecoded(src_surface_id); // blitted from
+ 
+         // CreateSurface can grow slot_surfaces, so take Surface& after it returns
+         params.res_scale = slot_surfaces[src_surface_id].res_scale;
+@@ -1019,6 +1073,7 @@
+             if (!face_id) {
+                 info.physical_address = addresses[i];
+                 face_id = GetTextureSurface(info, config.levels - 1);
++                EnsureDecoded(face_id); // copied into the cube's RGBA8 image
+                 Surface& surface = slot_surfaces[face_id];
+                 ASSERT_MSG(
+                     surface.levels >= config.levels,
+@@ -1441,7 +1496,12 @@
+         const SurfaceParams params = surface.FromInterval(interval);
+         const SurfaceId copy_surface_id =
+             FindMatch<MatchFlags::Copy>(params, ScaleMatch::Ignore, interval);
+-        if (copy_surface_id && copy_surface_id != surface_id) {
++        // andr36oid: a surface of ETC2 blocks copies only to and from another one.
++        const bool can_copy =
++            copy_surface_id &&
++            (slot_surfaces[copy_surface_id].flags & SurfaceFlagBits::Etc2Blocks) ==
++                (surface.flags & SurfaceFlagBits::Etc2Blocks);
++        if (can_copy && copy_surface_id != surface_id) {
+             Surface& copy_surface = slot_surfaces[copy_surface_id];
+             const SurfaceInterval copy_interval = copy_surface.GetCopyableInterval(params);
+             CopySurface(copy_surface, surface, copy_interval);
+@@ -1451,7 +1511,10 @@
+ 
+         // Try to find surface in cache with different format
+         // that can can be reinterpreted to the requested format.
+-        if (ValidateByReinterpretation(surface_id, surface, params, interval)) {
++        // (Not when a memory fill could not be copied into ETC2 blocks: that reaches the memory
++        // below and loads from there.)
++        const bool from_memory = copy_surface_id && !can_copy;
++        if (!from_memory && ValidateByReinterpretation(surface_id, surface, params, interval)) {
+             notify_validated(interval);
+             continue;
+         }
+@@ -1479,6 +1542,38 @@
+     const SurfaceParams load_info = surface.FromInterval(interval);
+     ASSERT(load_info.addr >= surface.addr && load_info.end <= surface.end);
+ 
++    if (True(surface.flags & SurfaceFlagBits::Etc2Blocks)) {
++        const bool has_alpha = surface.pixel_format == PixelFormat::ETC1A4;
++        MemoryRef source_ref = memory.GetPhysicalRef(load_info.addr);
++        if (!source_ref) [[unlikely]] {
++            return;
++        }
++        const auto source = source_ref.GetWriteBytes(load_info.end - load_info.addr);
++        const u32 texels = load_info.width * load_info.height;
++        const auto blocks = runtime.FindStaging(has_alpha ? texels : texels / 2, true);
++        const u32 inexact =
++            has_alpha ? A36Etc2::ConvertTiles<true>(load_info.width, load_info.height, source,
++                                                    blocks.mapped)
++                      : A36Etc2::ConvertTiles<false>(load_info.width, load_info.height, source,
++                                                     blocks.mapped);
++        static u64 uploads = 0, all_blocks = 0, inexact_blocks = 0, alpha_uploads = 0;
++        all_blocks += texels / 16;
++        inexact_blocks += inexact;
++        alpha_uploads += has_alpha;
++        if (++uploads % 128 == 0) {
++            LOG_WARNING(Render_Vulkan, "A36ETC2 uploads {} (with alpha {}), blocks {}, not exact {}",
++                        uploads, alpha_uploads, all_blocks, inexact_blocks);
++        }
++        const BufferTextureCopy block_upload = {
++            .buffer_offset = blocks.offset,
++            .buffer_size = blocks.size,
++            .texture_rect = surface.GetSubRect(load_info),
++            .texture_level = surface.LevelOf(load_info.addr),
++        };
++        surface.Upload(block_upload, blocks);
++        return;
++    }
++
+     const auto staging = runtime.FindStaging(
+         load_info.width * load_info.height * surface.GetInternalBytesPerPixel(), true);
+ 
+@@ -1983,7 +2078,11 @@
+ 
+ template <class T>
+ SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
+-                                            const SurfaceFlagBits& initial_flags) {
++                                            const SurfaceFlagBits& wanted_flags) {
++    SurfaceFlagBits initial_flags = wanted_flags;
++    if (WantsEtc2Blocks(params, wanted_flags)) {
++        initial_flags |= SurfaceFlagBits::Etc2Blocks;
++    }
+     const SurfaceId surface_id = [&] {
+         const u64 resource_free_tick = runtime.GetResourceFreeTick();
+         // Try to find a matching texture in the deletion queue
+@@ -1994,6 +2093,9 @@
+                 (resource_free_tick > pair.second)
+                 // The surface parameters match the incoming texture
+                 && (slot_surfaces[pair.first] == params)
++                // andr36oid: it holds ETC2 blocks exactly when the new one should
++                && (slot_surfaces[pair.first].flags & SurfaceFlagBits::Etc2Blocks) ==
++                       (initial_flags & SurfaceFlagBits::Etc2Blocks)
+                 // Its resolution scale is equal or less than the incoming texture
+                 && (slot_surfaces[pair.first].res_scale <= params.res_scale)
+                 // Its sample count is equal or less than the incoming texture
+--- a/src/video_core/rasterizer_cache/rasterizer_cache_base.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+@@ -149,6 +149,13 @@
+     /// Copy one surface's region to another
+     void CopySurface(Surface& src_surface, Surface& dst_surface, SurfaceInterval copy_interval);
+ 
++    /// andr36oid debug.a36.etc2: whether a new surface's image should hold ETC2 blocks.
++    bool WantsEtc2Blocks(const SurfaceParams& params, const SurfaceFlagBits& initial_flags);
++
++    /// andr36oid debug.a36.etc2: gives a surface of ETC2 blocks an RGBA8 image, for the uses
++    /// that cannot take blocks. References to surfaces stay good.
++    void EnsureDecoded(SurfaceId surface_id);
++
+     /// Load a texture from 3DS memory to OpenGL and cache it (if not already cached)
+     SurfaceId GetSurface(const SurfaceParams& params, ScaleMatch match_res_scale,
+                          bool load_if_create, const SurfaceFlagBits& create_initial_flags = {});
+--- a/src/video_core/rasterizer_cache/surface_base.h
++++ b/src/video_core/rasterizer_cache/surface_base.h
+@@ -21,6 +21,7 @@
+     Custom = 1 << 3,       ///< Surface texture has been replaced with a custom texture.
+     ShadowSource = 1 << 4, ///< Surface is used as a shadow source.
+     RenderTarget = 1 << 5, ///< Surface was a render target.
++    Etc2Blocks = 1 << 6,   ///< andr36oid debug.a36.etc2: the image holds ETC2 blocks.
+ };
+ DECLARE_ENUM_FLAG_OPERATORS(SurfaceFlagBits);
+ 
+--- a/src/video_core/rasterizer_interface.h
++++ b/src/video_core/rasterizer_interface.h
+@@ -42,6 +42,16 @@
+     /// Draw the current batch of triangles
+     virtual void DrawTriangles() = 0;
+ 
++    /// andr36oid frame skipping: drops the queued triangles, and tells the right eye detection of
++    /// a draw or a display transfer that is left out.
++    virtual void DiscardTriangles() {}
++    virtual void NoteDrawLeftOut() {}
++    virtual void NoteTransferLeftOut(const Pica::DisplayTransferConfig&) {}
++    /// True once when the last transfer showed a picture whose draws were left out by mistake.
++    virtual bool TakeLeftEyeLost() {
++        return false;
++    }
++
+     /// Notify rasterizer that all caches should be flushed to 3DS memory
+     virtual void FlushAll() = 0;
+ 
+--- a/src/video_core/renderer_base.cpp
++++ b/src/video_core/renderer_base.cpp
+@@ -45,7 +45,7 @@
+     }
+ }
+ 
+-void RendererBase::EndFrame() {
++void RendererBase::EndFrame(bool picture) {
+     current_frame++;
+ 
+     system.perf_stats->EndSystemFrame();
+@@ -56,7 +56,7 @@
+     // Below 60 FPS a guest frame spans several VBlanks, and its GPU work may still run while the
+     // next one is emulated.
+     const u64 game_frames = system.perf_stats->GetGameFrameCount();
+-    if (game_frames != limited_game_frames) {
++    if (picture && game_frames != limited_game_frames) {
+         limited_game_frames = game_frames;
+         if (Settings::values.use_limit_frames_ahead_of_gpu.GetValue()) {
+             LimitFramesAheadOfGpu();
+--- a/src/video_core/renderer_base.h
++++ b/src/video_core/renderer_base.h
+@@ -76,7 +76,9 @@
+     void UpdateCurrentFramebufferLayout(bool is_portrait_mode = {});
+ 
+     /// Ends the current frame
+-    void EndFrame();
++    /// andr36oid: picture is false for a refresh that shows nothing new (frame skipping). It does
++    /// not wait for the GPU: the last drawn picture may still be on its way.
++    void EndFrame(bool picture = true);
+ 
+     f32 GetCurrentFPS() const {
+         return current_fps;
+@@ -109,6 +111,10 @@
+     void RequestScreenshot(void* data, std::function<void(bool)> callback,
+                            const Layout::FramebufferLayout& layout);
+ 
++    /// andr36oid frame skipping: what SwapBuffers does with the next refresh.
++    bool hold_picture = false;  ///< leaves the last picture on the screen
++    u32 show_top_instead = 0;   ///< takes the top screen from this framebuffer
++
+ protected:
+     /// Waits until the GPU is at most one game frame behind the emulation.
+     /// Called on VBlanks where the guest application submits a frame.
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -185,7 +185,11 @@
+     const auto& regs_lcd = pica.regs_lcd;
+     for (u32 i = 0; i < 3; i++) {
+         const u32 fb_id = i == 2 ? 1 : 0;
+-        const auto& framebuffer = framebuffer_config[fb_id];
++        auto framebuffer = framebuffer_config[fb_id];
++        if (fb_id == 0 && show_top_instead != 0) { // frame skipping: the last one that was drawn
++            framebuffer.address_left1 = framebuffer.address_left2 = show_top_instead;
++            framebuffer.address_right1 = framebuffer.address_right2 = show_top_instead;
++        }
+         auto& texture = screen_infos[i].texture;
+ 
+         const auto color_fill = fb_id == 0 ? regs_lcd.color_fill_top : regs_lcd.color_fill_bottom;
+@@ -1637,6 +1641,10 @@
+ } // namespace
+ #endif
+ 
++} // namespace Vulkan
++extern "C" __attribute__((visibility("default"), used)) std::atomic<unsigned> a36_vblank_total;
++std::atomic<unsigned> a36_vblank_total{0};
++namespace Vulkan {
+ void RendererVulkan::SwapBuffers() {
+     if (Settings::values.deadline_frame_pacing) {
+         system.frame_limiter.PaceBeforePresent(system.CoreTiming().GetGlobalTimeUs());
+@@ -1687,6 +1695,9 @@
+                            props.limits.timestampComputeAndGraphics);
+         }
+     }
++    a36_vblank_total.fetch_add(1, std::memory_order_relaxed);
++    Common::A36::g_vblanks.fetch_add(1, std::memory_order_relaxed);
++    Common::A36::g_vblanks_perf.fetch_add(1, std::memory_order_relaxed);
+     GammaGpu::FrameBoundary();
+     renderpass_cache.EndRendering();
+     GammaDump::FrameBoundary(scheduler, instance.GetDevice(), instance.IsOcclusionPrecise(),
+@@ -1729,6 +1740,14 @@
+         held_incomplete = hold_present ? held_incomplete + 1 : 0;
+         if (hold_present) GammaStats::Add(GammaStats::HeldIncompleteFrames);
+     }
++    if (hold_picture) {
++        // andr36oid frame skipping: this refresh would show a frame that was left out. Nothing is
++        // drawn or submitted, what was recorded goes out with the next picture.
++        system.perf_stats->EndSwap();
++        rasterizer.TickFrame(false);
++        EndFrame(false);
++        return;
++    }
+     const Layout::FramebufferLayout& layout = render_window.GetFramebufferLayout();
+ #ifdef ANDROID
+     const auto trace_tpre = std::chrono::steady_clock::now();
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+@@ -275,6 +275,9 @@
+ 
+     Common::Rectangle<u32> scissor;
+     Common::Rectangle<s32> viewport;
++    // andr36oid debug.a36.vdepth: the viewport's depth range.
++    float depth_min = 0.f;
++    float depth_max = 1.f;
+ 
+     bool operator==(const DynamicPipelineInfo& other) const noexcept {
+         return std::memcmp(this, &other, sizeof(DynamicPipelineInfo)) == 0;
+--- a/src/video_core/renderer_vulkan/vk_instance.h
++++ b/src/video_core/renderer_vulkan/vk_instance.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include "common/a36_wait.h"
+ #include "common/settings.h"
+ 
+ #include <span>
+@@ -295,6 +296,33 @@
+                features.depthClamp;
+     }
+ 
++    /// andr36oid debug.a36.etc2 (see TextureRuntime::Etc2Mode), 0 when the GPU lacks the formats.
++    int A36Etc2Mode() const {
++        static const int mode = [this] {
++            const int wanted = Common::A36::Switch("etc2", 0);
++            constexpr auto needed = vk::FormatFeatureFlagBits::eSampledImage |
++                                    vk::FormatFeatureFlagBits::eSampledImageFilterLinear |
++                                    vk::FormatFeatureFlagBits::eTransferSrc |
++                                    vk::FormatFeatureFlagBits::eTransferDst;
++            for (const auto format :
++                 {vk::Format::eEtc2R8G8B8UnormBlock, vk::Format::eEtc2R8G8B8A8UnormBlock}) {
++                const auto props = physical_device.getFormatProperties(format);
++                if ((props.optimalTilingFeatures & needed) != needed) {
++                    return 0;
++                }
++            }
++            return wanted;
++        }();
++        return mode;
++    }
++
++    /// andr36oid debug.a36.vdepth: depth from the rasterizer without the features UseVertexDepth
++    /// needs (see Pica::Shader::A36DepthMode). Off where GammaOS's own path runs.
++    bool UseA36VertexDepth() const {
++        static const bool on = Common::A36::Switch("vdepth", 1) != 0;
++        return on && !UseVertexDepth();
++    }
++
+     /// Returns true if triangle fan is an accepted primitive topology
+     bool IsTriangleFanSupported() const {
+         return triangle_fan_supported;
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -157,7 +157,7 @@
+         .has_blend_minmax_factor = false,
+         .has_minus_one_to_one_range = false,
+         .has_logic_op = !instance.NeedsLogicOpEmulation(),
+-        .vertex_depth = instance.UseVertexDepth(),
++        .vertex_depth = instance.UseVertexDepth() || instance.UseA36VertexDepth(),
+         .vd_keep_fs_depth = Settings::values.gammaos_vd_keep_fs_depth,
+         .hw_scissor = Settings::values.gammaos_hw_scissor,
+         .vk_disable_spirv_optimizer = Settings::values.disable_spirv_optimizer.GetValue(),
+@@ -173,7 +173,11 @@
+         .is_vulkan = true,
+         .a36_fs = static_cast<u8>(
+             (Settings::values.a36_implicit_lod.load() ? Pica::Shader::A36FsImplicitLod : 0) |
+-            (Settings::values.a36_spirv_fix.load() ? Pica::Shader::A36FsValidSpirv : 0)),
++            (Settings::values.a36_spirv_fix.load() ? Pica::Shader::A36FsValidSpirv : 0) |
++            (instance.UseA36VertexDepth() ? Pica::Shader::A36FsVertexDepth : 0) |
++            (Common::A36::Switch("tex_direct", 0) == 1 ? Pica::Shader::A36FsTexDirect : 0) |
++            (Common::A36::Switch("fs_lean", 0) == 1 ? Pica::Shader::A36FsLean : 0) |
++            (Common::A36::Switch("fs_noround", 0) == 1 ? Pica::Shader::A36FsNoRound : 0)),
+     };
+     LOG_INFO(Render_Vulkan, "A36FS fs_mediump {} a36_fs {} vertex_depth {} hw_scissor {}",
+              profile.fs_mediump, profile.a36_fs, profile.vertex_depth, profile.hw_scissor);
+@@ -646,14 +650,16 @@
+                 vk::ArrayProxy<const vk::VertexInputAttributeDescription2EXT>{
+                     extras->vi_attribute_count, extras->vi_attributes.data()});
+         }
+-        if (dynamic.viewport != current_dynamic.viewport || is_dirty) {
++        if (dynamic.viewport != current_dynamic.viewport ||
++            dynamic.depth_min != current_dynamic.depth_min ||
++            dynamic.depth_max != current_dynamic.depth_max || is_dirty) {
+             const vk::Viewport vk_viewport = {
+                 .x = static_cast<f32>(dynamic.viewport.left),
+                 .y = static_cast<f32>(dynamic.viewport.top),
+                 .width = static_cast<f32>(dynamic.viewport.GetWidth()),
+                 .height = static_cast<f32>(dynamic.viewport.GetHeight()),
+-                .minDepth = 0.f,
+-                .maxDepth = 1.f,
++                .minDepth = dynamic.depth_min,
++                .maxDepth = dynamic.depth_max,
+             };
+             cmdbuf.setViewport(0, vk_viewport);
+         }
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -171,6 +171,7 @@
+     ApplyHybridProp();
+     (void)HybridDebugBits(); // latch the debug switches at startup
+     vertex_depth_enabled = instance.UseVertexDepth();
++    a36_vertex_depth = instance.UseA36VertexDepth();
+     // GammaOS: entries 96 to 127 of the PICA uniform table read as 1.0 (shader_uniforms.h);
+     // the cache below is updated by dirty range, so they are set once here.
+     for (std::size_t j = 96; j < vs_pica_cache.f.size(); j++) {
+@@ -250,7 +251,7 @@
+ 
+ RasterizerVulkan::~RasterizerVulkan() = default;
+ 
+-void RasterizerVulkan::TickFrame() {
++void RasterizerVulkan::TickFrame(bool picture) {
+     fallback_vertices_this_frame = 0;
+     ++frame_index;
+     if (budget_held_since.size() > 4096) {
+@@ -269,7 +270,7 @@
+     }();
+     if (wait_mode == 1 || res_cache.TickFrameNeedsIdleWorker()) {
+         scheduler.WaitWorker();
+-    } else if (wait_mode == 0) {
++    } else if (wait_mode == 0 && picture) {
+         scheduler.DispatchWork();
+         const u64 mark = scheduler.DispatchedChunks();
+         scheduler.WaitWorkerUpTo(previous_frame_mark);
+@@ -774,6 +775,13 @@
+         return false;
+     }
+ 
++    // andr36oid debug.a36.kick=N: keep the GPU busy while this thread records (RenderManager).
++    // Here nothing of the draw is set up yet.
++    static const u32 kick = static_cast<u32>(Common::A36::Switch("kick", 0));
++    if (kick != 0) {
++        renderpass_cache.KickIfIdle(kick);
++    }
++
+     // Vertex data setup might involve scheduler flushes so perform it
+     // early to avoid invalidating our state in the middle of the draw.
+     vertex_info = AnalyzeVertexArray(is_indexed, instance.GetMinVertexStrideAlignment());
+@@ -1159,29 +1167,36 @@
+     }
+ }
+ 
+-bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
+-    if (!accelerate && !vertex_batch.empty()) {
+-        // The software vertices are allocated inside the render pass: wrap before it.
+-        ReserveVertexStream(static_cast<u32>(vertex_batch.size() * sizeof(HardwareVertex)) +
+-                            sizeof(HardwareVertex));
++/// andr36oid debug.a36.vdepth: every 4096 draws, how many took each depth path, and the last
++/// depth range that had to stay in the fragment shader (A36VDEPTH, for the test log).
++static void A36CountDepth(const Pica::RegsInternal& regs, Pica::Shader::A36Depth mode, float near,
++                          float scale) {
++    static std::array<u32, 3> counts{};
++    static u32 w_buffer = 0, total = 0;
++    static float odd_near = 0.f, odd_scale = 0.f;
++    ++counts[static_cast<u32>(mode)];
++    if (mode == Pica::Shader::A36Depth::Fragment) {
++        if (regs.rasterizer.depthmap_enable ==
++            Pica::RasterizerRegs::DepthBuffering::WBuffering) {
++            ++w_buffer;
++        } else {
++            odd_near = near;
++            odd_scale = scale;
++        }
+     }
+-    // Address AND size: games reuse the right eye target's memory as scratch for small
+-    // passes (Metroid: 64x128 bloom passes that feed the left eye too).
+-    const auto& sfb = regs.framebuffer.framebuffer;
+-    // The height register holds the height minus one.
+-    const u32 fb_w = sfb.width.Value(), fb_h = sfb.height.Value() + 1;
+-    if (stereo_right_rt != 0 && sfb.GetColorBufferPhysicalAddress() == stereo_right_rt &&
+-        ((fb_w == stereo_right_w && fb_h == stereo_right_h) ||
+-         (fb_w == stereo_right_h && fb_h == stereo_right_w))) {
+-        GammaStats::Add(GammaStats::CmdListsBlocked); // counted as skipped right eye work
+-        vertex_batch.clear();
+-        return true;
++    if (++total == 4096) {
++        if (Settings::values.a36_perflog.load(std::memory_order_relaxed))
++            LOG_WARNING(Render_Vulkan,
++                    "A36VDEPTH draws: viewport {} vertex {} fragment {} (w-buffer {}; last other "
++                    "offset {} scale {})",
++                    counts[1], counts[2], counts[0], w_buffer, odd_near, odd_scale);
++        counts = {};
++        w_buffer = total = 0;
+     }
+-    // Games render every screen into one target: Super Mario 3D Land draws the bottom screen into
+-    // the lower 320 rows of the eyes' 240x400 target, now and then between the left and the right
+-    // eye, and transfers it out from there. Only a draw with a viewport of the left-eye pass can be
+-    // the right eye; any other is another screen's and is drawn (skipped, the bottom screen showed
+-    // the bare clear colour for a frame, a blue flash, every time the skip relearned).
++}
++
++// The right eye detection's look at a draw: true when it leaves the draw out.
++bool RasterizerVulkan::SkipRightEyeDraw() {
+     const auto& rr = regs.rasterizer;
+     const u64 vp_key = (u64(rr.viewport_size_x.Value()) << 40) ^ (u64(rr.viewport_size_y.Value()) << 16) ^
+                        (u64(rr.viewport_corner.x.Value()) << 10) ^ u64(rr.viewport_corner.y.Value());
+@@ -1201,14 +1216,14 @@
+             // Another screen's pass in the eye target: draw it (its transfer ends the prediction).
+         } else if (eye_phase == EyePhase::AfterLeft && rt == eye_rt) {
+             eye_draws_after_left = true;
+-            if (eye_learned && RightEyeSkipAllowed()) {
++            if (eye_learned && eye_rest == 0 && RightEyeSkipAllowed()) {
+                 eye_phase = EyePhase::Skipping;
+             }
+         }
+         if (eye_phase == EyePhase::Skipping) {
+             if (rt == eye_rt) {
+-                GammaStats::Add(GammaStats::CmdListsBlocked);   // counted as skipped work
+-                return true;
++                eye_dropped |= eye_viewport;
++                return eye_viewport; // another screen's pass is drawn
+             }
+             // A draw into another target while skipping: not a plain right-eye
+             // batch. Stop skipping (the transfer check relearns).
+@@ -1217,6 +1232,45 @@
+             LOG_WARNING(Render_Vulkan, "right-eye skip: draw into {:08X} while skipping", rt);
+         }
+     }
++    return false;
++}
++
++void RasterizerVulkan::NoteDrawLeftOut() {
++    SkipRightEyeDraw();
++}
++
++void RasterizerVulkan::NoteTransferLeftOut(const Pica::DisplayTransferConfig& config) {
++    NoteScreenSources(config);
++    OnDisplayTransferEye(config);
++}
++
++bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
++    if (!accelerate && !vertex_batch.empty()) {
++        // The software vertices are allocated inside the render pass: wrap before it.
++        ReserveVertexStream(static_cast<u32>(vertex_batch.size() * sizeof(HardwareVertex)) +
++                            sizeof(HardwareVertex));
++    }
++    // Address AND size: games reuse the right eye target's memory as scratch for small
++    // passes (Metroid: 64x128 bloom passes that feed the left eye too).
++    const auto& sfb = regs.framebuffer.framebuffer;
++    // The height register holds the height minus one.
++    const u32 fb_w = sfb.width.Value(), fb_h = sfb.height.Value() + 1;
++    if (stereo_right_rt != 0 && sfb.GetColorBufferPhysicalAddress() == stereo_right_rt &&
++        ((fb_w == stereo_right_w && fb_h == stereo_right_h) ||
++         (fb_w == stereo_right_h && fb_h == stereo_right_w))) {
++        GammaStats::Add(GammaStats::CmdListsBlocked); // counted as skipped right eye work
++        vertex_batch.clear();
++        return true;
++    }
++    // Games render every screen into one target: Super Mario 3D Land draws the bottom screen into
++    // the lower 320 rows of the eyes' 240x400 target, now and then between the left and the right
++    // eye, and transfers it out from there. Only a draw with a viewport of the left-eye pass can be
++    // the right eye; any other is another screen's and is drawn (skipped, the bottom screen showed
++    // the bare clear colour for a frame, a blue flash, every time the skip relearned).
++    if (SkipRightEyeDraw()) {
++        GammaStats::Add(GammaStats::CmdListsBlocked);   // counted as skipped work
++        return true;
++    }
+     GammaStats::Add(GammaStats::Draws);
+     {
+         const auto& r = regs;
+@@ -1264,11 +1318,35 @@
+     const bool write_depth_fb = pipeline_info.IsDepthWriteEnabled();
+     const bool using_color_fb =
+         regs.framebuffer.framebuffer.GetColorBufferPhysicalAddress() != 0 && write_color_fb;
+-    const bool using_depth_fb =
++    bool using_depth_fb =
+         !shadow_rendering && regs.framebuffer.framebuffer.GetDepthBufferPhysicalAddress() != 0 &&
+         (write_depth_fb || regs.framebuffer.output_merger.depth_test_enable != 0 ||
+          (has_stencil && pipeline_info.state.depth_stencil.stencil_test_enable));
+ 
++    // andr36oid debug.a36.keep_depth: a draw without depth test, depth write and stencil test
++    // (a HUD quad) uses a framebuffer of the colour image alone, which ends the pass, stores and
++    // reloads both images, and the next 3D draw does it again. While the pass of a draw with
++    // the same target and viewport is open, keep its depth image bound instead: the pipeline
++    // neither tests nor writes it, so the pixels are the same.
++    static const bool keep_depth = Common::A36::Switch("keep_depth", 0) == 1;
++    const auto& kd_fb = regs.framebuffer.framebuffer;
++    std::array<u32, 6> kd_target{};
++    std::array<s32, 4> kd_viewport{};
++    if (keep_depth) {
++        const auto vr = regs.rasterizer.GetViewportRect();
++        kd_target = {kd_fb.GetColorBufferPhysicalAddress(), kd_fb.GetDepthBufferPhysicalAddress(),
++                     static_cast<u32>(kd_fb.color_format.Value()),
++                     static_cast<u32>(kd_fb.depth_format.Value()), kd_fb.GetWidth(),
++                     kd_fb.GetHeight()};
++        kd_viewport = {vr.left, vr.top, vr.right, vr.bottom};
++        if (!using_depth_fb && using_color_fb && !shadow_rendering && kd_target[1] != 0 &&
++            kept_depth.framebuffer &&
++            kept_depth.framebuffer == renderpass_cache.OpenFramebuffer() &&
++            kept_depth.target == kd_target && kept_depth.viewport == kd_viewport) {
++            using_depth_fb = true;
++        }
++    }
++
+     SlowStep t_fb{"DrawAfterFramebuffer"};
+     const auto fb_helper = res_cache.GetFramebufferSurfaces(using_color_fb, using_depth_fb);
+     const Framebuffer* framebuffer = fb_helper.Framebuffer();
+@@ -1325,6 +1403,13 @@
+ 
+     // Begin rendering
+     renderpass_cache.BeginRendering(framebuffer, draw_rect);
++    if (keep_depth) {
++        kept_depth.framebuffer = using_color_fb && using_depth_fb && !shadow_rendering
++                                     ? renderpass_cache.OpenFramebuffer()
++                                     : vk::Framebuffer{};
++        kept_depth.target = kd_target;
++        kept_depth.viewport = kd_viewport;
++    }
+     gamma_dump_query = -1;
+     if (GammaDump::d.active) {
+         const auto tex = regs.texturing.main_config;
+@@ -1374,6 +1459,16 @@
+         viewport.x + viewport.width,
+         viewport.y + viewport.height,
+     };
++    if (instance.UseA36VertexDepth()) {
++        using Pica::Shader::A36Depth;
++        const A36Depth mode = Pica::Shader::A36DepthMode(regs);
++        const bool ranged = mode == A36Depth::Viewport;
++        const float near = Pica::f24::FromRaw(regs.rasterizer.viewport_depth_near_plane).ToFloat32();
++        const float scale = Pica::f24::FromRaw(regs.rasterizer.viewport_depth_range).ToFloat32();
++        pipeline_info.dynamic_info.depth_min = ranged ? near : 0.f;
++        pipeline_info.dynamic_info.depth_max = ranged ? near - scale : 1.f;
++        A36CountDepth(regs, mode, near, scale);
++    }
+     pipeline_info.dynamic_info.scissor = draw_rect;
+     // GammaOS measurement (persist.gammaos.azahar_nano.scissor_test=1, picture WRONG): clip
+     // every draw to one pixel, leaving the vertex and per-draw GPU cost of the frame.
+@@ -1781,6 +1876,11 @@
+ 
+ void RasterizerVulkan::ResetForLoad() {
+     VideoCore::AsyncGpuDrain();
++    eye_phase = EyePhase::Idle;
++    eye_learned = eye_draws_after_left = eye_dropped = left_eye_lost = false;
++    eye_pairs.clear();
++    frame_viewports.clear();
++    stereo_right_rt = 0;
+     res_cache.ResetForLoad();
+ }
+ 
+@@ -1869,6 +1969,8 @@
+             stereo_right_size =
+                 stereo_right_w * stereo_right_h * Pica::BytesPerPixel(config.input_format);
+             GammaStats::Add(GammaStats::TransfersBlocked);
++            eye_phase = EyePhase::Idle;
++            eye_dropped = false;
+             return false; // the right eye image is never displayed
+         }
+         if (stereo_right_rt != 0 && t_in == stereo_right_rt && !to_left) {
+@@ -1884,12 +1986,44 @@
+     const auto& fb = pica.regs.framebuffer_config[0];
+     const s64 d1 = static_cast<s64>(fb.address_right1) - static_cast<s64>(fb.address_left1);
+     const s64 d2 = static_cast<s64>(fb.address_right2) - static_cast<s64>(fb.address_left2);
+-    if (fb.address_right1 == 0 || d1 == 0 || d1 != d2) {
++    const PAddr out = config.GetPhysicalOutputAddress();
++    const PAddr in = config.GetPhysicalInputAddress();
++    if (fb.address_right1 == 0 || d1 == 0) {
++        // 3D was just turned off: what was taken for a right eye may have been the next left one.
++        left_eye_lost |= std::exchange(eye_dropped, false) && config.output_height.Value() >= 400;
++        eye_pairs.clear();
+         eye_phase = EyePhase::Idle;
+         return true;
+     }
+-    const PAddr out = config.GetPhysicalOutputAddress();
+-    const PAddr in = config.GetPhysicalInputAddress();
++    // andr36oid: the offset is not always the same (A Link Between Worlds: three pairs, the third
++    // closer together). Then nothing was skipped while the third pair was shown, and its right eye
++    // was taken for a left one: the next left eye was left out, and the top screen showed what the
++    // target held before, the bottom screen's picture. So remember the pairs themselves.
++    const auto note_pair = [this](PAddr left, PAddr right) {
++        if (left == 0 || right == 0 || left == right ||
++            std::find(eye_pairs.begin(), eye_pairs.end(), std::pair{left, right}) != eye_pairs.end()) {
++            return;
++        }
++        std::erase_if(eye_pairs, [&](const auto& p) {
++            return p.first == left || p.second == right || p.first == right || p.second == left;
++        });
++        if (eye_pairs.size() >= 8) {
++            eye_pairs.erase(eye_pairs.begin());
++        }
++        eye_pairs.emplace_back(left, right);
++    };
++    note_pair(fb.address_left1, fb.address_right1);
++    note_pair(fb.address_left2, fb.address_right2);
++    PAddr partner = 0; // of a right eye's framebuffer: its left one
++    for (const auto& [left, right] : eye_pairs) {
++        if (right == out) {
++            partner = left;
++        }
++    }
++    const bool known_right = partner != 0;
++    if (partner == 0 && d1 == d2) {
++        partner = static_cast<PAddr>(static_cast<s64>(out) - d1);
++    }
+     // andr36oid: a top screen image may sit in a buffer padded to tile multiples: Mario Kart 7
+     // transfers 256x416 (its left/right framebuffers are 0x34000 bytes apart, 256x416 at 16
+     // bits) and the LCD reads 240x400 of it. With only 240x400 accepted here the skip never
+@@ -1899,8 +2033,19 @@
+     const u32 out_w = config.output_width.Value();
+     const u32 out_h = config.output_height.Value();
+     const bool is_top = out_w >= 240 && out_w <= 256 && out_h >= 400 && out_h <= 416;
+-    const bool pair_of_left = is_top && in == eye_rt &&
+-                              static_cast<s64>(out) == static_cast<s64>(eye_left_out) + d1;
++    const bool pair_of_left =
++        is_top && in == eye_rt && partner != 0 && partner == eye_left_out;
++    if (is_top) {
++        eye_rest -= eye_rest > 0;
++        // Whatever the reason: a left eye some of whose draws were left out is not shown.
++        if (std::exchange(eye_dropped, false) && !pair_of_left && !known_right) {
++            left_eye_lost = true;
++            if (++eye_breaks >= 3) {
++                eye_breaks = 0;
++                eye_rest = 600;
++            }
++        }
++    }
+     if (eye_phase == EyePhase::Skipping && !is_top) {
+         return true;   // the other screen's image (drawn, see Draw) inside a right eye: keep skipping
+     }
+@@ -1925,6 +2070,12 @@
+         eye_phase = EyePhase::Idle;
+         return true;
+     }
++    const bool known_left = std::any_of(eye_pairs.begin(), eye_pairs.end(),
++                                        [&](const auto& p) { return p.first == out; });
++    if (is_top && (known_right || (d1 != d2 && !known_left))) {
++        eye_phase = EyePhase::Idle; // a right eye without its left one, or nobody knows yet
++        return true;
++    }
+     if (is_top) {
+         eye_phase = EyePhase::AfterLeft;
+         eye_rt = in;
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -46,7 +46,8 @@
+                               u32 image_count);
+     ~RasterizerVulkan() override;
+ 
+-    void TickFrame();
++    /// picture: false for a refresh that shows nothing new (andr36oid frame skipping).
++    void TickFrame(bool picture = true);
+ 
+     /// GammaOS: draws left out (pipeline still compiling) since the last call; the frame they
+     /// belong to is missing those layers.
+@@ -66,6 +67,12 @@
+     void FlushRegion(PAddr addr, u32 size) override;
+     void InvalidateRegion(PAddr addr, u32 size) override;
+     void FlushAndInvalidateRegion(PAddr addr, u32 size) override;
++    void NoteDrawLeftOut() override;
++    void NoteTransferLeftOut(const Pica::DisplayTransferConfig& config) override;
++    bool TakeLeftEyeLost() override {
++        return std::exchange(left_eye_lost, false);
++    }
++    bool SkipRightEyeDraw();
+     bool TwinTargets(PAddr cur_color, PAddr cur_depth, PAddr next_color, PAddr next_depth,
+                      u32 color_size, u32 depth_size, std::span<const PAddr> textures,
+                      PAddr& canon_color, PAddr& canon_depth) override;
+@@ -179,6 +186,12 @@
+     // that transfer. Only with "disable right eye render" and 3D off, when the
+     // right-eye framebuffer is never displayed.
+     enum class EyePhase { Idle, AfterLeft, Skipping };
++    /// andr36oid debug.a36.keep_depth: the last draw that had colour and depth bound.
++    struct {
++        vk::Framebuffer framebuffer{};
++        std::array<u32, 6> target{}; ///< addresses, formats and size
++        std::array<s32, 4> viewport{};
++    } kept_depth;
+     EyePhase eye_phase = EyePhase::Idle;
+     bool hybrid_fallback = false;
+     bool hybrid_baked = false; ///< GammaOS: this fallback draw uses a precompiled baked shader
+@@ -196,6 +209,13 @@
+     std::vector<std::pair<PAddr, u64>> frame_viewports;
+     std::vector<u64> eye_viewports;
+     bool eye_learned = false;       // the pattern was seen in a previous frame
++    // andr36oid: left and right framebuffers that belong together, as the game set them. Games
++    // with three of each (A Link Between Worlds) keep them at different distances.
++    std::vector<std::pair<PAddr, PAddr>> eye_pairs;
++    bool left_eye_lost = false;     // draws left out as the right eye's were the left eye's
++    bool eye_dropped = false;       // draws were left out since the last top screen transfer
++    u32 eye_breaks = 0;             // how often that happened; three times: no skipping for a while
++    u32 eye_rest = 0;               // top screen transfers until it may skip again
+     PAddr stereo_right_rt = 0;      // GammaOS: right eye target of interleaved stereo games
+     PAddr last_left_src = 0;
+     u32 stereo_right_size = 0;      // dArkOS: its bytes, for the texture copies out of it
+--- a/src/video_core/renderer_vulkan/vk_render_manager.cpp
++++ b/src/video_core/renderer_vulkan/vk_render_manager.cpp
+@@ -283,9 +283,34 @@
+     // either way, so what is drawn stays the same.
+     static const u32 min_draws =
+         static_cast<u32>(Common::A36::Switch("flush_draws", static_cast<int>(MinDrawsToFlush)));
++    // debug.a36.kick_end=N: the same at the end of a pass, from N draws on, but only while the
++    // GPU has nothing to do (no pass is cut in two).
++    static const u32 kick_end = static_cast<u32>(Common::A36::Switch("kick_end", 0));
+     if (num_draws > min_draws && instance.ShouldFlush()) {
+         scheduler.Flush();
+         num_draws = 0;
++    } else if (kick_end != 0 && num_draws >= kick_end && GpuOutOfWork()) {
++        Common::A36::Add(Common::A36::CountKick);
++        num_draws = 0; // before the flush: its submit hook may end the pass again
++        scheduler.Flush();
++    }
++}
++
++bool RenderManager::GpuOutOfWork() const {
++    // Everything submitted so far (the current tick is what is being recorded) was signalled.
++    return scheduler.IsFree(scheduler.CurrentTick() - 1);
++}
++
++void RenderManager::KickIfIdle(u32 min_draws) {
++    if (num_draws < min_draws || !GpuOutOfWork()) {
++        return;
++    }
++    const u64 tick = scheduler.CurrentTick();
++    Common::A36::Add(pass.render_pass ? Common::A36::CountSplit : Common::A36::CountKick);
++    EndRendering();
++    if (scheduler.CurrentTick() == tick) { // EndRendering did not submit it by itself
++        num_draws = 0;
++        scheduler.Flush();
+     }
+ }
+ 
+--- a/src/video_core/renderer_vulkan/vk_render_manager.h
++++ b/src/video_core/renderer_vulkan/vk_render_manager.h
+@@ -69,9 +69,19 @@
+     /// Begins a new renderpass with the provided render state.
+     void BeginRendering(const RenderPass& new_pass);
+ 
++    /// andr36oid debug.a36.keep_depth: the framebuffer of the open pass, null without one.
++    vk::Framebuffer OpenFramebuffer() const noexcept {
++        return pass.render_pass ? pass.framebuffer : vk::Framebuffer{};
++    }
++
+     /// Exits from any currently active renderpass instance
+     void EndRendering();
+ 
++    /// andr36oid debug.a36.kick=N: with the GPU out of work, submits what is recorded so far when
++    /// that is at least N draws (ends the open pass; the next draw goes on in a new one that
++    /// loads its attachments). Call with nothing of a draw set up yet.
++    void KickIfIdle(u32 min_draws);
++
+     /// Returns the renderpass associated with the color-depth format pair
+     vk::RenderPass GetRenderpass(VideoCore::PixelFormat color, VideoCore::PixelFormat depth,
+                                  bool is_clear, u8 sample_count = 1);
+@@ -89,6 +99,7 @@
+ 
+ private:
+     void BeginRendering(const RenderPass& new_pass, const Framebuffer* framebuffer);
++    bool GpuOutOfWork() const;
+ 
+     /// Creates a renderpass configured appropriately and stores it in cached_renderpasses
+     vk::UniqueRenderPass CreateRenderPass(vk::Format color, vk::Format depth,
+--- a/src/video_core/renderer_vulkan/vk_scheduler.h
++++ b/src/video_core/renderer_vulkan/vk_scheduler.h
+@@ -10,6 +10,7 @@
+ #include <mutex>
+ #include <memory>
+ #include <utility>
++#include "common/a36_wait.h"
+ #include "common/alignment.h"
+ #include "common/common_funcs.h"
+ #include "common/polyfill_thread.h"
+@@ -61,6 +62,13 @@
+     /// Records the command to the current chunk.
+     template <typename T>
+     void Record(T&& command) {
++        // andr36oid debug.a36.chunk_cmds=N: hand the recorded commands to the worker every N of
++        // them instead of every 32 KB, so it records along with this thread instead of
++        // after it. Same place as the full chunk below: before the command is recorded.
++        if (chunk_cmds != 0 && ++chunk_count > chunk_cmds) {
++            chunk_count = 1;
++            DispatchWork();
++        }
+         if (chunk->Record(command)) {
+             return;
+         }
+@@ -224,6 +232,8 @@
+     std::condition_variable done_cv;
+     std::jthread worker_thread;
+     bool use_worker_thread;
++    const u32 chunk_cmds = static_cast<u32>(Common::A36::Switch("chunk_cmds", 0));
++    u32 chunk_count = 0; // commands in the open chunk
+ };
+ 
+ } // namespace Vulkan
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+@@ -717,6 +717,18 @@
+     if (profile.a36_fs & Pica::Shader::A36FsValidSpirv) {
+         s += "_vf";
+     }
++    if (profile.a36_fs & Pica::Shader::A36FsVertexDepth) {
++        s += "_az";
++    }
++    if (profile.a36_fs & Pica::Shader::A36FsTexDirect) {
++        s += "_td";
++    }
++    if (profile.a36_fs & Pica::Shader::A36FsLean) {
++        s += "_le";
++    }
++    if (profile.a36_fs & Pica::Shader::A36FsNoRound) {
++        s += "_nr";
++    }
+     return s;
+ }
+ 
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+@@ -3,6 +3,7 @@
+ // Refer to the LICENSE.txt file included.
+ 
+ #include <sys/system_properties.h>
++#include "common/a36_wait.h"
+ #include "video_core/renderer_vulkan/vk_texture_runtime.h"
+ #include "video_core/renderer_vulkan/vk_gammaos_stats.h"
+ #include "video_core/renderer_vulkan/vk_gammaos_gpu_timer.h"
+@@ -896,6 +897,18 @@
+         storage_capable = false;
+     }
+ 
++    const bool etc2 = True(flags & VideoCore::SurfaceFlagBits::Etc2Blocks);
++    if (etc2) {
++        // andr36oid debug.a36.etc2: sampled and copied only.
++        traits.native = pixel_format == VideoCore::PixelFormat::ETC1A4
++                            ? vk::Format::eEtc2R8G8B8A8UnormBlock
++                            : vk::Format::eEtc2R8G8B8UnormBlock;
++        traits.usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst |
++                       vk::ImageUsageFlagBits::eTransferSrc;
++        is_mutable = false;
++        storage_capable = false;
++    }
++
+     const vk::Format format = traits.native;
+ 
+     ASSERT_MSG(format != vk::Format::eUndefined && levels >= 1,
+@@ -915,7 +928,7 @@
+     auto usage = traits.usage;
+     const bool is_color =
+         (traits.aspect & vk::ImageAspectFlagBits::eColor) != vk::ImageAspectFlags{};
+-    if (is_color) {
++    if (is_color && !etc2) {
+         usage |= vk::ImageUsageFlagBits::eColorAttachment;
+     }
+     if (traits.native == vk::Format::eR8G8B8A8Unorm && traits.storage_support && storage_capable) {
+@@ -1508,6 +1521,34 @@
+     return copy_handle.image_views[ViewType::Sample];
+ }
+ 
++void Surface::DropEtc2Blocks() {
++    traits = instance.GetTraits(pixel_format);
++    Handle& old = handles[Type::Base];
++    if (!old) {
++        return;
++    }
++    const auto usage =
++        (traits.usage | vk::ImageUsageFlagBits::eColorAttachment) & ~vk::ImageUsageFlags{
++            vk::ImageUsageFlagBits::eStorage};
++    runtime.renderpass_cache.EndRendering();
++    runtime.renderpass_cache.FlushPendingClears();
++    Handle fresh(instance);
++    fresh.Create(old.width, old.height, old.levels, texture_type, traits.native,
++                 vk::SampleCountFlagBits::e1, usage, {}, traits.aspect, false, DebugName(false));
++    scheduler.Record([image = fresh.image, aspect = traits.aspect](vk::CommandBuffer cmdbuf) {
++        const std::array images = {image};
++        std::array<vk::ImageMemoryBarrier, 4> barriers;
++        MakeInitBarriers(aspect, images, barriers);
++        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
++                               vk::PipelineStageFlagBits::eTopOfPipe,
++                               vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr,
++                               static_cast<u32>(images.size()), barriers.data());
++    });
++    runtime.Retire(std::move(old));
++    handles[Type::Base] = std::move(fresh);
++    storage_capable = false;
++}
++
+ bool Surface::EnsureStorage() {
+     if (storage_capable) {
+         return false;
+@@ -1904,13 +1945,26 @@
+     const float lod_min = static_cast<float>(params.lod_min);
+     const float lod_max = static_cast<float>(params.lod_max);
+ 
++    // andr36oid debug.a36.no_aniso: no anisotropic filtering. The PICA has none, and the stock
++    // shaders' explicit level of detail samples get none; implicit level of detail ones
++    // (tex_implicit_lod, tex_direct, projected and cube textures) would take up to 16 samples.
++    // debug.a36.tex_direct: the PICA's level of detail bias is the sampler's (see A36FsTexDirect).
++    static const bool a36_no_aniso = Common::A36::Switch("no_aniso", 0) == 1;
++    static const bool a36_tex_direct = Common::A36::Switch("tex_direct", 0) == 1;
++    const float max_bias = properties.limits.maxSamplerLodBias;
++    const float lod_bias =
++        a36_tex_direct
++            ? std::clamp(static_cast<float>(params.lod_bias) / 256.0f, -max_bias, max_bias)
++            : 0.0f;
++
+     // Do not apply anisotropic filtering if nearest filtering is used at all, as drivers
+     // are only recommended (not enforced) to follow the mag/min filter in such cases.
+     // Adreno drivers are an example of this, as they force linear filtering when using
+     // anisotropic filtering.
+     const bool use_anisotropy = instance.IsAnisotropicFilteringSupported() &&
+                                 mag_filter == vk::Filter::eLinear &&
+-                                min_filter == vk::Filter::eLinear;
++                                min_filter == vk::Filter::eLinear && !a36_tex_direct &&
++                                !a36_no_aniso;
+ 
+     const vk::SamplerCreateInfo sampler_info = {
+         .pNext = use_border_color ? &border_color_info : nullptr,
+@@ -1919,7 +1973,7 @@
+         .mipmapMode = mipmap_mode,
+         .addressModeU = wrap_u,
+         .addressModeV = wrap_v,
+-        .mipLodBias = 0,
++        .mipLodBias = lod_bias,
+         .anisotropyEnable = use_anisotropy,
+         .maxAnisotropy = use_anisotropy ? properties.limits.maxSamplerAnisotropy : 1.0f,
+         .compareEnable = false,
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.h
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+@@ -187,6 +187,12 @@
+     /// Returns true if the provided pixel format needs convertion
+     bool NeedsConversion(const Surface& surface) const;
+ 
++    /// andr36oid debug.a36.etc2: 0 textures are decoded (stock), 1 ETC1 and those ETC1A4 ones
++    /// that stay exact go to the GPU as ETC2 blocks, 2 ETC1 only.
++    int Etc2Mode() const {
++        return instance.A36Etc2Mode();
++    }
++
+ private:
+     /// Clears a partial texture rect using a clear rectangle
+     void ClearTextureWithRenderpass(Surface& surface, const VideoCore::TextureClear& clear,
+@@ -291,6 +297,9 @@
+     /// cached framebuffer or descriptor holds) were replaced.
+     bool EnsureStorage();
+ 
++    /// andr36oid debug.a36.etc2: replaces the ETC2 image with an empty RGBA8 one.
++    void DropEtc2Blocks();
++
+     /// Uploads pixel data in staging to a rectangle region of the surface texture
+     void Upload(const VideoCore::BufferTextureCopy& upload, const VideoCore::StagingData& staging);
+ 
+--- a/src/video_core/shader/generator/glsl_fs_shader_gen.cpp
++++ b/src/video_core/shader/generator/glsl_fs_shader_gen.cpp
+@@ -196,6 +196,14 @@
+     WriteLogicOp();
+ 
+     out += '}';
++    if (profile.a36_fs & A36FsTexDirect) {
++        // The level of detail bias is in the sampler (Vulkan::Sampler).
++        for (const char* bias : {" + tex_lod_bias[0]", " + tex_lod_bias[1]", " + tex_lod_bias[2]"}) {
++            for (auto at = out.find(bias); at != std::string::npos; at = out.find(bias)) {
++                out.erase(at, std::strlen(bias));
++            }
++        }
++    }
+     return out;
+ }
+ 
+@@ -212,6 +220,11 @@
+     } else {
+         out += "float z_over_w = -gl_FragCoord.z;\n";
+     }
++    if (config.framebuffer.vertex_depth && (profile.a36_fs & A36FsVertexDepth)) {
++        // andr36oid vdepth: the rasterizer's depth is the PICA one already.
++        out += "float depth = gl_FragCoord.z;\n";
++        return;
++    }
+     out += "float depth = z_over_w * depth_scale + depth_offset;\n";
+     if (config.framebuffer.depthmap_enable == RasterizerRegs::DepthBuffering::WBuffering) {
+         out += "depth /= gl_FragCoord.w;\n";
+--- a/src/video_core/shader/generator/pica_fs_config.cpp
++++ b/src/video_core/shader/generator/pica_fs_config.cpp
+@@ -2,12 +2,40 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include "common/a36_wait.h"
+ #include "common/settings.h"
+ #include "video_core/shader/generator/pica_fs_config.h"
+ 
+ namespace Pica::Shader {
+ 
++A36Depth A36DepthMode(const Pica::RegsInternal& regs) {
++    // 1 = viewport range and vertex stage, 2 = viewport range only (exact clipping).
++    static const int mode = Common::A36::Switch("vdepth", 1);
++    if (mode == 0 ||
++        regs.rasterizer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering ||
++        regs.framebuffer.IsShadowRendering()) {
++        return A36Depth::Fragment;
++    }
++    // The vertex stage hands over z = -z_pica, so the fragment sees z in [0, 1] and the PICA
++    // depth is offset - scale * z.
++    const float scale = Pica::f24::FromRaw(regs.rasterizer.viewport_depth_range).ToFloat32();
++    const float near = Pica::f24::FromRaw(regs.rasterizer.viewport_depth_near_plane).ToFloat32();
++    const float far = near - scale;
++    const auto in_range = [](float d) { return d >= 0.f && d <= 1.f; };
++    if (in_range(near) && in_range(far)) {
++        return A36Depth::Viewport;
++    }
++    // Pulled towards the viewer by a polygon offset: only the last 1/64 of the depth range in
++    // front of the near plane is clipped instead of clamped.
++    if (mode == 1 && scale < 0.f && near < 0.f && near >= -1.f / 64.f && in_range(far)) {
++        return A36Depth::Vertex;
++    }
++    return A36Depth::Fragment;
++}
++
+ FramebufferConfig::FramebufferConfig(const Pica::RegsInternal& regs) {
++    // Kept by ApplyProfile only when the profile has A36FsVertexDepth.
++    vertex_depth.Assign(A36DepthMode(regs) != A36Depth::Fragment ? 1 : 0);
+     const auto& output_merger = regs.framebuffer.output_merger;
+     scissor_test_mode.Assign(regs.rasterizer.scissor_test.mode);
+     depthmap_enable.Assign(regs.rasterizer.depthmap_enable);
+@@ -42,7 +70,8 @@
+     const bool w_buffer =
+         depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering;
+     vertex_depth.Assign(profile.vertex_depth && !profile.vd_keep_fs_depth && !w_buffer &&
+-                                !shadow_rendering
++                                !shadow_rendering &&
++                                (!(profile.a36_fs & A36FsVertexDepth) || vertex_depth)
+                             ? 1
+                             : 0);
+     hw_scissor.Assign(profile.hw_scissor &&
+--- a/src/video_core/shader/generator/pica_fs_config.h
++++ b/src/video_core/shader/generator/pica_fs_config.h
+@@ -62,6 +62,18 @@
+ };
+ static_assert(std::has_unique_object_representations_v<BlendConfig>);
+ 
++/// andr36oid debug.a36.vdepth: where a draw's depth comes from. The stock Vulkan path computes
++/// it in the fragment shader (gl_FragDepth), which turns early depth testing off: every hidden
++/// fragment is shaded. GammaOS's vertex_depth fixes that but needs shaderClipDistance and
++/// depthClamp, which the Mali-G31 driver does not have.
++enum class A36Depth : u32 {
++    Fragment, ///< the shader writes it (stock)
++    Viewport, ///< PICA depth = offset - scale * z: exactly a Vulkan viewport depth range
++    Vertex,   ///< small negative offset (decals): the vertex shader writes the final z
++};
++/// The path of the draw the registers describe; Fragment always when the switch is off.
++A36Depth A36DepthMode(const Pica::RegsInternal& regs);
++
+ struct FramebufferConfig {
+     explicit FramebufferConfig(const Pica::RegsInternal& regs);
+ 
+--- a/src/video_core/shader/generator/profile.h
++++ b/src/video_core/shader/generator/profile.h
+@@ -34,6 +34,19 @@
+     /// lights and the fog use it after the branch ("does not dominate its use"). (2) ProcTex
+     /// with a linear mipmap filter mixed two vec4 colours into a float result.
+     A36FsValidSpirv = 2,
++    /// debug.a36.vdepth: plain Z buffered draws take their depth from the rasterizer instead of
++    /// a fragment shader depth output (see A36DepthMode), so the GPU tests depth before shading.
++    A36FsVertexDepth = 4,
++    /// debug.a36.tex_direct: every 2D sample is one plain texture instruction. The level of
++    /// detail is the GPU's own (as A36FsImplicitLod), the PICA bias sits in the sampler, and the
++    /// per-pixel branch on the bias is gone. Anisotropic filtering, which only implicit level of
++    /// detail samples can get and the stock shaders do not use, is off in the samplers.
++    A36FsTexDirect = 8,
++    /// debug.a36.fs_lean: the same result from less math (see the uses in the SPIR-V generator).
++    A36FsLean = 16,
++    /// debug.a36.fs_noround: no rounding to 8 bits between the combiner stages; the colour
++    /// buffer write (and the alpha test) still round. Off by one or two steps of 255 at most.
++    A36FsNoRound = 32,
+ };
+ 
+ struct Profile {
+--- a/src/video_core/shader/generator/spv_fs_shader_gen.cpp
++++ b/src/video_core/shader/generator/spv_fs_shader_gen.cpp
+@@ -47,7 +47,10 @@
+         (config.lighting.enable || config.texture.fog_mode == TexturingRegs::FogMode::Fog)) {
+         texture_buffer_lut_lf = OpLoad(image_buffer_id, texture_buffer_lut_lf_id);
+     }
+-    rounded_primary_color = Byteround(OpLoad(vec_ids.Get(4), primary_color_id), 4);
++    rounded_primary_color = OpLoad(vec_ids.Get(4), primary_color_id);
++    if (!(profile.a36_fs & A36FsNoRound)) {
++        rounded_primary_color = Byteround(rounded_primary_color, 4);
++    }
+     primary_fragment_color = ConstF32(0.f, 0.f, 0.f, 0.f);
+     secondary_fragment_color = ConstF32(0.f, 0.f, 0.f, 0.f);
+ 
+@@ -133,7 +136,12 @@
+         break;
+     }
+ 
+-    Id color{Byteround(combiner_output, 4)};
++    // andr36oid fs_lean: a stage's output is already whole steps of 1/255 (times 1, 2 or 4), and
++    // the colour buffer write rounds what the fog made of it.
++    Id color{combiner_output};
++    if (!stage_written || !(profile.a36_fs & (A36FsLean | A36FsNoRound))) {
++        color = Byteround(color, 4);
++    }
+     switch (config.framebuffer.logic_op) {
+     case FramebufferRegs::LogicOp::Clear:
+         color = ConstF32(0.f, 0.f, 0.f, 0.f);
+@@ -167,6 +175,11 @@
+     const Id input_pointer_id{TypePointer(spv::StorageClass::Input, f32_id)};
+     const Id gl_frag_coord_z{
+         OpLoad(f32_id, OpAccessChain(input_pointer_id, gl_frag_coord_id, ConstU32(2u)))};
++    if (config.framebuffer.vertex_depth && (profile.a36_fs & A36FsVertexDepth)) {
++        // The rasterizer's depth is the PICA one already.
++        depth = gl_frag_coord_z;
++        return;
++    }
+     const Id z_over_w{OpFNegate(f32_id, gl_frag_coord_z)};
+     const Id depth_scale{GetShaderDataMember(f32_id, ConstS32(2))};
+     const Id depth_offset{GetShaderDataMember(f32_id, ConstS32(3))};
+@@ -380,7 +393,23 @@
+     // Rotate the surface-local normal by the interpolated normal quaternion to convert it to
+     // eyespace.
+     const Id normalized_normquat{OpNormalize(vec_ids.Get(4), normquat)};
+-    const Id normal{quaternion_rotate(normalized_normquat, surface_normal)};
++    const bool lean = (profile.a36_fs & A36FsLean) != 0;
++    const auto rotate_z = [this](Id q) -> Id {
++        // andr36oid fs_lean: quaternion_rotate(q, (0, 0, 1)) with its zero terms left out.
++        const Id x{OpCompositeExtract(f32_id, q, 0)};
++        const Id y{OpCompositeExtract(f32_id, q, 1)};
++        const Id z{OpCompositeExtract(f32_id, q, 2)};
++        const Id w{OpCompositeExtract(f32_id, q, 3)};
++        const Id nx{OpFma(f32_id, y, w, OpFMul(f32_id, z, x))};
++        const Id ny{OpFSub(f32_id, OpFMul(f32_id, z, y), OpFMul(f32_id, x, w))};
++        const Id xy2{OpFma(f32_id, x, x, OpFMul(f32_id, y, y))};
++        const Id nz{OpFSub(f32_id, ConstF32(0.5f), xy2)};
++        return OpVectorTimesScalar(vec_ids.Get(3),
++                                   OpCompositeConstruct(vec_ids.Get(3), nx, ny, nz), ConstF32(2.f));
++    };
++    const Id normal{lean && lighting.bump_mode != LightingRegs::LightingBumpMode::NormalMap
++                        ? rotate_z(normalized_normquat)
++                        : quaternion_rotate(normalized_normquat, surface_normal)};
+     const Id tangent{quaternion_rotate(normalized_normquat, surface_tangent)};
+ 
+     Id shadow{ConstF32(1.f, 1.f, 1.f, 1.f)};
+@@ -398,20 +427,23 @@
+         }
+     }
+ 
+-    const auto lookup_lighting_lut_unsigned = [this](Id lut_index, Id pos) -> Id {
++    const auto lookup_lighting_lut_unsigned = [this, lean](Id lut_index, Id pos) -> Id {
+         const Id pos_floor{OpFloor(f32_id, OpFMul(f32_id, pos, ConstF32(256.f)))};
+         const Id index_float{OpFClamp(f32_id, pos_floor, ConstF32(0.f), ConstF32(255.f))};
+         const Id index{OpConvertFToS(i32_id, index_float)};
+-        const Id neg_index{OpFNegate(f32_id, OpConvertSToF(f32_id, index))};
++        // fs_lean: index_float is whole, so the trip through the integer changes nothing.
++        const Id neg_index{
++            OpFNegate(f32_id, lean ? index_float : OpConvertSToF(f32_id, index))};
+         const Id delta{OpFma(f32_id, pos, ConstF32(256.f), neg_index)};
+         return LookupLightingLUT(lut_index, index, delta);
+     };
+ 
+-    const auto lookup_lighting_lut_signed = [this](Id lut_index, Id pos) -> Id {
++    const auto lookup_lighting_lut_signed = [this, lean](Id lut_index, Id pos) -> Id {
+         const Id pos_floor{OpFloor(f32_id, OpFMul(f32_id, pos, ConstF32(128.f)))};
+         const Id index_float{OpFClamp(f32_id, pos_floor, ConstF32(-128.f), ConstF32(127.f))};
+         const Id index{OpConvertFToS(i32_id, index_float)};
+-        const Id neg_index{OpFNegate(f32_id, OpConvertSToF(f32_id, index))};
++        const Id neg_index{
++            OpFNegate(f32_id, lean ? index_float : OpConvertSToF(f32_id, index))};
+         const Id delta{OpFma(f32_id, pos, ConstF32(128.f), neg_index)};
+         const Id increment{
+             OpSelect(i32_id, OpSLessThan(bool_id, index, ConstS32(0)), ConstS32(256), ConstS32(0))};
+@@ -420,6 +452,11 @@
+ 
+     // Samples the specified lookup table for specular lighting
+     const Id view{OpLoad(vec_ids.Get(3), view_id)};
++    const auto normalized_view = [&]() -> Id {
++        const Id view_dir{OpNormalize(vec_ids.Get(3), view)};
++        KeepHighPrecision(view_dir);
++        return view_dir;
++    };
+     const auto get_lut_value = [&](LightingRegs::LightingSampler sampler, u32 light_num,
+                                    LightingRegs::LightingLutInput input, bool abs) -> Id {
+         Id index{};
+@@ -428,11 +465,11 @@
+             index = OpDot(f32_id, normal, OpNormalize(vec_ids.Get(3), half_vector));
+             break;
+         case LightingRegs::LightingLutInput::VH:
+-            index = OpDot(f32_id, OpNormalize(vec_ids.Get(3), view),
++            index = OpDot(f32_id, normalized_view(),
+                           OpNormalize(vec_ids.Get(3), half_vector));
+             break;
+         case LightingRegs::LightingLutInput::NV:
+-            index = OpDot(f32_id, normal, OpNormalize(vec_ids.Get(3), view));
++            index = OpDot(f32_id, normal, normalized_view());
+             break;
+         case LightingRegs::LightingLutInput::LN:
+             index = OpDot(f32_id, light_vector, normal);
+@@ -506,6 +543,7 @@
+         }
+ 
+         light_distance = OpLength(f32_id, light_vector);
++        KeepHighPrecision(light_distance);
+ 
+         const bool spot_enabled =
+             light_config.spot_atten_enable &&
+@@ -583,9 +621,12 @@
+         }
+ 
+         light_vector = OpNormalize(vec_ids.Get(3), light_vector);
++        KeepHighPrecision(light_vector);
+ 
+         spot_dir = GetLightMember(5);
+-        half_vector = OpFAdd(vec_ids.Get(3), OpNormalize(vec_ids.Get(3), view), light_vector);
++        const Id view_dir{OpNormalize(vec_ids.Get(3), view)};
++        KeepHighPrecision(view_dir);
++        half_vector = OpFAdd(vec_ids.Get(3), view_dir, light_vector);
+ 
+         // Compute dot product of light_vector and normal, adjust if lighting is one-sided or
+         // two-sided
+@@ -804,7 +845,13 @@
+         color_results_3 = AppendColorModifier(stage.color_modifier3, stage.color_source3, index);
+ 
+         // Round the output of each TEV stage to maintain the PICA's 8 bits of precision
+-        Id color_output{Byteround(AppendColorCombiner(stage.color_op), 3)};
++        const bool round_stage = !(profile.a36_fs & A36FsNoRound);
++        const bool lean = (profile.a36_fs & (A36FsLean | A36FsNoRound)) != 0;
++        stage_written = true;
++        Id color_output{AppendColorCombiner(stage.color_op)};
++        if (round_stage) {
++            color_output = Byteround(color_output, 3);
++        }
+         Id alpha_output{};
+ 
+         if (stage.color_op == TevStageConfig::Operation::Dot3_RGBA) {
+@@ -818,16 +865,26 @@
+             alpha_results_3 =
+                 AppendAlphaModifier(stage.alpha_modifier3, stage.alpha_source3, index);
+ 
+-            alpha_output = Byteround(AppendAlphaCombiner(stage.alpha_op));
++            alpha_output = AppendAlphaCombiner(stage.alpha_op);
++            if (round_stage) {
++                alpha_output = Byteround(alpha_output);
++            }
+         }
+ 
+-        color_output = OpVectorTimesScalar(
+-            vec_ids.Get(3), color_output, ConstF32(static_cast<float>(stage.GetColorMultiplier())));
+-        color_output = OpFClamp(vec_ids.Get(3), color_output, ConstF32(0.f, 0.f, 0.f),
+-                                ConstF32(1.f, 1.f, 1.f));
+-        alpha_output =
+-            OpFMul(f32_id, alpha_output, ConstF32(static_cast<float>(stage.GetAlphaMultiplier())));
+-        alpha_output = OpFClamp(f32_id, alpha_output, ConstF32(0.f), ConstF32(1.f));
++        // fs_lean: both combiners clamp to [0, 1] already (Dot3_RGBA's alpha too, it is the
++        // colour), so times 1 and a second clamp change nothing.
++        if (!lean || stage.GetColorMultiplier() != 1) {
++            color_output =
++                OpVectorTimesScalar(vec_ids.Get(3), color_output,
++                                    ConstF32(static_cast<float>(stage.GetColorMultiplier())));
++            color_output = OpFClamp(vec_ids.Get(3), color_output, ConstF32(0.f, 0.f, 0.f),
++                                    ConstF32(1.f, 1.f, 1.f));
++        }
++        if (!lean || stage.GetAlphaMultiplier() != 1) {
++            alpha_output = OpFMul(f32_id, alpha_output,
++                                  ConstF32(static_cast<float>(stage.GetAlphaMultiplier())));
++            alpha_output = OpFClamp(f32_id, alpha_output, ConstF32(0.f), ConstF32(1.f));
++        }
+         combiner_output = OpCompositeConstruct(vec_ids.Get(4), color_output, alpha_output);
+     }
+ 
+@@ -871,6 +928,25 @@
+         }
+     };
+ 
++    const auto compare_f = [this, func](Id alpha, Id alphatest_ref) {
++        switch (func) {
++        case CompareFunc::Equal:
++            return OpFOrdNotEqual(bool_id, alpha, alphatest_ref);
++        case CompareFunc::NotEqual:
++            return OpFOrdEqual(bool_id, alpha, alphatest_ref);
++        case CompareFunc::LessThan:
++            return OpFOrdGreaterThanEqual(bool_id, alpha, alphatest_ref);
++        case CompareFunc::LessThanOrEqual:
++            return OpFOrdGreaterThan(bool_id, alpha, alphatest_ref);
++        case CompareFunc::GreaterThan:
++            return OpFOrdLessThanEqual(bool_id, alpha, alphatest_ref);
++        case CompareFunc::GreaterThanOrEqual:
++            return OpFOrdLessThan(bool_id, alpha, alphatest_ref);
++        default:
++            return Id{};
++        }
++    };
++
+     // Don't check for kill, this is done earlier
+     switch (func) {
+     case CompareFunc::Always: // Do nothing
+@@ -883,9 +959,19 @@
+     case CompareFunc::GreaterThanOrEqual: {
+         const Id alpha_scaled{
+             OpFMul(f32_id, OpCompositeExtract(f32_id, combiner_output, 3), ConstF32(255.f))};
+-        const Id alpha_int{OpConvertFToS(i32_id, alpha_scaled)};
+-        const Id alphatest_ref{GetShaderDataMember(i32_id, ConstS32(1))};
+-        const Id alpha_comp_ref{compare(alpha_int, alphatest_ref)};
++        Id alpha_comp_ref{};
++        if (profile.a36_fs & (A36FsLean | A36FsNoRound)) {
++            // andr36oid: the alpha is k / 255, so rounding and cutting off give the same k. As
++            // float numbers of at most 255 the comparison is exact in medium precision too; a
++            // conversion to integer made RelaxFloatPrecision keep all of the colour math high.
++            const Id alpha_rounded{OpRound(f32_id, alpha_scaled)};
++            const Id alphatest_ref{GetShaderDataMember(i32_id, ConstS32(1))};
++            alpha_comp_ref = compare_f(alpha_rounded, OpConvertSToF(f32_id, alphatest_ref));
++        } else {
++            const Id alpha_int{OpConvertFToS(i32_id, alpha_scaled)};
++            const Id alphatest_ref{GetShaderDataMember(i32_id, ConstS32(1))};
++            alpha_comp_ref = compare(alpha_int, alphatest_ref);
++        }
+         const Id kill_label{OpLabel()};
+         const Id keep_label{OpLabel()};
+         OpSelectionMerge(keep_label, spv::SelectionControlMask::MaskNone);
+@@ -1219,6 +1305,11 @@
+         const Id sampled_image{OpLoad(TypeSampledImage(image2d_id), tex_id)};
+         const Id texcoord_snapped{snap_coord(sampled_image, texcoord)};
+         const Id& texcoord = texcoord_snapped;
++        if (profile.a36_fs & A36FsTexDirect) {
++            // andr36oid: the sampler carries the bias and the level range, so where the level
++            // cannot matter (one level, one filter) the result is the same without a test.
++            return OpImageSampleImplicitLod(vec_ids.Get(4), sampled_image, texcoord);
++        }
+         // GammaOS: the rasterizer sets the bias to 1e30 when the level of detail cannot change
+         // the sample (one mip level, same min and mag filter): sample level 0 directly and skip
+         // the size query, the derivatives and the log2.
+@@ -1593,6 +1684,12 @@
+     return OpFma(f32_id, entry_g, delta, entry_r);
+ }
+ 
++void FragmentModule::KeepHighPrecision(Id id) {
++    if (profile.a36_fs & A36FsLean) {
++        high_precision_ids.push_back(id.value);
++    }
++}
++
+ Id FragmentModule::SampleTexUnit(u32 unit) {
+     if (tex_sample[unit].value != 0) {
+         return tex_sample[unit];
+@@ -1951,7 +2048,7 @@
+ // through loads and stores of function variables. Operand words are taken as ids whenever
+ // they name a defined id, so a literal that happens to match an id only keeps more math at
+ // full precision: the pass can err towards accuracy, never against it.
+-void RelaxFloatPrecision(std::vector<u32>& code) {
++void RelaxFloatPrecision(std::vector<u32>& code, std::span<const u32> keep_high) {
+     constexpr u32 OpExtInst = 12, OpTypeFloat = 22, OpTypeVector = 23, OpVariable = 59,
+                   OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpInBoundsAccessChain = 66,
+                   OpDecorate = 71, OpFunction = 54, OpConvertFToU = 109, OpConvertFToS = 110,
+@@ -2046,6 +2143,9 @@
+             work.push_back(id);
+         }
+     };
++    for (const u32 id : keep_high) {
++        mark(id);
++    }
+     for (u32 i = first_function; i < insts.size(); i++) {
+         const Inst& in = insts[i];
+         const u32* w = &code[in.at];
+@@ -2113,7 +2213,7 @@
+     module.Generate();
+     std::vector<u32> code = module.Assemble();
+     if (profile.fs_mediump) {
+-        RelaxFloatPrecision(code);
++        RelaxFloatPrecision(code, module.HighPrecisionIds());
+     }
+     return code;
+ }
+--- a/src/video_core/shader/generator/spv_fs_shader_gen.h
++++ b/src/video_core/shader/generator/spv_fs_shader_gen.h
+@@ -5,6 +5,8 @@
+ #pragma once
+ 
+ #include <array>
++#include <span>
++#include <vector>
+ #include <sirit/sirit.h>
+ 
+ #include "video_core/pica/regs_framebuffer.h"
+@@ -42,6 +44,10 @@
+     /// Emits SPIR-V bytecode corresponding to the provided pica fragment configuration
+     void Generate();
+ 
++    std::span<const u32> HighPrecisionIds() const {
++        return high_precision_ids;
++    }
++
+ private:
+     /// Undos the host perspective transformation and applies the PICA one
+     void WriteDepth();
+@@ -285,6 +291,12 @@
+     /// (the sampling is a pure function of fixed coordinates; every use shares the result).
+     Id tex_sample[NUM_TEX_UNITS]{};
+     Id SampleTexUnit(u32 unit);
++    /// andr36oid: a combiner stage that was not a pass-through wrote combiner_output.
++    bool stage_written = false;
++    /// andr36oid fs_lean: results fs_mediump must not make medium precision (vectors built from
++    /// view space positions: their squared length does not fit in 16 bits).
++    std::vector<u32> high_precision_ids;
++    void KeepHighPrecision(Id id);
+     /// GammaOS: a combiner stage reads the fragment lighting colors.
+     bool lighting_read = false;
+     Id noise1d_table{};

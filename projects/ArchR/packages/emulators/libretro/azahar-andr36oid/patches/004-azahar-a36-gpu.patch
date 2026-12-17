@@ -1,0 +1,19 @@
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp	2026-12-10 19:17:47.822128163 +0000
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp	2026-12-10 19:17:59.351497756 +0000
+@@ -1890,7 +1890,15 @@
+     }
+     const PAddr out = config.GetPhysicalOutputAddress();
+     const PAddr in = config.GetPhysicalInputAddress();
+-    const bool is_top = config.output_width.Value() == 240 && config.output_height.Value() == 400;
++    // andr36oid: a top screen image may sit in a buffer padded to tile multiples: Mario Kart 7
++    // transfers 256x416 (its left/right framebuffers are 0x34000 bytes apart, 256x416 at 16
++    // bits) and the LCD reads 240x400 of it. With only 240x400 accepted here the skip never
++    // learned its pattern and both eyes were drawn every frame with 3D off (two identical top
++    // passes, 257521 samples each). The pair check below (the right buffer at the config's
++    // right-left offset) still has to hold before anything is left out.
++    const u32 out_w = config.output_width.Value();
++    const u32 out_h = config.output_height.Value();
++    const bool is_top = out_w >= 240 && out_w <= 256 && out_h >= 400 && out_h <= 416;
+     const bool pair_of_left = is_top && in == eye_rt &&
+                               static_cast<s64>(out) == static_cast<s64>(eye_left_out) + d1;
+     if (eye_phase == EyePhase::Skipping && !is_top) {

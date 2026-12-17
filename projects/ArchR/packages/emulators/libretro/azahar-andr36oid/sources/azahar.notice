@@ -1,0 +1,9 @@
+Azahar 2127.0.1 unified source release (includes pinned submodules):
+https://github.com/azahar-emu/azahar/releases/tag/2127.0.1
+
+Patch series: christianhaitian/rk3566_core_builds, aecd053823dd2ac28ae5bd23940213e672236044.
+https://github.com/christianhaitian/rk3566_core_builds/tree/aecd053823dd2ac28ae5bd23940213e672236044/patches
+Patch 000 contains the GammaOS azahar-nano changes. The rest of the applied
+series is from the dArkOS RG52 Mini port. Their existing notices are retained.
+Local Android changes: scripts/cores/azahar.sh (build recipe), azahar-andr36oid.patch and
+azahar-a36-{options,audio,gpu,pipe,pipe2,speed,layout}.patch in device/gameconsole/common.
