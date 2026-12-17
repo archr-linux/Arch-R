@@ -334,20 +334,19 @@ unset SETSETTINGS_CONF
 cp "${TMP}/profile.real" "${SETSETTINGS_PROFILE}"
 check "paste is never called" "[ ! -e '${TMP}/paste-calls' ]"
 
-# 3DS (Azahar, andr36oid's core): Vulkan with nothing set, on the Arm driver
-# too; the player's choice wins; other cores keep RetroArch's own driver.
-export SETSETTINGS_MALI_DEV="${TMP}/mali0" SETSETTINGS_MALI_ICD="${TMP}/mali.json"
-touch "${SETSETTINGS_MALI_DEV}" "${SETSETTINGS_MALI_ICD}"
+# Azahar must never fall back to GL, including stale game or system settings.
 azahar() {
   printf '%s\n' "${USER_RA}" >"${TMP}/ra/retroarch.cfg"
   printf '%s\n' "$@" >"${TMP}/system.cfg"
   bash "${SCRIPTS}/setsettings.sh" 3ds "/roms/3ds/Game.3dsx" "${CORE_UNDER_TEST:-azahar}" \
     --controllers="" --autosave="" --snapshot="" >"${TMP}/stdout"
 }
-azahar
-check "azahar: Vulkan by default on libmali" "has 'video_driver = \"vulkan\"' '${A}'"
-azahar "3ds.graphics_backend=opengl"
-check "azahar: the player's OpenGL wins" "has 'video_driver = \"gl\"' '${A}' && ! grep -q 'vulkan' '${A}'"
+for override in '' 'global.graphics_backend=opengl' '3ds.graphics_backend=opengl' \
+                '3ds["Game.3dsx"].graphics_backend=opengl' '3ds.graphics_backend=vulkan'; do
+  azahar "$override"
+  check "azahar: Vulkan only ($override)" \
+    "has 'video_driver = \"vulkan\"' '${A}' && [ \$(grep -c '^video_driver = ' '${A}') = 1 ]"
+done
 CORE_UNDER_TEST=mgba azahar
 check "other cores: driver left to RetroArch" "! grep -q '^video_driver = ' '${A}'"
 CORE_UNDER_TEST=mgba azahar "3ds.graphics_backend=vulkan"
@@ -362,9 +361,6 @@ azahar "3ds.audiolatency=64" '3ds["Game.3dsx"].audiolatency=96'
 check "azahar: the game's own latency wins" "has 'audio_latency = \"96\"' '${A}'"
 CORE_UNDER_TEST=mgba azahar "global.audiolatency=32"
 check "other cores keep the global latency" "has 'audio_latency = \"32\"' '${A}'"
-rm -f "${SETSETTINGS_MALI_ICD}"
-azahar
-check "azahar: no Vulkan driver, nothing forced" "! grep -q '^video_driver = ' '${A}'"
-unset SETSETTINGS_MALI_DEV SETSETTINGS_MALI_ICD
+
 
 exit "${FAILED}"

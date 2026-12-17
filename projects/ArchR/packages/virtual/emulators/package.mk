@@ -13,10 +13,8 @@ PKG_TOOLCHAIN="manual"
 # A new emulator reaches consoles that update (no image rewrite) only as a
 # dependency of this package.
 case "${DEVICE}" in
-  RK3326|RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr" ;;
+  RK3326|RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid" ;;
 esac
-# 3DS (andr36oid's Azahar in Vulkan) on the RK3326 only for now.
-[ "${DEVICE}" = "RK3326" ] && PKG_PACMAN_DEPENDS+=" azahar-andr36oid"
 
 PKG_EMUS="amiberry flycast-sa gzdoom-arch hatarisa hypseus-singe moonlight mupen64plus-arch openbor pico-8 ppsspp-arch touchhle-sa vice-sa wine"
 EMUS_32BIT=""
@@ -51,8 +49,7 @@ case "${DEVICE}" in
     [ "${ENABLE_32BIT}" == "true" ] && EMUS_32BIT="box86 desmume-lr gpsp-lr pcsx_rearmed-lr"
     PKG_DEPENDS_TARGET+=" common-shaders glsl-shaders"
     PKG_EMUS+=" box64 drastic-arch dsperate-arch mednafen melonds-sa portmaster scummvmsa yabasanshiro-arch duckstation-sa"
-    LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr"
-    [ "${DEVICE}" = "RK3326" ] && LIBRETRO_CORES+=" azahar-andr36oid"
+    LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr azahar-andr36oid"
     PKG_RETROARCH+=" retropie-shaders"
     ;;
   RK3399)
@@ -180,7 +177,7 @@ EOF
       add_emu_core 3ds azahar azahar-sa true
       add_es_system 3ds
       ;;
-    RK3326)
+    RK3326|RK3562)
       # Azahar libretro with andr36oid's patches (azahar-andr36oid), Vulkan.
       add_emu_core 3ds retroarch azahar true
       add_es_system 3ds
