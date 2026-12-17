@@ -38,6 +38,7 @@ fi
 #psp["Game.iso"].skip_buffer_effects=1). Each is written to ppsspp.ini only
 #when it is set: what the player changes in PPSSPP itself (Tools) stays for
 #everything left unset. Before, every start wrote a default over it.
+ARG=${1//[\\]/}
 GAME=$(echo "${1}"| sed "s#^/.*/##")
 PLATFORM=$(echo "${2}"| sed "s#^/.*/##")
 INI="${CONF_DIR}/${PPSSPP_INI}"
@@ -73,13 +74,85 @@ FPS=$(get_setting show_fps "${PLATFORM}" "${GAME}")
 IRES=$(get_setting internal_resolution "${PLATFORM}" "${GAME}")
 GRENDERER=$(get_setting graphics_backend "${PLATFORM}" "${GAME}")
 SKIPB=$(get_setting skip_buffer_effects "${PLATFORM}" "${GAME}")
-# God of War runs at 7-8 fps on the R36S with buffer effects; skipping them
-# gives 17-19 from an ISO (a CHD in LZMA costs more), and its cutscenes go
-# black. A setting for the game or the platform (0 or 1) still decides.
+# Chains of Olympus and Ghost of Sparta, including demos. Share the same
+# IDs between the launch profile and PPSSPP's per-disc compatibility flag.
+GOW_IDS="UCUS98737 UCAS40323 NPHG00092 NPEG00044 NPEG00045 NPJG00120 NPUG80508 UCJS10114 UCES01401 UCES01473
+NPEG90035 NPUG70125 NPJG90095 UCAS40198 UCUS98653 UCES00842 ULJM05438 ULJM05348 UCKS45084 NPUG80325
+NPEG00023 NPHG00027 NPHG00028 NPJH50170 UCET00844 UCUS98705 UCED00971 UCUS98713"
+
+# Only manage our tagged defaults. PPSSPP reads the first matching section,
+# so merge into it and keep explicit values (even a player's "false").
+gow_compat() {
+  local compat="${CONF_DIR}/PSP/SYSTEM/compat.ini" source=/dev/null tmp
+  [ ! -f "$compat" ] || source=$compat
+  [ "$1" = 1 ] || [ "$source" != /dev/null ] || return 0
+  [ "$1" = 1 ] || grep -qF '# ArchR GoW 30' "$source" || return 0
+  tmp=$(mktemp "${compat}.XXXXXX") || return 1
+  if ! awk -v enable="$1" -v ids="$GOW_IDS" '
+    BEGIN { count = split(ids, games, /[[:space:]]+/); tag = " # ArchR GoW 30" }
+    {
+      line = $0
+      sub(/^\357\273\277/, "", line)
+      if (line ~ /^\[/) {
+        active = !section && tolower(line) ~ /^\[frameratehack30\]/
+        if (active) section = n + 1
+      } else if (active) {
+        if (line ~ /^[A-Z0-9]+ = true # ArchR GoW 30\r?$/) next
+        key = line
+        sub(/=.*/, "", key)
+        gsub(/[[:space:]]/, "", key)
+        seen[toupper(key)] = 1
+        if (line ~ /[^[:space:]]/) own = 1
+      }
+      lines[++n] = $0
+    }
+    END {
+      if (!section && enable == 1) {
+        lines[++n] = "[FramerateHack30]" tag
+        section = n
+      }
+      for (i = 1; i <= n; ++i) {
+        if (i == section && enable != 1 && !own && lines[i] == "[FramerateHack30]" tag) continue
+        print lines[i]
+        if (i == section && enable == 1)
+          for (j = 1; j <= count; ++j)
+            if (!(games[j] in seen)) print games[j] " = true" tag
+      }
+    }' "$source" >"$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if [ ! -s "$tmp" ]; then
+    rm -f "$tmp" "$compat"
+  elif cmp -s "$tmp" "$compat"; then
+    rm -f "$tmp"
+  else
+    mv -f "$tmp" "$compat"
+  fi
+}
+
+RK3326=0
+if grep -qs 'rockchip,rk3326' /proc/device-tree/compatible; then
+  RK3326=1
+  gow_compat "$(get_setting framerate_hack30 "${PLATFORM}" "${GAME}")" ||
+    echo "Could not update PPSSPP compat.ini" >&2
+fi
+# Keep the filename fallback for missing or unreadable metadata only.
+# Explicit settings still win. The legacy profile stays on other devices.
 if [ -z "${SKIPB}" ]; then
-  case "${GAME}" in
-    *"God of War"*) SKIPB=1 ;;
-  esac
+  disc_id=
+  if [ "$RK3326" = 1 ] && [ -f "$ARG" ]; then
+    case "$GAME" in
+      *.[iI][sS][oO]|*.[cC][sS][oO]|*.[cC][hH][dD]) disc_id=$(psp-disc-id "$ARG") || disc_id= ;;
+    esac
+  fi
+  if [ -n "$disc_id" ]; then
+    for id in $GOW_IDS; do
+      if [ "$id" = "$disc_id" ]; then SKIPB=1; break; fi
+    done
+  else
+    case "$GAME" in *"God of War"*) SKIPB=1 ;; esac
+  fi
 fi
 VSYNC=$(get_setting vsync "${PLATFORM}" "${GAME}")
 CLOCK_SPEED=$(get_setting clock_speed "${PLATFORM}" "${GAME}")
@@ -168,8 +241,10 @@ fi
 	# On Vulkan (PanVK) a skip of 1 runs as fast as 2 does on OpenGL, with
 	# about 40% more frames (God of War, R36S: 73-84% speed, 22-24 fps
 	# against 16): the skip that skip_buffer_effects implies is 1 there,
-	# unless frame_skip says otherwise.
-	if [ "${SKIPB}" = "1" ] && [ -z "${FSKIP_USER}" ] && [ "${ASKIP}" = "0" ] &&
+	# unless frame_skip says otherwise. On RK3326 with libmali Vulkan
+	# the lower skip costs game speed, so keep the fixed skip of 2.
+	if { [ "$RK3326" != 1 ] || [ -d /sys/module/panfrost ]; } &&
+		[ "${SKIPB}" = "1" ] && [ -z "${FSKIP_USER}" ] && [ "${ASKIP}" = "0" ] &&
 		grep -q '^GraphicsBackend = 3' "${INI}"; then
 		FSKIP=1
 		ini_set FrameSkip 1
@@ -261,8 +336,6 @@ fi
 
 #Retroachievements
 /usr/bin/cheevos_ppsspp.sh
-
-ARG=${1//[\\]/}
 
 # Debugging info:
   echo "GAME set to: ${GAME}"

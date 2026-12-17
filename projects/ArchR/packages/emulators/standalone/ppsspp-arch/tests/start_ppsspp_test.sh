@@ -27,10 +27,13 @@ chmod +x "${TMP}/bin/ppsspp"
 cat >"${TMP}/profile" <<PROFILE
 . "${FUNCTIONS}"
 J_CONF="${TMP}/system.cfg"
+set_kill() { :; }
 PATH="${TMP}/bin:\${PATH}"
 PROFILE
 # The real script with its fixed paths moved into the scratch folder.
-sed -e "s#^\. /etc/profile#. ${TMP}/profile#" \
+printf 'gameconsole,soysauce\0gameconsole,r36s\0rockchip,rk3326\0' >"$TMP/compatible"
+sed -e "s#/proc/device-tree/compatible#$TMP/compatible#g" \
+    -e "s#^\. /etc/profile#. ${TMP}/profile#" \
     -e "s#/usr/config/ppsspp#${TMP}/src#g" \
     -e "s#/storage/.config/ppsspp#${TMP}/conf#g" \
     -e "s#/storage/roms/savestates#${TMP}/states#g" \
@@ -47,7 +50,7 @@ CTL="${TMP}/conf/PSP/SYSTEM/controls.ini"
 # run SYSTEM.CFG-LINES...: one start of a game with those settings
 run() {
   printf '%s\n' "$@" >"${TMP}/system.cfg"
-  bash "${TMP}/start.sh" "/roms/psp/${GAMEFILE:-Game.iso}" psp >/dev/null 2>&1 || fail "start_ppsspp.sh exited with $?"
+  bash "${TMP}/start.sh" "${ROMDIR:-/roms/psp}/${GAMEFILE:-Game.iso}" psp >/dev/null 2>&1 || fail "start_ppsspp.sh exited with $?"
 }
 key() { sed -n "s/^${1} = //p" "$2"; }
 ini() { sed -i "s/^${1} = .*/${1} = ${2}/" "${INI}"; }
@@ -125,7 +128,7 @@ run "psp.auto_frame_skip=1" "psp.frame_skip=0"
 expect "auto on" "True" "$(key AutoFrameSkip "${INI}")"
 expect "cap 0 fixed" "2" "$(key FrameSkip "${INI}")"
 
-# Renderer: Vulkan only while panfrost drives the GPU, set here or in PPSSPP.
+# Renderer: check the GPU and SDL support before enabling Vulkan.
 run "psp.graphics_backend=vulkan"
 expect "vulkan without panfrost" "0 (OPENGL)" "$(key GraphicsBackend "${INI}")"
 mkdir -p "${TMP}/panfrost"
@@ -164,7 +167,73 @@ expect "vulkan on mali without the layer" "0 (OPENGL)" "$(key GraphicsBackend "$
 printf '{}' >"${TMP}/vulkan/implicit_layer.d/VkLayer_window_system_integration.json"
 run "psp.graphics_backend=vulkan"
 expect "vulkan on libmali-next" "3 (VULKAN)" "$(key GraphicsBackend "${INI}")"
+# RK3326 libmali can run Vulkan but still needs the two-frame skip.
+GAMEFILE="God of War.iso" run "psp.graphics_backend=vulkan"
+expect "libmali Vulkan skip" 2 "$(key FrameSkip "${INI}")"
+GAMEFILE="God of War.iso" run "psp.graphics_backend=vulkan" "psp.frame_skip=4"
+expect "libmali explicit skip" 4 "$(key FrameSkip "${INI}")"
 rm -rf "${TMP}/mali_kbase" "${TMP}/vulkan"
+
+# The name is only a fallback. Test both metadata paths and compressed sectors.
+mkdir -p "$TMP/roms"
+python3 "$HERE/psp_images.py" "$TMP/roms" || exit 1
+if [ -n "${PSP_DISC_ID:-}" ]; then
+  cp "$PSP_DISC_ID" "$TMP/bin/psp-disc-id" || exit 1
+  chdman createdvd -i "$TMP/roms/gow.iso" -o "$TMP/roms/gow.chd" -np 1 >/dev/null 2>&1 || exit 1
+  expect "CHD ID" UCUS98653 "$("$TMP/bin/psp-disc-id" "$TMP/roms/gow.chd")"
+else
+  cc -std=c11 -Wall -Wextra -Werror "$PKG/psp-disc-id.c" -lz -o "$TMP/bin/psp-disc-id" || fail "build disc ID reader"
+fi
+expect "UMD ID" UCUS98653 "$("$TMP/bin/psp-disc-id" "$TMP/roms/gow.iso")"
+expect "SFO ID" UCES01473 "$("$TMP/bin/psp-disc-id" "$TMP/roms/ghost.iso")"
+expect "CSO ID" UCUS98737 "$("$TMP/bin/psp-disc-id" "$TMP/roms/ghost.cso")"
+expect "invalid CSO" "" "$("$TMP/bin/psp-disc-id" "$TMP/roms/broken.cso")"
+mkdir "$TMP/panfrost"
+games=(gow.iso ghost.iso ghost.cso)
+[ ! -e "$TMP/roms/gow.chd" ] || games+=(gow.chd)
+cp "$TMP/roms/gow.iso" "$TMP/roms/renamed game.ISO"
+games+=('renamed\ game.ISO')
+for game in "${games[@]}"; do
+  ini SkipBufferEffects False
+  GAMEFILE="$game" ROMDIR="$TMP/roms" run "psp.graphics_backend=vulkan"
+  expect "$game profile" True "$(key SkipBufferEffects "$INI")"
+  expect "$game PanVK skip" 1 "$(key FrameSkip "$INI")"
+done
+GAMEFILE=gow.iso ROMDIR="$TMP/roms" run 'psp["gow.iso"].skip_buffer_effects=0'
+expect "renamed game setting wins" False "$(key SkipBufferEffects "$INI")"
+cp "$TMP/roms/other.iso" "$TMP/roms/God of War.iso"
+GAMEFILE="God of War.iso" ROMDIR="$TMP/roms" run
+expect "another disc beats the filename" False "$(key SkipBufferEffects "$INI")"
+GAMEFILE="God of War.chd" run
+expect "unreadable CHD name fallback" True "$(key SkipBufferEffects "$INI")"
+GAMEFILE=gow.iso ROMDIR="$TMP/roms" run psp.graphics_backend=vulkan psp.frame_skip=3
+expect "PanVK explicit skip" 3 "$(key FrameSkip "$INI")"
+rmdir "$TMP/panfrost"
+
+compat="$TMP/conf/PSP/SYSTEM/compat.ini"
+[ ! -e "$compat" ] || fail "FR30 enabled by default"
+run psp.framerate_hack30=1
+expect "FR30 complete list" 28 "$(grep -c ' = true' "$compat")"
+grep -q '^UCUS98653 = true' "$compat" || fail "Chains FR30"
+grep -q '^UCUS98737 = true' "$compat" || fail "Ghost FR30"
+run psp.framerate_hack30=0
+[ ! -e "$compat" ] || fail "FR30 off leaves managed file"
+printf '[FramerateHack30]\nUCUS98653 = false\nTEST00000 = true\n[Other]\nX = y\n' >"$compat"
+cp "$compat" "$TMP/own"
+run psp.framerate_hack30=1
+run psp.framerate_hack30=1
+expect "FR30 preserves custom override" false "$(key UCUS98653 "$compat")"
+expect "FR30 no duplicate sections" 1 "$(grep -c '^\[FramerateHack30\]' "$compat")"
+expect "FR30 idempotent" 1 "$(grep -c '^UCUS98737 =' "$compat")"
+run
+cmp -s "$compat" "$TMP/own" || fail "FR30 unset restores user's compat.ini"
+
+printf 'rockchip,rk3562\0' >"$TMP/compatible"
+ini SkipBufferEffects False
+GAMEFILE=gow.iso ROMDIR="$TMP/roms" run psp.framerate_hack30=1
+expect "RK3562 leaves ID profile alone" False "$(key SkipBufferEffects "$INI")"
+cmp -s "$compat" "$TMP/own" || fail "RK3562 changed compat.ini"
+printf 'rockchip,rk3326\0' >"$TMP/compatible"
 
 # God of War skips buffer effects unless a setting says otherwise: 7-8 fps
 # with them on the R36S, 17-19 without (its cutscenes go black).

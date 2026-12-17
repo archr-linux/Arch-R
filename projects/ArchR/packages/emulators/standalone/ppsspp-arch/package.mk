@@ -4,7 +4,7 @@
 
 PKG_NAME="ppsspp-arch"
 PKG_REPLACES="ppsspp-sa"
-PKG_REV="15"
+PKG_REV="16"
 PKG_SITE="https://github.com/hrydgard/ppsspp"
 PKG_URL="${PKG_SITE}.git"
 # v2.0 (SDL3). The slowdown that sent us back to v1.20.2 was not in the
@@ -66,8 +66,7 @@ then
                            -DVULKAN=ON \
                            -DEGL_NO_X11=1 \
                            -DMESA_EGL_NO_X11_HEADERS=1"
-  # Vulkan is built in but stays opt-in (graphics_backend per system):
-  # it only exists with panfrost, and libmali is the default driver.
+  # Vulkan stays opt-in on both PanVK and libmali-next.
 else
   PKG_CMAKE_OPTS_TARGET+=" -DVULKAN=OFF \
                            -DUSE_VULKAN_DISPLAY_KHR=OFF \
@@ -98,6 +97,12 @@ pre_make_target() {
 makeinstall_target() {
   mkdir -p ${INSTALL}/usr/bin
   cp ${PKG_DIR}/scripts/* ${INSTALL}/usr/bin
+  if [ "${DEVICE}" = "RK3326" ]; then
+    # Reuse the static CHD and zstd libraries built by PPSSPP.
+    ${CC} ${CFLAGS} -DHAVE_CHD -I"${PKG_BUILD}/ext/libchdr/include" \
+      "${PKG_DIR}/psp-disc-id.c" lib/libchdr.a lib/liblibzstd_static.a \
+      ${LDFLAGS} -lz -lm -o "${INSTALL}/usr/bin/psp-disc-id" || return 1
+  fi
   cp PPSSPPSDL ${INSTALL}/usr/bin/ppsspp
   chmod 0755 ${INSTALL}/usr/bin/*
   ln -sf /storage/.config/ppsspp/assets ${INSTALL}/usr/bin/assets
