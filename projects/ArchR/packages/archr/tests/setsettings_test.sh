@@ -334,4 +334,33 @@ unset SETSETTINGS_CONF
 cp "${TMP}/profile.real" "${SETSETTINGS_PROFILE}"
 check "paste is never called" "[ ! -e '${TMP}/paste-calls' ]"
 
+# Azahar must never fall back to GL, including stale game or system settings.
+azahar() {
+  printf '%s\n' "${USER_RA}" >"${TMP}/ra/retroarch.cfg"
+  printf '%s\n' "$@" >"${TMP}/system.cfg"
+  bash "${SCRIPTS}/setsettings.sh" 3ds "/roms/3ds/Game.3dsx" "${CORE_UNDER_TEST:-azahar}" \
+    --controllers="" --autosave="" --snapshot="" >"${TMP}/stdout"
+}
+for override in '' 'global.graphics_backend=opengl' '3ds.graphics_backend=opengl' \
+                '3ds["Game.3dsx"].graphics_backend=opengl' '3ds.graphics_backend=vulkan'; do
+  azahar "$override"
+  check "azahar: Vulkan only ($override)" \
+    "has 'video_driver = \"vulkan\"' '${A}' && [ \$(grep -c '^video_driver = ' '${A}') = 1 ]"
+done
+CORE_UNDER_TEST=mgba azahar
+check "other cores: driver left to RetroArch" "! grep -q '^video_driver = ' '${A}'"
+CORE_UNDER_TEST=mgba azahar "3ds.graphics_backend=vulkan"
+check "other cores on libmali: Vulkan still needs panfrost" \
+  "[ -d /sys/module/panfrost ] || has 'video_driver = \"gl\"' '${A}'"
+azahar "global.audiolatency=32"
+check "azahar: 128 ms over the global latency" \
+  "has 'audio_latency = \"128\"' '${A}' && [ \$(grep -c '^audio_latency = ' '${A}') = 1 ]"
+azahar "global.audiolatency=32" "3ds.audiolatency=64"
+check "azahar: the 3ds system's own latency wins" "has 'audio_latency = \"64\"' '${A}'"
+azahar "3ds.audiolatency=64" '3ds["Game.3dsx"].audiolatency=96'
+check "azahar: the game's own latency wins" "has 'audio_latency = \"96\"' '${A}'"
+CORE_UNDER_TEST=mgba azahar "global.audiolatency=32"
+check "other cores keep the global latency" "has 'audio_latency = \"32\"' '${A}'"
+
+
 exit "${FAILED}"

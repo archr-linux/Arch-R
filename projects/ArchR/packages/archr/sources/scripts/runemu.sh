@@ -985,6 +985,47 @@ disc_from_archive() {
 }
 disc_from_archive
 
+# Azahar cannot use GLES. The libretro core negotiates Vulkan through
+# RetroArch. Check the actual PanVK device, not the loader/ICD version.
+function azahar_vulkan() {
+  local summary
+  if [ -d "${AZAHAR_PANFROST:-/sys/module/panfrost}" ]; then
+    summary=$(timeout 5 vulkaninfo --summary 2>/dev/null) || return 1
+    grep -Eq '^[[:space:]]*(driverName[[:space:]]*=[[:space:]]*panvk|driverID[[:space:]]*=[[:space:]]*DRIVER_ID_MESA_PANVK)[[:space:]]*$' <<<"$summary"
+  else
+    [ -e "${AZAHAR_MALI_DEV:-/dev/mali0}" ] &&
+      [ -s "${AZAHAR_MALI_ICD:-/usr/share/vulkan/icd.d/mali.json}" ]
+  fi
+}
+
+function azahar_driver_notice() {
+  local message
+  case "$(get_setting system.language)" in
+    pt*) message="Use o driver libmali e reinicie o console." ;;
+    es*) message="Usa el controlador libmali y reinicia la consola." ;;
+    de*) message="Wähle den Treiber libmali und starte die Konsole neu." ;;
+    ru*) message="Выберите драйвер libmali и перезагрузите консоль." ;;
+    zh*) message="请切换到 libmali 驱动并重启掌机。" ;;
+    *)   message="Select the libmali driver and restart the console." ;;
+  esac
+  archr-toast error errors "Nintendo 3DS · Vulkan" "$message"
+}
+
+# Enumeration alone cannot guarantee that the frontend can create its
+# Vulkan context. If startup fails on PanVK, suggest the tested driver.
+function azahar_check_exit() { # EXIT_STATUS ELAPSED_SECONDS
+  if [ "${CORE}" = azahar ] && [ "$1" != 0 ] && [ "$2" -lt 30 ] &&
+     [ -d "${AZAHAR_PANFROST:-/sys/module/panfrost}" ]; then
+    azahar_driver_notice
+  fi
+}
+
+# Refuse before changing services, controller state or the last game's save.
+if [ "${CORE}" = azahar ] && ! azahar_vulkan; then
+  azahar_driver_notice
+  exit 0
+fi
+
 ### Prepare to load our emulator and game.
 loginit "$1" "$2" "$3" "$4"
 clear_screen
@@ -1157,6 +1198,18 @@ case ${EMULATOR} in
     case ${CORE} in
       easyrpg)
         echo 'load_dummy_on_core_shutdown = "false"' >>"${RETROARCH_APPEND_CONFIG}"
+      ;;
+      azahar)
+        ### 3DS: andr36oid's RetroArch profile for Azahar, for this core
+        ### only: a fourth swapchain image (the core draws the next frame
+        ### while one waits for the panel) and a 3% audio rate control
+        ### (setsettings gives it 128 ms of audio). A key already in the
+        ### append config stays: RetroArch takes the first one.
+        for AZAHAR_KV in 'video_max_swapchain_images = "4"' \
+                         'audio_rate_control_delta = "0.030000"'; do
+          grep -q "^${AZAHAR_KV%% =*}[[:space:]]*=" "${RETROARCH_APPEND_CONFIG}" 2>/dev/null ||
+            echo "${AZAHAR_KV}" >>"${RETROARCH_APPEND_CONFIG}"
+        done
       ;;
     esac
 
@@ -1422,6 +1475,7 @@ if [ "${ret_error}" != 0 ] && [ "$(cat "${EXIT_SHORTCUT}" 2>/dev/null)" = "$$" ]
   ${VERBOSE} && log $0 "Closed by the exit shortcut (exit ${ret_error})"
   ret_error=0
 fi
+azahar_check_exit "${ret_error}" "$((SECONDS - RUN_START))"
 rm -f "${EXIT_SHORTCUT}"
 [ -n "${NPU_SPEC}" ] && npu-upscale down
 # After the pause (a game that ends at once), and in the background: Wi-Fi

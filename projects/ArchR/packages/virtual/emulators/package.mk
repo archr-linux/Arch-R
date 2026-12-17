@@ -3,7 +3,7 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="12"
+PKG_REV="13"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
@@ -13,10 +13,10 @@ PKG_TOOLCHAIN="manual"
 # A new emulator reaches consoles that update (no image rewrite) only as a
 # dependency of this package.
 case "${DEVICE}" in
-  RK3326) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr" ;;
+  RK3326) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid" ;;
   # The RK3562 alone gets PS2 (ARMSX2 on malisx2) and GameCube/Wii
   # (Dolphin, Vulkan under sway): not worth it on the RK3326 yet.
-  RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr armsx2-arch dolphin-sa" ;;
+  RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid armsx2-arch dolphin-sa" ;;
 esac
 
 PKG_EMUS="amiberry flycast-sa gzdoom-arch hatarisa hypseus-singe moonlight mupen64plus-arch openbor pico-8 ppsspp-arch touchhle-sa vice-sa wine"
@@ -52,7 +52,7 @@ case "${DEVICE}" in
     [ "${ENABLE_32BIT}" == "true" ] && EMUS_32BIT="box86 desmume-lr gpsp-lr pcsx_rearmed-lr"
     PKG_DEPENDS_TARGET+=" common-shaders glsl-shaders"
     PKG_EMUS+=" box64 drastic-arch dsperate-arch mednafen melonds-sa portmaster scummvmsa yabasanshiro-arch duckstation-sa"
-    LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr"
+    LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr azahar-andr36oid"
     PKG_RETROARCH+=" retropie-shaders"
     ;;
   RK3399)
@@ -179,6 +179,10 @@ EOF
 
   ### Nintendo 3DS
   case ${DEVICE} in
+    RK3326|RK3562)
+      add_emu_core 3ds retroarch azahar true
+      add_es_system 3ds
+      ;;
     SDM845|SM8250|SM8550|SM8650|S922X|RK3588)
       add_emu_core 3ds azahar azahar-sa true
       add_es_system 3ds
