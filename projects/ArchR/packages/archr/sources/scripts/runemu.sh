@@ -1173,11 +1173,10 @@ case ${EMULATOR} in
       azahar)
         ### 3DS: andr36oid's RetroArch profile for Azahar, for this core
         ### only: a fourth swapchain image (the core draws the next frame
-        ### while one waits for the panel) and 128 ms of audio with a 3%
-        ### rate control. A key setsettings already wrote (the player's
-        ### own audio latency) stays: RetroArch takes the first one.
+        ### while one waits for the panel) and a 3% audio rate control
+        ### (setsettings gives it 128 ms of audio). A key already in the
+        ### append config stays: RetroArch takes the first one.
         for AZAHAR_KV in 'video_max_swapchain_images = "4"' \
-                         'audio_latency = "128"' \
                          'audio_rate_control_delta = "0.030000"'; do
           grep -q "^${AZAHAR_KV%% =*}[[:space:]]*=" "${RETROARCH_APPEND_CONFIG}" 2>/dev/null ||
             echo "${AZAHAR_KV}" >>"${RETROARCH_APPEND_CONFIG}"

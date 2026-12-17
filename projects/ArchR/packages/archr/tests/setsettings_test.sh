@@ -353,6 +353,15 @@ check "other cores: driver left to RetroArch" "! grep -q '^video_driver = ' '${A
 CORE_UNDER_TEST=mgba azahar "3ds.graphics_backend=vulkan"
 check "other cores on libmali: Vulkan still needs panfrost" \
   "[ -d /sys/module/panfrost ] || has 'video_driver = \"gl\"' '${A}'"
+azahar "global.audiolatency=32"
+check "azahar: 128 ms over the global latency" \
+  "has 'audio_latency = \"128\"' '${A}' && [ \$(grep -c '^audio_latency = ' '${A}') = 1 ]"
+azahar "global.audiolatency=32" "3ds.audiolatency=64"
+check "azahar: the 3ds system's own latency wins" "has 'audio_latency = \"64\"' '${A}'"
+azahar "3ds.audiolatency=64" '3ds["Game.3dsx"].audiolatency=96'
+check "azahar: the game's own latency wins" "has 'audio_latency = \"96\"' '${A}'"
+CORE_UNDER_TEST=mgba azahar "global.audiolatency=32"
+check "other cores keep the global latency" "has 'audio_latency = \"32\"' '${A}'"
 rm -f "${SETSETTINGS_MALI_ICD}"
 azahar
 check "azahar: no Vulkan driver, nothing forced" "! grep -q '^video_driver = ' '${A}'"

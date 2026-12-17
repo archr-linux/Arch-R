@@ -909,7 +909,22 @@ function set_errorlog() {
     add_setting "none" "gamemode_enable" "false"
 }
 
+# A key set for this system or this game only (not the global one).
+function own_setting() {
+    KEY="${PLATFORM}[\"${ROM}\"].${1}=" SYS="${PLATFORM}.${1}=" awk '
+        index($0, ENVIRON["KEY"]) == 1 && game == "" { game = substr($0, length(ENVIRON["KEY"]) + 1) }
+        index($0, ENVIRON["SYS"]) == 1 && sys == "" { sys = substr($0, length(ENVIRON["SYS"]) + 1) }
+        END { print (game != "" ? game : sys) }' "${J_CONF}"
+}
+
 function set_audiolatency() {
+    # Azahar (3DS): andr36oid's 128 ms, fewer underruns, unless the 3ds
+    # system or the game sets its own; the global latency is for the
+    # lighter cores.
+    if [ "${CORE}" = "azahar" ] && [ -z "$(own_setting audiolatency)" ]; then
+        add_setting "none" "audio_latency" "128"
+        return
+    fi
     add_setting "audiolatency" "audio_latency"
 }
 
