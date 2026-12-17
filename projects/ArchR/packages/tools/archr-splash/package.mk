@@ -3,7 +3,7 @@
 
 PKG_NAME="archr-splash"
 PKG_VERSION="cd959e5ac2a6ecb6d70d8a0002a375330516ffdd"
-PKG_SHA256="3ab3683f98de3e3657284ec899eecb5dec7ccbfd88f033f48e9de9d701e51ebf"
+PKG_SHA256="d32f1d1ecc6a349fc4afc763bc1b661f3951ab187560746e57af8e4aaf321124"
 PKG_LICENSE="GPL"
 PKG_SITE="https://arch-r.io"
 PKG_URL="https://github.com/archr-linux/${PKG_NAME}/archive/${PKG_VERSION}.tar.gz"
