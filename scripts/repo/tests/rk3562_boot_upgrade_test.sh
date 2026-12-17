@@ -1,13 +1,24 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
 # Keep both generators and the active boot choice in step on AISLPC.
-set -eu
+set -Eeu
+trap 'printf "FAIL %s:%d (exit %d) %s\n" "${BASH_SOURCE[0]}" "$LINENO" "$?" "$BASH_COMMAND" >&2' ERR
 cd "$(dirname "$0")/../../.."
 for tool in vercmp xmlstarlet repo-add; do
     command -v "$tool" >/dev/null || { echo "SKIP: missing $tool"; exit 0; }
 done
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+# Generators and repo-add may report errors on stdout. Keep their output
+# on failure, including when errexit stops us before the first assertion.
+cleanup() {
+    local rc=$?
+    if (( rc != 0 )) && [[ -s $tmp/build.log ]]; then
+        cat "$tmp/build.log" >&2
+    fi
+    rm -rf "$tmp"
+    exit "$rc"
+}
+trap cleanup EXIT
 build="$tmp/build.ArchR-RK3562.aarch64"
 stamps="$build/stamps"
 (
@@ -18,15 +29,15 @@ stamps="$build/stamps"
     DISTRO_BOOTLABEL=ARCHR DISTRO_ROOTLABEL=SYSTEM DISTRO_DISKLABEL=STORAGE EXTRA_CMDLINE=quiet
     . "$PKG_DIR/package.mk"
     INSTALL="$build/install_pkg/$PKG_NAME-$PKG_VERSION"
-    makeinstall_target >/dev/null
+    makeinstall_target >"$tmp/build.log"
     echo 'INFO_PKG_NAME="u-boot"' >"$INSTALL/.archr-package"
     mkdir -p "$stamps/u-boot"
     touch "$stamps/u-boot/install_target"
 )
 # A staged package from an older build has no device metadata.
 unset DEVICE
-bash scripts/repo/gen-image-localdb "$build/install_pkg" "$stamps" test "$tmp/image.tar.gz" >/dev/null
-SIGNER='' BUILD_DIR="$build" OUT_DIR="$tmp/repo" bash scripts/repo/gen-pacman-repo >/dev/null
+bash scripts/repo/gen-image-localdb "$build/install_pkg" "$stamps" test "$tmp/image.tar.gz" >>"$tmp/build.log"
+SIGNER='' BUILD_DIR="$build" OUT_DIR="$tmp/repo" bash scripts/repo/gen-pacman-repo >>"$tmp/build.log"
 version_of() { tar -xOzf "$1" --wildcards "$2" | awk '/^%VERSION%$/ {getline; print; exit}'; }
 image=$(version_of "$tmp/image.tar.gz" 'local/u-boot-*/desc')
 repo=$(version_of "$tmp/repo/archr.db" 'u-boot-*/desc')
