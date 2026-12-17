@@ -93,6 +93,7 @@ EOF
     # excluded, libalpm unlinks the old copy before extracting the new one.
     local -a migration=()
     case "$name" in
+        arch-player) migration=(-C "$PWD/${srcmk%/*}" .INSTALL) ;;
         busybox|dbus) migration=(-C "$PWD/scripts/repo/machine-id" .INSTALL) ;;
     esac
 
