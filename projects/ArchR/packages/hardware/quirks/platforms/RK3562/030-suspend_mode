@@ -2,37 +2,34 @@
 # SPDX-License-Identifier: GPL-2.0
 # Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
 
-# Kernel suspend does not survive on the RK3562 with linux 7.3 either: an
-# AISLPC RG43V PRO set to a kernel sleep state froze in "PM: suspend entry
-# (deep)" until a reset (error report, 2026-11-28), as the RK3326 does.
-# So the power button always takes the archr-fake-suspend path (display
-# off, audio muted, powersave governors, input grabbed):
-#  - the launcher reads 030-suspend-kernel and offers no kernel state;
-#  - a kernel state saved before (the launcher offered them) goes back to
-#    "off", the same as an empty key.
-#
-# Settings › Battery and power › Real sleep (experimental) sets
-# system.suspend.experimental=1 (issue #73): then nothing is forced, the
-# launcher offers the kernel's states and the user picks one, at their
-# own risk. Switching it off brings the sleep mode back to "off".
-#
-# Since linux 7.3.7-28 (2026-12-07) the RG43V PRO sleeps for real: deep
-# sleep at about 13 mA, woken by the power button, and s2idle once the NPU
-# has been used in the boot (sleep.d/pre/005-npu). So a console that never
-# chose either way (the key is empty) gets real sleep, in "mem": the key
-# is written once, and "0" (the user switched it off) is left alone.
-#
-# Runs in three roles: at boot, from the suspendmode script when the user
-# picks "default", and from the launcher when the option changes.
+# Only the vertical RG43V PRO has a tested deep-sleep path. Use the
+# first compatible: the horizontal model also lists RG43V as a fallback.
 . /etc/profile
-
 mkdir -p /storage/.config/profile.d
-if [ -z "$(get_setting system.suspend.experimental)" ]; then
-  set_setting system.suspend.experimental 1
-  case "$(get_setting system.suspendmode)" in
-    ""|off) /usr/bin/suspendmode mem >/dev/null 2>&1 ;;
-  esac
-fi
+model=$(tr '\000' '\n' </proc/device-tree/compatible | head -n1)
+enabled=$(get_setting system.suspend.experimental)
+mode=$(get_setting system.suspendmode)
+auto=$(get_setting system.suspend.auto)
+case "$model" in
+  aislpc,rg43v-pro|aislpc,rg43v-pro-1024x600)
+    if [ -z "$enabled" ]; then
+      set_setting system.suspend.auto 1 || exit 1
+      case "$mode" in
+        ""|off) /usr/bin/suspendmode mem >/dev/null 2>&1 || exit 1 ;;
+      esac
+      set_setting system.suspend.experimental 1 || exit 1
+    fi
+    ;;
+  aislpc,rg52-mini|aislpc,rg43h-pro)
+    # Older builds saved 1 + mem with no provenance. Match only that
+    # pair or a marked automatic setting. The launcher marks choices 0.
+    if [ "$enabled" = 1 ] && [ "$mode" = mem ] &&
+       { [ -z "$auto" ] || [ "$auto" = 1 ]; }; then
+      set_setting system.suspend.auto 1 || exit 1
+      set_setting system.suspend.experimental 0 || exit 1
+    fi
+    ;;
+esac
 if [ "$(get_setting system.suspend.experimental)" = "1" ]; then
   cat <<CFG >/storage/.config/profile.d/030-suspend-kernel
 DEVICE_SUSPEND_KERNEL="true"
