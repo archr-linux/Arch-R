@@ -106,6 +106,7 @@ NETPLAY_SESSION_SPECTATE=0
 GOVERNOR_OVERRIDE=""
 CPU_MAX_OVERRIDE=""
 MEASURE=0
+RETRY_MGBA=0
 ENTRYSLOT=""
 ENTRYSTATE=""
 NETPLAY_SESSION_MITM=""
@@ -362,6 +363,34 @@ EOF
         fi
 }
 
+# Only an early signal from the GBA core. A netplay session requires
+# matching cores, and a requested exit has already been normalized to 0.
+function gpsp_retry() {
+  [[ "$PLATFORM" == gba && "$EMULATOR" == retroarch && "$CORE" == gpsp &&
+     -z "$NETPLAY_SESSION_MODE" && ( $1 == 139 || $1 == 132 ) && $2 -lt 15 &&
+     -f "${LIBRETRO_DIR:-/usr/lib/libretro}/mgba_libretro.so" ]]
+}
+
+function gpsp_reopen() {
+  local message
+  case "$(get_setting system.language)" in
+    pt*) message="O gpSP falhou ao iniciar. Abrindo com o mGBA." ;;
+    es*) message="gpSP falló al iniciar. Abriendo con mGBA." ;;
+    de*) message="gpSP konnte nicht starten. Wechsel zu mGBA." ;;
+    ru*) message="Ошибка запуска gpSP. Открываем в mGBA." ;;
+    zh*) message="gpSP 启动失败，正在使用 mGBA 打开。" ;;
+    *) message="gpSP failed to start. Opening with mGBA." ;;
+  esac
+  archr-toast info errors "Game Boy Advance" "$message" || :
+  # A fresh run selects 64-bit RetroArch, rebuilds the append config and
+  # never passes a gpSP state to mGBA. No persistent per-game override.
+  local args=("$ROMNAME" -Pgba --emulator=retroarch --core=mgba "--controllers=$CONTROLLERCONFIG")
+  [[ -z "$GOVERNOR_OVERRIDE" ]] || args+=("--governor=$GOVERNOR_OVERRIDE")
+  [[ -z "$CPU_MAX_OVERRIDE" ]] || args+=("--cpu-max=$CPU_MAX_OVERRIDE")
+  [[ "$MEASURE" != 1 ]] || args+=(--measure)
+  exec "$1" "${args[@]}"
+}
+
 function quit() {
         ${VERBOSE} && log $0 "Cleaning up and exiting"
         local rc=$1
@@ -388,6 +417,9 @@ function quit() {
                         ondemand
                         ;;
         esac
+        if [ "${RETRY_MGBA:-0}" = 1 ]; then
+          gpsp_reopen /usr/bin/runemu.sh
+        fi
         exit ${rc}
 }
 
@@ -1459,8 +1491,10 @@ else
         # kernel this keeps frame pacing stable when background work
         # (udev, journald, wifi) wakes up mid-frame. Same value dArkOS
         # uses for its emulators.
+        EMU_START=$SECONDS
         eval nice -n -19 ${RUNTHIS} &>>${OUTPUT_LOG}
         ret_error=$?
+        EMU_SECONDS=$((SECONDS - EMU_START))
         if [ -n "${PERF_PROBE}" ]; then
           kill -TERM "${PERF_PROBE}" 2>/dev/null
           wait "${PERF_PROBE}" 2>/dev/null
@@ -1475,13 +1509,21 @@ if [ "${ret_error}" != 0 ] && [ "$(cat "${EXIT_SHORTCUT}" 2>/dev/null)" = "$$" ]
   ${VERBOSE} && log $0 "Closed by the exit shortcut (exit ${ret_error})"
   ret_error=0
 fi
+RETRY_MGBA=0
+if gpsp_retry "$ret_error" "${EMU_SECONDS:-15}"; then
+  RETRY_MGBA=1
+fi
 azahar_check_exit "${ret_error}" "$((SECONDS - RUN_START))"
 rm -f "${EXIT_SHORTCUT}"
 [ -n "${NPU_SPEC}" ] && npu-upscale down
 # After the pause (a game that ends at once), and in the background: Wi-Fi
 # coming back must not hold the menu.
 wait "${GAME_SERVICES}" 2>/dev/null
-setsid archr-game-services resume >/dev/null 2>&1 </dev/null &
+if [ "$RETRY_MGBA" = 1 ]; then
+  archr-game-services resume >/dev/null 2>&1
+else
+  setsid archr-game-services resume >/dev/null 2>&1 </dev/null &
+fi
 
 if [ "${PLATFORM}" = "ports" ]; then
   comm -13 <(printf '%s\n' "${PORT_BINDS_BEFORE}") <(port_binds) | port_unbind
@@ -1512,7 +1554,11 @@ fi
 ### what the user changed.
 if [ "${RA_UNAPPEND}" = 1 ]; then
   if [ -f /run/archr-ra-offline/game ]; then
-    setsid archr-ra-offline finish >/dev/null 2>&1 </dev/null &
+    if [ "$RETRY_MGBA" = 1 ]; then
+      archr-ra-offline finish >/dev/null 2>&1
+    else
+      setsid archr-ra-offline finish >/dev/null 2>&1 </dev/null &
+    fi
   fi
   archr-retroarch-unappend "${RETROARCH_TEMP_CONFIG}" "${RETROARCH_APPEND_CONFIG}" ||
     log $0 "retroarch.cfg: the append config could not be taken back"
@@ -1591,6 +1637,11 @@ fi
 
 ### Disable GPU profiling
 gpu_profiling "off"
+
+# Only sync after the fallback game exits. Preserve the first crash report.
+if [ "$RETRY_MGBA" = 1 ]; then
+  quit 1
+fi
 
 ### Backup save games
 CLOUD_BACKUP=$(get_setting "cloud.backup")
