@@ -24,6 +24,10 @@ PKG_URL=""
 # upterm: archr-remote-support (Settings › System › Remote support).
 PKG_DEPENDS_TARGET="toolchain autostart mergerfs drm_tool upterm archr-splash"
 PKG_PACMAN_DEPENDS="upterm archr-splash"
+# Pull the player into upgrades of existing RK3562 cards.
+if [ "${DEVICE:-}" = "RK3562" ]; then
+  PKG_PACMAN_DEPENDS+=" arch-player"
+fi
 PKG_LONGDESC="ArcherOS Meta Package"
 PKG_TOOLCHAIN="make"
 
