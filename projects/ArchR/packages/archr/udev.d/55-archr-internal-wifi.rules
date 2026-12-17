@@ -1,0 +1,3 @@
+# Act on the device itself, before udev loads a driver for its interfaces.
+# The helper matches only the saved port, vendor and product while disabled.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{authorized}=="1", ATTR{bDeviceClass}!="09", ATTR{removable}!="removable", PROGRAM=="/usr/bin/archr-wifi-internal blocked /sys%p", ATTR{authorized}="0"

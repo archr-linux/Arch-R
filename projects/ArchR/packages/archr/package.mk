@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="146"
+PKG_REV="147"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -248,6 +248,8 @@ EOF
   chmod 0755 ${INSTALL}/usr/lib/archr/port-shims/*
   mkdir -p ${INSTALL}/etc/pacman.d/hooks
   cp ${PKG_DIR}/sources/pacman-hooks/*.hook ${INSTALL}/etc/pacman.d/hooks
+  install -Dm644 "${PKG_DIR}/sources/systemd/10-archr-internal-wifi.conf" \
+    "${INSTALL}/usr/lib/systemd/system/iwd.service.d/10-archr-internal-wifi.conf"
   # Units from system.d/ reach an updated device through image-files/
   # (scripts/build, archr-image-files), which never replaces a file a
   # package owns. A drop-in is a new, packaged file: KillMode=process lets
