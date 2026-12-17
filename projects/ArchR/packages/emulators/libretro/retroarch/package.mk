@@ -4,7 +4,7 @@
 
 PKG_NAME="retroarch"
 PKG_VERSION="bdba046fa6766380bc2457532f38e589df769aaf" # v1.22.2 + fixes
-PKG_REV="4"
+PKG_REV="5"
 PKG_SITE="https://github.com/libretro/RetroArch"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"
 PKG_LICENSE="GPLv3"
@@ -135,10 +135,16 @@ makeinstall_target() {
 
   case ${ARCH} in
     aarch64)
-      if [ -f ${ROOT}/build.${DISTRO}-${DEVICE}.arm/install_pkg/retroarch-*/usr/bin/retroarch ]; then
-        cp -vP ${ROOT}/build.${DISTRO}-${DEVICE}.arm/install_pkg/retroarch-*/usr/bin/retroarch ${INSTALL}/usr/bin/retroarch32
-        mkdir -p ${INSTALL}/usr/share/retroarch/filters/32bit/
-        cp -rvP ${ROOT}/build.${DISTRO}-${DEVICE}.arm/install_pkg/retroarch-*/usr/share/retroarch/filters/64bit/* ${INSTALL}/usr/share/retroarch/filters/32bit/
+      local arm="${ROOT}/build.${DISTRO}-${DEVICE}.arm/install_pkg/${PKG_NAME}-${PKG_VERSION}/usr"
+      # The compatibility cores cannot run under the native frontend. Never
+      # silently ship a partial update or pick up another version's binary.
+      if [ "${ENABLE_32BIT}" = true ] || [[ $DEVICE = RK3326 || $DEVICE = RK3562 ]] || [ -f "$arm/bin/retroarch" ]; then
+        [ -x "$arm/bin/retroarch" ] &&
+          LC_ALL=C readelf -h "$arm/bin/retroarch" | grep -Eq 'Machine: +ARM$' ||
+          die "${PKG_NAME}: build the matching frontend for ARCH=arm first"
+        cp -v "$arm/bin/retroarch" "$INSTALL/usr/bin/retroarch32"
+        mkdir -p "$INSTALL/usr/share/retroarch/filters/32bit"
+        cp -a "$arm/share/retroarch/filters/64bit/." "$INSTALL/usr/share/retroarch/filters/32bit/"
       fi
     ;;
   esac
