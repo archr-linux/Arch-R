@@ -4,6 +4,9 @@ PKG_NAME="ZT9101"
 PKG_REV="1"
 PKG_VERSION="ffcda8d3aa5680038c8c9840784a6db8da9fc2ba"
 PKG_SHA256="caae1055a57b3a075d1d01c43f3cb84ede5cba884ac2f9e12e19687ac102f298"
+# The driver declares GPL. nic/utility/zt_pt.h restricts use to ZTop chips
+# and imposes additional conditions on binaries. ArchR includes the XV20
+# firmware by project decision. Upstream states no firmware-specific license.
 PKG_LICENSE="GPL-2.0-or-later BSD-3-Clause custom"
 PKG_SITE="https://github.com/yjun123/ZT9101_vendor_linux_driver"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"
