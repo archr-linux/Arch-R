@@ -1559,6 +1559,12 @@ done
 /usr/bin/busybox mount --move /run /sysroot/run
 /usr/bin/busybox rm -fr /tmp
 
+# A power loss during the first upgrade from a package that owned the
+# machine ID may leave only the migration link. Recover before PID 1.
+if [ ! -s /sysroot/etc/machine-id ] && [ -s /sysroot/etc/.archr-machine-id ]; then
+  /usr/bin/busybox mv -f /sysroot/etc/.archr-machine-id /sysroot/etc/machine-id
+fi
+
 # setup kernel overlays
 /usr/bin/busybox chroot /sysroot /usr/sbin/kernel-overlays-setup
 

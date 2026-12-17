@@ -89,6 +89,13 @@ EOF
         printf 'depend = %s\n' "${needed}" >>"${pkginfo}"
     done
 
+    # Old busybox and dbus both owned etc/machine-id. Even with that path
+    # excluded, libalpm unlinks the old copy before extracting the new one.
+    local -a migration=()
+    case "$name" in
+        busybox|dbus) migration=(-C "$PWD/scripts/repo/machine-id" .INSTALL) ;;
+    esac
+
     # Pack with .PKGINFO as the FIRST tar entry; pacman/repo-add stream
     # the archive and need .PKGINFO up front to validate. Drop the "./"
     # prefix so listings match what makepkg produces.
@@ -104,7 +111,7 @@ EOF
         } > "${filelist}"
         tar --zstd -cf "${outfile}" --owner=0 --group=0 \
             "${PKG_ID_EXCLUDES[@]/#/--exclude=}" \
-            -T "${filelist}"
+            -T "${filelist}" "${migration[@]}"
         rm -f "${filelist}"
     )
     rm -f "${pkginfo}"

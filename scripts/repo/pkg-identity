@@ -14,6 +14,9 @@
 # PKG_ID_EXCLUDES: tar --exclude patterns for files never shipped.
 
 PKG_ID_EXCLUDES=(
+    # An image starts with an empty file. On a running console it belongs
+    # to systemd, including when packaging an older install_pkg tree.
+    'etc/machine-id'
     # The depmod-generated indexes are stale by construction inside a
     # package (the kernel builds them before any out-of-tree module
     # exists); shipping them wiped the joypad and WiFi drivers from
