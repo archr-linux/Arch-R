@@ -22,3 +22,17 @@ for DEVICE in RK3562 RK3326; do
     done
     echo "ok $DEVICE $name depends on $depends"
 done
+
+# Match retro_get_system_info(). CIA installers are not libretro games.
+for DEVICE in RK3326 RK3562 RK3588; do
+    . config/emulators/3ds.conf
+    case "$DEVICE" in
+        RK3326|RK3562) expected=".3ds .3dsx .app .axf .bcci .bcxi .cci .cxi .elf .z3dsx .zcci .zcxi" ;;
+        RK3588) expected=".3ds .3dsx .app .axf .cci .cxi .cia .elf .z3dsx .zcia .zcci .zcxi" ;;
+    esac
+    if [ "$SYSTEM_EXTENSION" != "$expected" ]; then
+        echo "FAIL $DEVICE 3ds catalog: $SYSTEM_EXTENSION"
+        exit 1
+    fi
+    echo "ok $DEVICE 3ds catalog"
+done
