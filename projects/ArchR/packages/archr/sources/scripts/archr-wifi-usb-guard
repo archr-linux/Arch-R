@@ -7,8 +7,9 @@
 # (iwd "connect-failed, status: 1"; an RTL8851BU stayed so all night until
 # it was replugged). In the first minutes after boot, when iwd keeps failing
 # to join while no address comes up, this re-plugs the adapter in software
-# (USB authorized 0 then 1), at most twice a boot. An access point that is
-# off or out of range makes no join attempts, so it never triggers this.
+# (USB authorized 0 then 1), at most twice in that window.
+# Some adapters see no networks and never attempt a join. For that case
+# wifictl schedules check-empty after enable, at most one reset per boot.
 # iwd runs with UseDefaultInterface=true and does not take a netdev that
 # shows up after it started ("No default interface for wiphy"): once the
 # adapter is back, iwd is restarted so it picks the new one up, as at boot.
@@ -39,7 +40,10 @@ replug() {
     local dev usb
     dev=$(wifi_dev) || return 1
     usb=$(usb_dev "${dev}") || { log "${dev} is not on USB, nothing to do"; return 1; }
-    log "${dev} fails every join: re-plugging $(basename "${usb}")"
+    if [ -n "$1" ]; then
+        [ "$dev" = "$1" ] && [ "$usb" = "$2" ] || return 1
+    fi
+    log "${dev}: re-plugging $(basename "${usb}")"
     echo 0 >"${usb}/authorized" || return 1
     sleep 2
     echo 1 >"${usb}/authorized" || return 1
@@ -53,6 +57,87 @@ replug() {
     systemctl restart iwd.service
 }
 
+# The empty-scan recovery is independent of the ten-minute join counter:
+# the radio can be present yet find no BSS and never attempt a join.
+WATCH=/run/archr-wifi-enable
+USED=/run/archr-wifi-empty-used
+
+wifi_wanted() (
+    . /etc/profile.d/001-functions
+    [ "$(get_setting wifi.enabled)" = 1 ] && [ "$(get_setting wifi.adhoc.enabled)" != 1 ]
+)
+
+eligible() {
+    local radio devices
+    [ ! -e "$USED" ] && [ -f "$WATCH" ] && [ "$(head -1 "$WATCH")" = "$token" ] || return 1
+    [ -f "$base.psk" ] || [ -f "$base.open" ] || return 1
+    [ ! -e /run/usbgadget/wifi-held ] && [ ! -e /run/archr-sleep-governors ] || return 1
+    grep -qx 'wifi=1' /run/archr-game-services 2>/dev/null && return 1
+    systemctl is-active --quiet sleep.target suspend.target systemd-suspend.service && return 1
+    wifi_wanted || return 1
+    radio=$(rfkill list wifi 2>/dev/null) || return 1
+    [[ "$radio" == *"Soft blocked: no"* && "$radio" == *"Hard blocked: no"* &&
+       "$radio" != *"blocked: yes"* ]] || return 1
+    # Never guess which of several radios the iwd list belongs to. An
+    # interface name can be reused after a physical unplug, its index changes.
+    devices=(/sys/class/net/wl*)
+    [ "${#devices[@]}" = 1 ] && [ "${devices[0]##*/}" = "$dev" ] || return 1
+    [ "$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null)" = "$index" ] || return 1
+    [ "$(usb_dev "$dev")" = "$usb" ] && [ "$(cat "$usb/authorized")" = 1 ] || return 1
+    ! connected "$dev"
+}
+
+idle_station() {
+    local show
+    show=$(timeout -k 1 5 iwctl station "$dev" show 2>/dev/null) || return 1
+    grep -qE '^[[:space:]]*State[[:space:]]+disconnected[[:space:]]*$' <<< "$show" &&
+        grep -qE '^[[:space:]]*Scanning[[:space:]]+no[[:space:]]*$' <<< "$show"
+}
+
+empty_list() {
+    local list
+    # The plain helper exits 0 even on D-Bus failure.
+    list=$(timeout -k 1 10 /usr/bin/iwd_get-networks --detail 2>/dev/null) && [ -z "$list" ]
+}
+
+check_empty() {
+    local token index cursor base dev usb history dump i
+    [ -n "$1" ] && [ -f "$WATCH" ] && [ ! -e "$USED" ] || return 0
+    {
+        read -r token && read -r index && read -r cursor && IFS= read -r base
+    } < "$WATCH" || return 0
+    [ "$token" = "$1" ] || return 0
+    dev=$(wifi_dev) || return 0
+    usb=$(usb_dev "$dev") || return 0
+    eligible && idle_station && empty_list || return 0
+
+    # Confirm the empty cache with a completed scan. Busy, a lost
+    # station or a failed query never counts as an empty result.
+    timeout -k 1 5 iwctl station "$dev" scan >/dev/null 2>&1 || return 0
+    for i in $(seq 1 10); do
+        sleep 1
+        idle_station && break
+    done
+    idle_station && empty_list || return 0
+    dump=$(timeout -k 1 5 iw dev "$dev" scan dump 2>/dev/null) || return 0
+    [ -z "$dump" ] || return 0
+    history=$(journalctl -b -u iwd -o cat --no-pager --after-cursor="$cursor" 2>/dev/null) || return 0
+    # A successful join followed by a drop also ends this window. An
+    # explicit iwctl disconnect can leave autoconnect without ever joining.
+    if grep -Eq -e 'event: (connected|roaming)' \
+                -e 'event: state, old: .*, new: (connected|roaming|ft-roaming|fw-roaming|disconnecting)' \
+                -e 'event: state, old: autoconnect_[^,]*, new: disconnected' <<< "$history"; then
+        return 0
+    fi
+    eligible && idle_station || return 0
+    # Claim the one attempt before touching the USB device, even if restart fails.
+    mkdir "$USED" 2>/dev/null || return 0
+    log "$dev saw no networks for 90 s after enable"
+    replug "$dev" "$usb"
+}
+
+[ "$1" = check-empty ] && { check_empty "$2"; exit $?; }
+
 [ "$1" = replug ] && { replug; exit $?; }
 
 resets=0
@@ -62,6 +147,9 @@ while read -r -t $((WINDOW_S - (SECONDS - start) > 0 ? WINDOW_S - (SECONDS - sta
     [ $((SECONDS - start)) -ge "${WINDOW_S}" ] && break
     case "${line}" in
         *connect-failed*) fails=$((fails + 1)) ;;
+        # iwd 3.12 logs the transition, including the state we just left.
+        *"event: state, old: "*", new: connected"|*"event: state, old: "*", new: roaming"|\
+        *"event: state, old: "*", new: ft-roaming"|*"event: state, old: "*", new: fw-roaming"|\
         *"event: connected"*|*"event: roaming"*) fails=0 ;;
         *) continue ;;
     esac

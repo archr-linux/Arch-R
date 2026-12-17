@@ -66,6 +66,37 @@ set_usb_wifi_mux() {
   done
 }
 
+# Every enable (including 099-networkservices at boot) gets its own
+# observation window. The launcher saves wifi.enabled *after* enable exits,
+# so the guard checks that setting at expiry. A stale timer has no authority
+# after disable, a voluntary disconnect or a newer enable.
+WIFI_WATCH=/run/archr-wifi-enable
+case "$1" in
+  enable|disable|boot-off|disconnect|forget) rm -f "$WIFI_WATCH" ;;
+esac
+
+arm_wifi_guard() {
+  local base index cursor tmp token
+  [ -n "$SSID" ] && [ "$WIFI_TYPE" != 1 ] || return 0
+  [ ! -e /run/archr-wifi-empty-used ] || return 0
+  base="/var/lib/iwd/$(encode_iwd_name "$SSID")"
+  [ -f "$base.psk" ] || [ -f "$base.open" ] || return 0
+  read -r index < "/sys/class/net/$WIFI_DEV/ifindex" || return 0
+  # A handheld's wall clock can jump when time is restored or synced.
+  cursor=$(journalctl -b -n 1 -o cat --no-pager --show-cursor 2>/dev/null |
+           sed -n 's/^-- cursor: //p' | tail -1)
+  [ -n "$cursor" ] || return 0
+  tmp=$(mktemp "$WIFI_WATCH.XXXXXX") || return 0
+  token=${tmp##*.}
+  if ! printf '%s\n' "$token" "$index" "$cursor" "$base" > "$tmp" ||
+     ! mv -f "$tmp" "$WIFI_WATCH"; then
+    rm -f "$tmp"
+    return 0
+  fi
+  systemd-run --quiet --collect --on-active=90s --timer-property=AccuracySec=1s \
+    /usr/bin/archr-wifi-usb-guard check-empty "$token" || :
+}
+
 # Exit the script if the WiFi device isn't available. Non-zero, so a UI
 # can tell "no adapter" from success; the boot and sleep callers ignore
 # the status. "enable" first undoes what "disable" did: on a board whose
@@ -213,116 +244,127 @@ list_wifi() {
   /usr/bin/iwd_get-networks
 }
 
-connect_wifi() {
-  wait_for_wifi
+# Keep iwd's enriched profile on boot and when the UI sends the saved
+# password back. The key in system.cfg may be stale or missing altogether.
+saved_iwd_profile() {
+  [ -f "$PROFILE.8021x" ] && return 0
+  if [ "$PSK_GIVEN" = 0 ]; then
+    [ -f "$PROFILE.psk" ] || [ -f "$PROFILE.open" ]
+  elif [ -z "$PSK" ]; then
+    [ -f "$PROFILE.open" ]
+  else
+    grep -qxF "Passphrase=$PSK" "$PROFILE.psk" 2>/dev/null ||
+      { [[ "$PSK" =~ ^[0-9a-fA-F]{64}$ ]] &&
+        grep -qixF "PreSharedKey=$PSK" "$PROFILE.psk" 2>/dev/null; }
+  fi
+}
 
-  iwctl device ${WIFI_DEV} set-property Mode station >/dev/null 2>&1
+write_iwd_profile() {
+  local tmp type=open other=psk legacy content='[Security]'
+  if [ -n "$PSK" ]; then
+    type=psk
+    other=open
+    content+=$'\nPassphrase='"$PSK"
+  fi
+  # mktemp creates a private file (0600). The iwd watch ignores the
+  # temporary name and sees the complete profile at rename.
+  tmp=$(mktemp "$IWD_DIR/.profile.XXXXXX") || return 1
+  if ! printf '%s\n' "$content" > "$tmp" ||
+     ! mv -f "$tmp" "$PROFILE.$type"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  PROFILE_CHANGED=1
+  # Remove obsolete profiles only after the new one is in place.
+  rm -f "$PROFILE.$other" || return 1
+  legacy="$IWD_DIR/$(legacy_iwd_name "$SSID")"
+  if [ "$legacy" != "$PROFILE" ]; then
+    rm -f "$legacy.psk" "$legacy.open" || return 1
+  fi
+}
+
+# Read one station snapshot for both the scan and the association checks.
+station_status() {
+  local show field value
+  STATE= NET= SCANNING=
+  show=$(iwctl station "$WIFI_DEV" show 2>/dev/null) || return 1
+  while read -r field value; do
+    case "$field" in
+      State) STATE="$value" ;;
+      Scanning) SCANNING="$value" ;;
+      Connected) NET="${value#network}"; NET="${NET#"${NET%%[![:space:]]*}"}" ;;
+    esac
+  done <<< "$show"
+  [ -n "$STATE" ]
+}
+
+connected_to_target() {
+  [ "$STATE" = connected ] && [ "$NET" = "$SSID" ]
+}
+
+connect_wifi() {
+  local IWD_DIR=/var/lib/iwd PROFILE PROFILE_CHANGED=0 SAVED=0
+  local STATE NET SCANNING i PSK_LEN
+  [ -n "$SSID" ] || return 1
+  PROFILE="$IWD_DIR/$(encode_iwd_name "$SSID")"
+  wait_for_wifi
+  iwctl device "$WIFI_DEV" set-property Mode station >/dev/null 2>&1
   sleep 1
 
-  # Validar a passphrase. WPA-PSK exige 8..63 bytes de printable ASCII
-  # ou exatamente 64 hex chars. Um PSK fora desse intervalo faz iwd
-  # rejeitar o profile e o iwctl connect ficar esperando passphrase via
-  # stdin — wifictl não tem TTY, então o iwctl trava até o timeout do
-  # autoconnect (30+s). Falhar cedo dá feedback útil para a UI no ES.
-  if [ -n "${PSK}" ]; then
-    PSK_LEN=$(printf '%s' "${PSK}" | wc -c)
-    if [ "${PSK_LEN}" -lt 8 ] || [ "${PSK_LEN}" -gt 63 ]; then
-      if [ "${PSK_LEN}" -ne 64 ] || ! printf '%s' "${PSK}" | grep -qE '^[0-9a-fA-F]{64}$'; then
-        echo "wifictl: passphrase has ${PSK_LEN} bytes; WPA-PSK accepts 8-63 printable bytes or 64 hex chars" >&2
+  if saved_iwd_profile; then
+    SAVED=1
+  elif [ -n "$PSK" ]; then
+    PSK_LEN=$(printf '%s' "$PSK" | wc -c)
+    if [ "$PSK_LEN" -lt 8 ] || [ "$PSK_LEN" -gt 63 ]; then
+      if [[ ! "$PSK" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        echo "wifictl: passphrase has $PSK_LEN bytes; WPA-PSK accepts 8-63 printable bytes or 64 hex chars" >&2
         return 2
       fi
     fi
   fi
-
-  IWD_NAME=$(encode_iwd_name "${SSID}")
-  IWD_NAME_LEGACY=$(legacy_iwd_name "${SSID}")
-
-  # Create iwd network profile for persistent connection
-  IWD_DIR="/var/lib/iwd"
-  mkdir -p "${IWD_DIR}"
-  # Limpa o perfil do outro tipo (rede que passou de aberta para PSK ou o
-  # contrário; sem o rm o iwd pode preferir o conflitante) e o do nome
-  # antigo. O do mesmo tipo não sai aqui: write_iwd_profile o substitui
-  # inteiro, e só quando a senha mudou.
-  if [ -n "${PSK}" ]; then
-    rm -f "${IWD_DIR}/${IWD_NAME}.open" 2>/dev/null
-  else
-    rm -f "${IWD_DIR}/${IWD_NAME}.psk" 2>/dev/null
-  fi
-  if [ "${IWD_NAME_LEGACY}" != "${IWD_NAME}" ]; then
-    rm -f "${IWD_DIR}/${IWD_NAME_LEGACY}.psk" "${IWD_DIR}/${IWD_NAME_LEGACY}.open" 2>/dev/null
-  fi
-  # Gravar e apagar o profile são funções porque o caminho de rede oculta,
-  # mais abaixo, precisa fazer as duas coisas depois desta etapa.
-  write_iwd_profile() {
-    # Rede corporativa 802.1X: o perfil precisa de método EAP, identidade
-    # e às vezes certificado da CA, campos que a tela de Wi-Fi do ES não
-    # coleta. Quem usa esse tipo de rede coloca o arquivo à mão em
-    # /storage/.cache/iwd/<nome>.8021x, e o iwd o encontra sozinho:
-    # known_networks_find() casa por SSID E tipo de segurança, e o tipo
-    # vem do RSN IE que o AP anuncia, não do que gravamos aqui.
-    #
-    # Nesse caso não gravamos .psk nem .open. O arquivo seria ignorado
-    # pelo iwd de qualquer forma, e só serviria para deixar uma senha em
-    # texto claro no disco sem utilidade nenhuma.
-    if [ -f "${IWD_DIR}/${IWD_NAME}.8021x" ]; then
-      echo "wifictl: perfil 802.1X existente para '${SSID}', mantido como está" >&2
-      return 0
+  # A boot without a profile can seed one from system.cfg, but is never
+  # a request to provision a hidden network.
+  if [ "$SAVED" = 0 ]; then
+    mkdir -p "$IWD_DIR" || return 1
+    if [ "$PSK_GIVEN" = 0 ]; then
+      write_iwd_profile || return 1
     fi
-    if [ -n "${PSK}" ]; then
-      # umask 077 antes do printf garante que o profile (com a senha em
-      # texto) não fique world-readable em /var/lib/iwd.
-      #
-      # Depois da 1ª conexão o iwd regrava o perfil (PreSharedKey, SAE-PT),
-      # mantendo a Passphrase. Com a mesma senha não há o que mudar, e
-      # reescrever durante a autoconexão que o iwd já começou ao voltar o
-      # rádio fazia ele ler o arquivo pela metade ("Error loading") e
-      # desistir da rede. Quando grava, grava ao lado e renomeia: o iwd
-      # nunca vê o perfil incompleto.
-      grep -qxF "Passphrase=${PSK}" "${IWD_DIR}/${IWD_NAME}.psk" 2>/dev/null && return 0
-      ( umask 077; printf '[Security]\nPassphrase=%s\n' "${PSK}" > "${IWD_DIR}/.${IWD_NAME}.psk.tmp" ) &&
-        mv -f "${IWD_DIR}/.${IWD_NAME}.psk.tmp" "${IWD_DIR}/${IWD_NAME}.psk"
-    else
-      [ -f "${IWD_DIR}/${IWD_NAME}.open" ] && return 0
-      printf '[Security]\n' > "${IWD_DIR}/.${IWD_NAME}.open.tmp" &&
-        mv -f "${IWD_DIR}/.${IWD_NAME}.open.tmp" "${IWD_DIR}/${IWD_NAME}.open"
-    fi
-    PROFILE_CHANGED=1
-  }
+  fi
 
-  remove_iwd_profile() {
-    rm -f "${IWD_DIR}/${IWD_NAME}.psk" "${IWD_DIR}/${IWD_NAME}.open" 2>/dev/null
-  }
-
-  # Verdadeiro só quando a estação está associada à rede que foi pedida.
-  # "State: connected" sozinho não serve: se a estação já estava em outra
-  # rede, o teste daria sucesso falso.
-  connected_to_target() {
-    local show state net
-    show=$(iwctl station ${WIFI_DEV} show 2>/dev/null)
-    state=$(printf '%s\n' "${show}" | awk '/^[[:space:]]*State[[:space:]]/ {print $NF}')
-    net=$(printf '%s\n' "${show}" | sed -n 's/^[[:space:]]*Connected network[[:space:]]*//p')
-    net="${net#"${net%%[![:space:]]*}"}"
-    net="${net%"${net##*[![:space:]]}"}"
-    [ "${state}" = "connected" ] && [ "${net}" = "${SSID}" ]
-  }
-
-  write_iwd_profile
-
-  # Scan até o SSID aparecer na lista do iwd. O sleep fixo de 2s falhava
-  # em dongles USB lentos (o iwctl connect retorna "network not found" se
-  # a rede ainda não está nos resultados de scan) e o usuário via só um
-  # "network error" genérico no ES. Até ~12s de scan antes de desistir;
-  # tenta conectar mesmo assim (a rede pode ser oculta).
-  SSID_SEEN=0
+  # --detail reports D-Bus errors and escapes the SSID in its first
+  # column. A substring match (Lab vs Lab2) is not a scan hit.
+  local name list pending=0 SSID_SEEN=unknown
+  name=${SSID//\\/\\\\}
+  name=${name//$'\t'/\\t}
+  name=${name//$'\n'/\\n}
+  name=${name//$'\r'/\\r}
+  station_status
   for i in $(seq 1 6); do
-    iwctl station ${WIFI_DEV} scan >/dev/null 2>&1
+    if [ "$SAVED" = 1 ]; then
+      connected_to_target && return 0
+      case "$STATE" in connecting|roaming) break ;; esac
+    fi
+    SSID_SEEN=unknown
+    if [ "$pending" = 0 ] && iwctl station "$WIFI_DEV" scan >/dev/null 2>&1; then
+      pending=1
+    fi
     sleep 2
-    if /usr/bin/iwd_get-networks 2>/dev/null | grep -qF "${SSID}"; then
+    station_status || continue
+    [ "$pending" = 1 ] && [ "$SCANNING" = no ] || continue
+    pending=0
+    list=$(/usr/bin/iwd_get-networks --detail 2>/dev/null) || continue
+    if cut -f1 <<< "$list" | grep -qxF -- "$name"; then
       SSID_SEEN=1
       break
     fi
+    SSID_SEEN=0
   done
+
+  # Autoconnect can finish provisioning while we scan. Recheck before
+  # treating the request as new or replacing a saved profile.
+  if [ "$SAVED" = 0 ] && [ "$PSK_GIVEN" = 1 ] && saved_iwd_profile; then
+    SAVED=1
+  fi
 
   # Loga a saída real do iwctl connect: é a única evidência de POR QUE a
   # associação falhou (senha errada, rede WPA1/TKIP sem suporte no iwd,
@@ -330,74 +372,56 @@ connect_wifi() {
   CONNECT_LOG="/var/log/wifictl.log"
   {
     echo "== $(date '+%F %T') connect ssid='${SSID}' dev=${WIFI_DEV} seen_in_scan=${SSID_SEEN}"
-    if [ "${SSID_SEEN}" = "1" ]; then
-      # --dont-ask é o que evita a pior falha possível aqui. Sem ele, se
-      # o iwd não aceitar o profile por qualquer motivo, o iwctl pede a
-      # passphrase pelo stdin; wifictl não tem TTY, então em vez de um
-      # erro o usuário recebe um travamento até o timeout.
-      # Logo depois de o rádio voltar (rfkill unblock), o primeiro connect
-      # pode falhar com "Operation failed" enquanto o driver se acomoda
-      # (visto com o 8188eu: falhava e a rede salva parecia esquecida).
-      # Uma segunda tentativa, depois de uma pausa e de uma nova varredura,
-      # passa. Só uma: senha errada também dá "Operation failed", e repetir
-      # mais vezes só atrasaria o erro verdadeiro.
-      # O iwd pode já ter se conectado sozinho (autoconexão ao voltar o
-      # rádio): aí não há o que pedir, só a espera abaixo.
-      # Só vale com o perfil intacto: com credencial nova, uma associação
-      # que já existe, ou que a autoconexão ainda está fazendo, usa a antiga
-      # e não prova nada. Interrompe em qualquer estado (desconectada, o
-      # disconnect só responde que não havia nada) e testa a nova.
-      if [ "${PROFILE_CHANGED}" = "1" ]; then
-        iwctl station ${WIFI_DEV} disconnect >/dev/null 2>&1
+    if [ "$SAVED" = 1 ] && connected_to_target; then
+      return 0
+    elif [ "$SAVED" = 1 ] && [[ "$STATE" = connecting || "$STATE" = roaming ]]; then
+      echo "== aguardando associação do iwd"
+    elif [ "$SSID_SEEN" = 1 ]; then
+      if [ "$SAVED" = 0 ] && [ "$PROFILE_CHANGED" = 0 ]; then
+        write_iwd_profile || return 1
+      fi
+      # An existing association cannot prove the new credentials.
+      if [ "$PROFILE_CHANGED" = 1 ]; then
+        iwctl station "$WIFI_DEV" disconnect >/dev/null 2>&1
         sleep 1
       fi
-      if [ "${PROFILE_CHANGED}" != "1" ] && connected_to_target; then
-        echo "== já conectado pelo iwd"
-      elif ! IWCTL_TIMEOUT=30 iwctl --dont-ask station ${WIFI_DEV} connect "${SSID}" 2>&1 &&
-         ! connected_to_target; then
-        echo "== primeira tentativa falhou, tentando de novo"
+      if ! IWCTL_TIMEOUT=30 iwctl --dont-ask station "$WIFI_DEV" connect "$SSID" 2>&1; then
+        # Slow USB adapters may need a second try after rfkill unblock.
         sleep 3
-        iwctl station ${WIFI_DEV} scan >/dev/null 2>&1
-        sleep 2
-        IWCTL_TIMEOUT=30 iwctl --dont-ask station ${WIFI_DEV} connect "${SSID}" 2>&1
+        station_status
+        if ! connected_to_target && [ "$STATE" != connecting ]; then
+          echo "== primeira tentativa falhou, tentando de novo"
+          iwctl station "$WIFI_DEV" scan >/dev/null 2>&1
+          sleep 2
+          IWCTL_TIMEOUT=30 iwctl --dont-ask station "$WIFI_DEV" connect "$SSID" 2>&1
+        fi
+      fi
+    elif [ "$SSID_SEEN" = 0 ] && [ "$SAVED" = 0 ] && [ "$PSK_GIVEN" = 1 ]; then
+      # Only a new user request or an explicit credential change can
+      # provision a hidden network. iwd rejects already provisioned SSIDs.
+      echo "== não vista na varredura, tentando como rede oculta"
+      if [ -f "$PROFILE.psk" ] || [ -f "$PROFILE.open" ]; then
+        rm -f "$PROFILE.psk" "$PROFILE.open" || return 1
+        sleep 1
+      fi
+      if [ -n "$PSK" ]; then
+        IWCTL_TIMEOUT=30 iwctl --passphrase "$PSK" --dont-ask \
+          station "$WIFI_DEV" connect-hidden "$SSID" 2>&1
+      else
+        IWCTL_TIMEOUT=30 iwctl --dont-ask station "$WIFI_DEV" connect-hidden "$SSID" 2>&1
+      fi
+      station_status
+      if ! connected_to_target && [ "$STATE" != connecting ]; then
+        echo "== connect-hidden não pegou, voltando ao connect comum"
+        write_iwd_profile || return 1
+        sleep 1
+        IWCTL_TIMEOUT=30 iwctl --dont-ask station "$WIFI_DEV" connect "$SSID" 2>&1
       fi
     else
-      # A rede não apareceu em ~12s de varredura, e o caso provável é
-      # rede oculta. Para essas o connect comum não serve: um AP oculto
-      # só responde a probe request dirigida, com o SSID exato dentro, e
-      # o iwd só monta essa probe em ConnectHiddenNetwork
-      # (src/station.c). O Hidden=true do profile não substitui isso;
-      # ele apenas torna a varredura periódica ativa, ainda com SSID
-      # curinga, que um AP oculto ignora.
-      #
-      # ConnectHiddenNetwork recusa com "already provisioned" quando a
-      # rede já é conhecida, então o profile recém-gravado precisa sair
-      # da frente, e o iwd precisa de um instante para perceber via
-      # inotify. Dando certo, o próprio iwd regrava o profile, já com
-      # Hidden=true, e as reconexões seguintes funcionam sozinhas.
-      #
-      # A passphrase vai por argumento porque connect-hidden não lê
-      # profile nenhum. Ela fica visível em ps durante a chamada. O
-      # aparelho roda tudo como root e não é multiusuário, mas o dado
-      # é esse e não vale escondê-lo.
-      echo "== não vista na varredura, tentando como rede oculta"
-      remove_iwd_profile
-      sleep 1
-      if [ -n "${PSK}" ]; then
-        IWCTL_TIMEOUT=30 iwctl --passphrase "${PSK}" --dont-ask \
-          station ${WIFI_DEV} connect-hidden "${SSID}" 2>&1
-      else
-        IWCTL_TIMEOUT=30 iwctl --dont-ask station ${WIFI_DEV} connect-hidden "${SSID}" 2>&1
-      fi
-      # Se a rede não era oculta e sim uma varredura que simplesmente
-      # não a alcançou, o connect-hidden falha. Restaura o profile e
-      # tenta o caminho comum antes de desistir.
-      if ! connected_to_target; then
-        echo "== connect-hidden não pegou, voltando ao connect comum"
-        write_iwd_profile
-        sleep 1
-        IWCTL_TIMEOUT=30 iwctl --dont-ask station ${WIFI_DEV} connect "${SSID}" 2>&1
-      fi
+      # iwd keeps scanning for known networks, including Hidden=true.
+      # Unlinking one here would make its watch forget the network.
+      echo "== sem resultado para a rede, aguardando varredura periódica do iwd"
+      return 1
     fi
   } >> "${CONNECT_LOG}"
 
@@ -410,13 +434,7 @@ connect_wifi() {
   # sozinho na tentativa seguinte, ~45s depois do início (R36S local,
   # 2026-11-15: desistíamos 4s antes de ele conectar).
   for i in $(seq 1 50); do
-    SHOW=$(iwctl station ${WIFI_DEV} show 2>/dev/null)
-    STATE=$(printf '%s\n' "${SHOW}" | awk '/^[[:space:]]*State[[:space:]]/ {print $NF}')
-    NET=$(printf '%s\n' "${SHOW}" | sed -n 's/^[[:space:]]*Connected network[[:space:]]*//p')
-    # Trim espaços ao redor do nome da rede
-    NET="${NET#"${NET%%[![:space:]]*}"}"
-    NET="${NET%"${NET##*[![:space:]]}"}"
-    if [ "${STATE}" = "connected" ] && [ "${NET}" = "${SSID}" ]; then
+    if station_status && connected_to_target; then
       echo "== $(date '+%F %T') connected to '${SSID}'" >> "${CONNECT_LOG}"
       return 0
     fi
@@ -533,6 +551,7 @@ case "${1}" in
     rfkill unblock wifi
     # Already switched back above when the adapter was missing: once only.
     [ "${MUX_RESTORED}" = "1" ] || set_usb_wifi_mux 0
+    arm_wifi_guard
     ;;
   disable)
     rfkill block wifi
