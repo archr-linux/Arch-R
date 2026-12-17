@@ -38,20 +38,21 @@ function config_value() {
 # get_setting KEY [SYSTEM [ROM]]: the first non-empty of SYSTEM["ROM"].KEY,
 # SYSTEM.KEY, system.KEY, KEY, then global.KEY.
 function get_setting() {
-  local value key keys=()
+  # One awk pass for every candidate key (was one awk per key: four for a
+  # key the config lacks, the usual case for a default). Same answer: the
+  # first line of each key, the first non-empty in this order, else the
+  # global line as it is (empty included), else nothing.
+  local keys=()
   [ -n "${2:-}" ] && [ -n "${3:-}" ] && keys+=("${2}[\"${3}\"].${1}")
   [ -n "${2:-}" ] && keys+=("${2}.${1}")
-  keys+=("system.${1}" "${1}")
-  for key in "${keys[@]}"
-  do
-    value=$(config_value "${key}")
-    if [ -n "${value}" ]
-    then
-      echo "${value}"
-      return
-    fi
-  done
-  config_value "global.${1}"
+  keys+=("system.${1}" "${1}" "global.${1}")
+  KEYS="$(printf '%s\n' "${keys[@]}")" awk '
+    BEGIN { n = split(ENVIRON["KEYS"], k, "\n"); if (k[n] == "") n-- }
+    { for (i = 1; i <= n; i++)
+        if (!(i in seen) && index($0, k[i] "=") == 1) {
+          seen[i] = 1; v[i] = substr($0, length(k[i]) + 2) } }
+    END { for (i = 1; i < n; i++) if (v[i] != "") { print v[i]; exit }
+          if (n in seen) print v[n] }' "${J_CONF}"
 }
 
 function wait_lock() {

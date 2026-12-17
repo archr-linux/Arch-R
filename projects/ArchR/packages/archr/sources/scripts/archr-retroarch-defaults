@@ -9,6 +9,15 @@
 # while it still holds the old factory value, so what the user chose in
 # the launcher stays; RetroArch's own settings take over for the rest.
 
+# Both steps done (every boot after the first): leave before sourcing the
+# profile, which cost more than this check, in the boot's 001-setup.
+CONF_FAST="${SETSETTINGS_CONF:-/storage/.config/system/configs/system.cfg}"
+if grep -qx 'migration.retroarch_defaults=1' "${CONF_FAST}" 2>/dev/null &&
+  grep -qx 'migration.retroarch_menu=1' "${CONF_FAST}" 2>/dev/null
+then
+  exit 0
+fi
+
 # shellcheck source=/dev/null
 . "${SETSETTINGS_PROFILE:-/etc/profile}"
 

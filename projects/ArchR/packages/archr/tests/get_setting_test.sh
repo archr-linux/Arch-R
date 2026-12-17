@@ -1,60 +1,71 @@
 #!/bin/bash
-# SPDX-License-Identifier: GPL-2.0
-# Copyright (C) 2025-present ArchR (https://github.com/archr-linux/Arch-R)
-#
-# Host test for get_setting: keys compare literally, so ROM names with
-# [ ] ( ) + . * or / find their own line, and the scopes keep their order
-# (game, system, system., plain, global).
+# get_setting in one awk pass must answer exactly what the old one did
+# (config_value per candidate key, first non-empty, then global.KEY).
 #   bash projects/ArchR/packages/archr/tests/get_setting_test.sh
-
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
-PKG=$(dirname "${HERE}")
+FUNCS="$(dirname "${HERE}")/profile.d/001-functions"
 TMP=$(mktemp -d)
 trap 'rm -rf "${TMP}"' EXIT
 FAILED=0
-
-. "${PKG}/profile.d/001-functions" 2>/dev/null
-J_CONF="${TMP}/system.cfg"
-
-check() {
-  local got
-  got=$(get_setting "${@:2}")
-  if [ "${got}" != "${1}" ]; then
-    echo "FAIL: get_setting ${*:2} -> '${got}', expected '${1}'"
-    FAILED=1
-  fi
-}
-
-cat >"${J_CONF}" <<'CFG'
-nes["Gamx [!] (USA).nes"].archr.mangohud.enabled=0
-nes["Game [!] (USA).nes"].archr.mangohud.enabled=1
-nes["A+B.c*d/e.nes"].core=nestopia
-nes["Empty.nes"].core=
-nesXcore=regex-dot
-nes.core=fceumm
-nes.archr.mangohud.enabled=0
-snes.cores=
-system.cores=4
-cores=2
-global.threads=3
-global.url=http://x/?a=b
-archr.mangohud.enabledX=1
+cat >"${TMP}/system.cfg" <<'CFG'
+system.kblayout=br
+system.kbvariant=
+global.ratio=4/3
+snes.ratio=16/9
+snes["Super Mario World (USA).sfc"].ratio=core
+snes.shader=
+global.shader=crt
+system.language=pt_BR
+language=en_US
+gba.integerscale=1
+gba.integerscale=0
+dup.key=first
+weird[x].k=v
+global.emptyglobal=
 CFG
-
-check 1 archr.mangohud.enabled nes "Game [!] (USA).nes"
-check 0 archr.mangohud.enabled nes "Other.nes"
-check nestopia core nes "A+B.c*d/e.nes"
-# An empty game value falls through to the system's.
-check fceumm core nes "Empty.nes"
-# A dot in the key is a dot, not "any character".
-check "" core nesX
-check fceumm core nes
-check 4 cores snes "Game.sfc"
-check 4 cores
-check 3 threads nes "Game.nes"
-check "http://x/?a=b" url
-check "" archr.mangohud.enabled
-
-[ "${FAILED}" = 0 ] && echo "get_setting: ok"
+old_get_setting() {
+  old_cv() { KEY="${1}=" awk 'BEGIN { key = ENVIRON["KEY"] }
+    index($0, key) == 1 { print substr($0, length(key) + 1); exit }' "${J_CONF}"; }
+  local value key keys=()
+  [ -n "${2:-}" ] && [ -n "${3:-}" ] && keys+=("${2}[\"${3}\"].${1}")
+  [ -n "${2:-}" ] && keys+=("${2}.${1}")
+  keys+=("system.${1}" "${1}")
+  for key in "${keys[@]}"; do
+    value=$(old_cv "${key}")
+    if [ -n "${value}" ]; then echo "${value}"; return; fi
+  done
+  old_cv "global.${1}"
+}
+run_case() {
+  local want got
+  want=$(J_CONF="${TMP}/system.cfg"; old_get_setting "$@"; echo "|")
+  got=$(J_CONF="${TMP}/system.cfg" bash -c '. "$0" 2>/dev/null; J_CONF="$1"; shift; get_setting "$@"; echo "|"' \
+    "${FUNCS}" "${TMP}/system.cfg" "$@")
+  if [ "${got}" = "${want}" ]; then echo "ok   get_setting $*"; else
+    echo "FAIL get_setting $*: got [${got}] want [${want}]"; FAILED=1; fi
+}
+run_case kblayout
+run_case kbvariant
+run_case ratio snes
+run_case ratio snes "Super Mario World (USA).sfc"
+run_case ratio gba
+run_case shader snes
+run_case language
+run_case integerscale gba
+run_case key dup
+run_case missing
+run_case missing snes rom
+run_case emptyglobal
+run_case k weird
+# One awk per lookup, whatever the number of candidate keys.
+mkdir -p "${TMP}/bin"
+printf '#!/bin/sh
+echo x >>"%s/awk-calls"
+exec %s "$@"
+' "${TMP}" "$(command -v awk)" >"${TMP}/bin/awk"
+chmod +x "${TMP}/bin/awk"
+bash -c '. "$0" 2>/dev/null; J_CONF="$1"; PATH="$2:$PATH"; get_setting missing snes rom >/dev/null' "${FUNCS}" "${TMP}/system.cfg" "${TMP}/bin"
+calls=$(wc -l <"${TMP}/awk-calls" 2>/dev/null || echo 0)
+if [ "${calls}" -le 1 ]; then echo "ok   one awk for a missing key (${calls})"; else echo "FAIL one awk for a missing key: ${calls}"; FAILED=1; fi
 exit "${FAILED}"

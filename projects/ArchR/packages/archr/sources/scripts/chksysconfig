@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0
 # Copyright (C) 2023 JELOS (https://github.com/JustEnoughLinuxOS)
 
-. /etc/profile
+# No /etc/profile: nothing here reads it (grep, cp, rsync), and in the
+# boot's 001-setup sourcing it cost more than the check itself.
 
 CFG_PATH="/storage/.config/system/configs"
 

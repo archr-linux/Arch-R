@@ -25,7 +25,18 @@ for CONFIG in /storage/.config/profile.d/*; do
     # counted in one read: comparing the size with and without them read
     # the file twice, and a file its quirk was still writing grew between
     # the two and was set aside too (Arch-R#57, and the R36S itself).
-    if [ "$(tr -cd '\000' <"${CONFIG}" | wc -c)" -ne 0 ]; then
+    # In bash the read itself finds them: with NUL as the delimiter it
+    # succeeds only when there is one. No tr|wc pipeline per file: that
+    # was ~80% of the profile (~0.3 s on an R36S, more during the boot,
+    # and the boot, the launcher session and every game source it).
+    if [ -n "${BASH_VERSION}" ]; then
+      if read -r -d '' ARCHR_PROFILE_NUL <"${CONFIG}"; then
+        unset ARCHR_PROFILE_NUL
+        mv -f "${CONFIG}" "${CONFIG}.broken" 2>/dev/null
+        continue
+      fi
+      unset ARCHR_PROFILE_NUL
+    elif [ "$(tr -cd '\000' <"${CONFIG}" | wc -c)" -ne 0 ]; then
       mv -f "${CONFIG}" "${CONFIG}.broken" 2>/dev/null
       continue
     fi

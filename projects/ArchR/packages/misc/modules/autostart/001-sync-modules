@@ -3,7 +3,31 @@
 # Copyright (C) 2023 JELOS (https://github.com/JustEnoughLinuxOS)
 
 # Minimal OS variable loading for performance
-. /etc/profile.d/001-functions
+. "${SYNC_MODULES_FUNCTIONS:-/etc/profile.d/001-functions}"
 
 ### Built-in Tools refreshed, the user's own kept (issue #54).
-/usr/bin/archr-sync-modules
+### The sync is Python (~0.6 s idle on an R36S, ~2 s under the boot's load,
+### the last but one script of phase B) and changes nothing when neither
+### side changed since it last worked: an update, a Store module or a file
+### the user added or removed changes one of the two listings below.
+SRC="${SYNC_MODULES_SRC:-/usr/config/modules}"
+DST="${SYNC_MODULES_DST:-/storage/.config/modules}"
+STAMP="${SYNC_MODULES_STAMP:-/storage/.cache/archr-sync-modules.stamp}"
+BIN="${SYNC_MODULES_BIN:-/usr/bin/archr-sync-modules}"
+
+modules_state() {
+  { find "${SRC}" -printf 'S %P\t%T@\t%s\n' 2>/dev/null
+    find "${DST}" -printf 'D %P\t%T@\t%s\n' 2>/dev/null
+  } | LC_ALL=C sort | cksum
+}
+
+state=$(modules_state)
+if [ -s "${STAMP}" ] && [ "$(cat "${STAMP}")" = "${state}" ]; then
+  exit 0
+fi
+
+"${BIN}" || exit $?
+
+# What the sync left is the state the next boot compares with.
+mkdir -p "${STAMP%/*}" &&
+  modules_state >"${STAMP}.tmp" && mv -f "${STAMP}.tmp" "${STAMP}"

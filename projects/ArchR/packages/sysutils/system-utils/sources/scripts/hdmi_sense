@@ -3,14 +3,25 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2023 JELOS (https://github.com/JustEnoughLinuxOS)
 
-. /etc/profile
+# The profile only for DEVICE_PIPEWIRE_PROFILE, which no model of ours sets:
+# at boot (050-audio) sourcing it whole cost ~0.6 s of the 1.4 s this took
+# on an R36S. The udev hotplug path gets the same answer.
+PROFILE_D="${HDMI_SENSE_PROFILE_D:-/etc/profile.d /storage/.config/profile.d}"
+# shellcheck disable=SC2086
+if grep -qrsE "(^|[[:space:];])DEVICE_PIPEWIRE_PROFILE=" ${PROFILE_D}; then
+  # shellcheck source=/dev/null
+  . "${HDMI_SENSE_PROFILE:-/etc/profile}"
+fi
 
-TMP_STATUS="/run/hdmi-status.last"
+TMP_STATUS="${HDMI_SENSE_STATUS:-/run/hdmi-status.last}"
+DRM="${HDMI_SENSE_DRM:-/sys/class/drm}"
 CURRENT_STATE=""
+DEFAULT_SINK=""
 
-for HDMI in /sys/class/drm/card*/card*-HDMI-A-[0-9]/status
+for HDMI in "${DRM}"/card*/card*-HDMI-A-[0-9]/status
 do
-  HDMI_STATE=$(<${HDMI})
+  [ -f "${HDMI}" ] || continue
+  HDMI_STATE=$(<"${HDMI}")
   case "${HDMI_STATE}" in
     connected)
       DEFAULT_SINK=$(pactl list short sinks | awk '/hdmi/ {print $2; exit}')
@@ -24,26 +35,32 @@ do
   esac
 done
 
+SINK_SET=0
 if [ -z "${DEFAULT_SINK}" ]
 then
-  DEFAULT_ID=$(pactl list short cards | awk '! /hdmi/ {print $1; exit}')
+  # Query again when the RK628 was connected but had no sink yet.
+  # PipeWire may have exposed the speaker since the HDMI probe.
   DEFAULT_SINK=$(pactl list short sinks | awk '! /hdmi/ {print $2; exit}')
 
-  if [ ! -z "${DEFAULT_SINK}" ]
+  if [ -n "${DEFAULT_SINK}" ]
   then
     ### Set the default sink ignoring HDMI
-    pactl set-default-sink ${DEFAULT_SINK}
-    pactl set-default-source ${DEFAULT_SINK}.monitor
+    pactl set-default-sink "${DEFAULT_SINK}"
+    pactl set-default-source "${DEFAULT_SINK}.monitor"
+    SINK_SET=1
   fi
 
-  if [ ! -z "${DEVICE_PIPEWIRE_PROFILE}" ]
+  if [ -n "${DEVICE_PIPEWIRE_PROFILE}" ]
   then
-    pactl set-card-profile ${DEFAULT_ID} ${DEVICE_PIPEWIRE_PROFILE}
+    DEFAULT_ID=$(pactl list short cards | awk '! /hdmi/ {print $1; exit}')
+    pactl set-card-profile "${DEFAULT_ID}" "${DEVICE_PIPEWIRE_PROFILE}"
+    # A new profile can bring a new sink: set it again after it.
+    SINK_SET=0
   fi
 
 fi
 
-pactl set-default-sink ${DEFAULT_SINK}
+[ "${SINK_SET}" = 1 ] || pactl set-default-sink ${DEFAULT_SINK}
 # Save the HDMI port connection status to avoid duplicate handling.
 # The udev event can be triggered multiple times, so we skip if the status hasn't changed.
 [ -z "${CURRENT_STATE}" ] && exit 0

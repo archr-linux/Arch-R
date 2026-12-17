@@ -3,10 +3,25 @@
 # Copyright (C) 2023 JELOS (https://github.com/JustEnoughLinuxOS)
 
 ### Apply device quirks
-if [ -e "/sys/firmware/devicetree/base/model" ]
+ARCHR_DT_MODEL="${ARCHR_DT_MODEL:-/sys/firmware/devicetree/base/model}"
+if [ -n "${BASH_VERSION}" ] && [ -e "${ARCHR_DT_MODEL}" ]
 then
-  export QUIRK_DEVICE="$(strings /sys/firmware/devicetree/base/model)"
+  # Every source of the profile ran strings, echo and sed here (~20 ms on
+  # an R36S, a dozen times a boot and again for every game). The model is
+  # one NUL-ended string: read it, fold the blanks as the unquoted echo
+  # did, and swap the slashes, all in bash.
+  IFS= read -r -d '' QUIRK_DEVICE <"${ARCHR_DT_MODEL}"
+  read -r -a ARCHR_QD <<<"${QUIRK_DEVICE}"
+  QUIRK_DEVICE="${ARCHR_QD[*]}"
+  export QUIRK_DEVICE="${QUIRK_DEVICE//\//-}"
+  unset ARCHR_QD
 else
-  export QUIRK_DEVICE="$(strings /sys/class/dmi/id/sys_vendor) $(strings /sys/class/dmi/id/product_name)"
+  if [ -e "${ARCHR_DT_MODEL}" ]
+  then
+    export QUIRK_DEVICE="$(strings "${ARCHR_DT_MODEL}")"
+  else
+    export QUIRK_DEVICE="$(strings /sys/class/dmi/id/sys_vendor) $(strings /sys/class/dmi/id/product_name)"
+  fi
+  export QUIRK_DEVICE="$(echo ${QUIRK_DEVICE} | sed -e "s#[/]#-#g")"
 fi
-export QUIRK_DEVICE="$(echo ${QUIRK_DEVICE} | sed -e "s#[/]#-#g")"
+unset ARCHR_DT_MODEL
