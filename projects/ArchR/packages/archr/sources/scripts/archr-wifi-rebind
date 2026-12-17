@@ -22,6 +22,11 @@ log() { echo "archr-wifi-rebind: $*"; }
 
 dev="${ROOT}/sys${1:-/nonexistent}"
 [ -d "${dev}" ] || exit 0
+# A delayed enumeration or power dip may have reauthorized the saved NIC.
+if [ -z "$ROOT" ] && /usr/bin/archr-wifi-internal blocked "${dev%/*}"; then
+  /usr/bin/archr-wifi-internal boot
+  exit 0
+fi
 [ -e "${dev}/driver" ] && exit 0
 alias=$(cat "${dev}/modalias" 2>/dev/null) || exit 0
 [ -n "${alias}" ] || exit 0
@@ -38,6 +43,7 @@ done
 
 name=${dev##*/}
 for i in $(seq 1 "${TRIES}"); do
+  [ ! -f "${dev%/*}/authorized" ] || [ "$(cat "${dev%/*}/authorized")" = 1 ] || exit 0
   "${MODPROBE}" "${module}" 2>/dev/null
   echo "${name}" >"${ROOT}/sys/bus/usb/drivers_probe" 2>/dev/null
   sleep "${WAIT}"

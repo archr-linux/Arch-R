@@ -41,6 +41,11 @@ do
   esac
 done
 
+# Apply this independently of the radio and of the saved iwd profiles.
+if [ "$(get_setting wifi.internal.enabled)" = 0 ]; then
+  /usr/bin/wifictl internal boot || :
+fi
+
 # Reconnect WiFi at boot. iwd is dbus-activated and nothing re-associates it
 # to the saved network here, so a unit rebooted with WiFi on comes back with
 # the toggle showing active but no connection (the user otherwise has to flip
