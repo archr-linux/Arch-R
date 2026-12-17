@@ -6,7 +6,13 @@
 
 export HOME="/storage"
 export PATH="/usr/bin:/usr/sbin"
-export HOSTNAME=`cat /etc/hostname`
+# A read in bash, no cat process for every source of the profile.
+if [ -n "${BASH_VERSION}" ]; then
+  read -r HOSTNAME </etc/hostname
+  export HOSTNAME
+else
+  export HOSTNAME=`cat /etc/hostname`
+fi
 export PS1='\[\e[1m\]\h:\[\e[1m\]\w \[\e[0m\]\$\[\e[0m\] '
 
 # Redirect requests for sudo to nowhere.
