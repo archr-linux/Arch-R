@@ -1,0 +1,129 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Only authorize the Wi-Fi device, never its parent hub. After deauthorization
+# there is no netdev, so remember the port and both USB IDs, not the wlan name.
+. /etc/profile.d/001-functions
+identity() {
+    local vendor product
+    read -r vendor <"$1/idVendor" && read -r product <"$1/idProduct" || return 1
+    [[ $vendor$product =~ ^[[:xdigit:]]{8}$ ]] || return 1
+    printf '%s:%s:%s\n' "${1##*/}" "$vendor" "$product"
+}
+
+iface() {
+    local net path
+    for net in /sys/class/net/wl*; do
+        path=$(readlink -f "$net/device") || continue
+        if [ "${path%/*}" = "$1" ]; then echo "${net##*/}"; return 0; fi
+    done
+    return 1
+}
+
+find_adapter() {
+    local root node class key bus port
+    adapter=
+    for bus in /sys/class/udc/*/device/usb[0-9]* /sys/devices/platform/ff300000.usb/usb[0-9]*; do
+        port=${bus##*usb}-1
+        root=$bus/$port
+        [ -f "$root/bDeviceClass" ] || continue
+        root=$(readlink -f "$root") || continue
+        read -r class <"$root/bDeviceClass" || continue
+        for node in "$root" "$root/$port".[0-9]*; do
+            [ -f "$node/authorized" ] || continue
+            # A direct OTG plug with unknown removability can look exactly
+            # like a soldered NIC. Never select an explicitly removable one.
+            [ "$node" = "$root" ] || [ "$class" = 09 ] || continue
+            [ "$(cat "$node/bDeviceClass")" != 09 ] || continue
+            [ "$(cat "$node/removable" 2>/dev/null)" != removable ] || continue
+            key=$(identity "$node") || continue
+            if [ "$enabled" = 0 ]; then
+                [ "$key" = "$saved" ] || continue
+            else
+                iface "$node" >/dev/null || continue
+            fi
+            [ -z "$adapter" ] || [ "$adapter" = "$node" ] || return 1
+            adapter=$node
+            id=$key
+        done
+    done
+    [ -n "$adapter" ]
+}
+
+if [ "$1" != status ] && [ "$1" != blocked ]; then
+    exec 9>/run/archr-wifi-internal.lock || exit 1
+    flock -x 9 || exit 1
+fi
+enabled=$(get_setting wifi.internal.enabled)
+saved=$(get_setting wifi.internal.usb)
+# Called while the recovery guard holds the same lock.
+if [ "$1" = blocked ]; then
+    [ "$enabled" = 0 ] && [ -n "$saved" ] && [ -f "$2/idVendor" ] &&
+        [ "$(identity "$2")" = "$saved" ]
+    exit $?
+fi
+[ "$1" != boot ] || [ "$enabled" = 0 ] || exit 0
+find_adapter || exit 1
+auth=$adapter/authorized
+case "$1" in
+    status)
+        if [ "$enabled" = 0 ]; then echo off; else echo on; fi ;;
+    off|boot)
+        if [ "$enabled" != 0 ]; then
+            dev=$(iface "$adapter") || exit 1
+            link=/sys/class/net/$dev/device/driver/module
+            module=builtin
+            if [ -L "$link" ]; then
+                path=$(readlink -f "$link") || exit 1
+                module=${path##*/}
+            fi
+            set_setting wifi.internal.usb "$id" &&
+                set_setting wifi.internal.module "$module" &&
+                set_setting wifi.internal.enabled 0 || exit 1
+        fi
+        dev=$(iface "$adapter") && ip link set dev "$dev" down
+        if ! echo 0 >"$auth"; then
+            if [ "$enabled" != 0 ]; then
+                set_setting wifi.internal.enabled 1
+                [ -z "$dev" ] || ip link set dev "$dev" up
+            fi
+            exit 1
+        fi ;;
+    on)
+        [ "$enabled" = 0 ] || exit 0
+        echo 1 >"$auth" || exit 1
+        # Most drivers rebind on authorization. Never unload a Wi-Fi module.
+        for i in {1..5}; do iface "$adapter" >/dev/null && break; sleep 0.2; done
+        if ! iface "$adapter" >/dev/null; then
+            module=$(get_setting wifi.internal.module)
+            for modalias in "$adapter"/*:*/modalias; do
+                [ -f "$modalias" ] || continue
+                read -r alias <"$modalias" && [[ $alias == usb:* ]] || continue
+                # Only load a module resolved by the kernel's alias database.
+                # A restored config must not nominate an unrelated module.
+                if [[ $module =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]] &&
+                   modprobe -R "$alias" 2>/dev/null | grep -Fxq "$module"; then
+                    modprobe -q "$module"
+                else
+                    modprobe -q "$alias"
+                fi
+                iface "$adapter" >/dev/null && break
+            done
+        fi
+        for i in {1..25}; do dev=$(iface "$adapter") && break; sleep 0.2; done
+        if [ -z "$dev" ] || ! set_setting wifi.internal.enabled 1; then
+            echo 0 >"$auth"
+            exit 1
+        fi
+        exec 9>&-
+        if [ "$(get_setting wifi.enabled)" = 1 ] && [ ! -e /run/usbgadget/wifi-held ]; then
+            /usr/bin/wifictl enable || exit 1
+            ip link set dev "$dev" up
+            systemctl restart iwd.service
+            if [ -e /run/usbgadget/wifi-held ]; then
+                /usr/bin/wifictl disable
+            else
+                nohup /usr/bin/wifictl connect </dev/null >/dev/null 2>&1 &
+            fi
+        fi ;;
+    *) exit 2 ;;
+esac
