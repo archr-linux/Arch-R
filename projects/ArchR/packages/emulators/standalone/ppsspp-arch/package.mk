@@ -4,7 +4,11 @@
 
 PKG_NAME="ppsspp-arch"
 PKG_REPLACES="ppsspp-sa"
-PKG_REV="16"
+PKG_REV="17"
+# Only RK3326 loads the driver cache patch in patches/$DEVICE.
+if [ "$DEVICE" != "RK3326" ]; then
+  PKG_REV="16"
+fi
 PKG_SITE="https://github.com/hrydgard/ppsspp"
 PKG_URL="${PKG_SITE}.git"
 # v2.0 (SDL3). The slowdown that sent us back to v1.20.2 was not in the
