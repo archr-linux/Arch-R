@@ -113,8 +113,37 @@ pkg_git_pkgver() {
     printf '1:0.git%s.%s\n' "$(pkg_git_date "$@")" "${sha:0:7}"
 }
 
+# Use the recipe that produced the package, even when a generic package
+# shares its name. Older trees only have the device in the build path.
+pkg_device() {
+    local src="$1" device="" build
+    if [ -f "${src}/.archr-package" ]; then
+        device="$(sed -n 's/^INFO_PKG_DEVICE="\([a-zA-Z0-9_-]*\)"$/\1/p' "${src}/.archr-package")"
+    fi
+    if [ -z "$device" ]; then
+        build="${src%/install_pkg/*}"
+        if [[ ${build##*/} =~ ^build\.ArchR-([a-zA-Z0-9_-]+)\. ]]; then
+            device="${BASH_REMATCH[1]}"
+        else
+            device="${DEVICE:-}"
+        fi
+    fi
+    printf '%s' "$device"
+}
+
+pkg_recipe() {
+    local device="$1" package="$2"
+    local mk="projects/ArchR/devices/${device}/packages/${package}/package.mk"
+    if [ -n "${device}" ] && [ -f "${mk}" ]; then
+        printf '%s\n' "${mk}"
+    else
+        find projects/ArchR/packages packages -mindepth 2 -maxdepth 6 \
+            -path "*/${package}/package.mk" -print -quit 2>/dev/null
+    fi
+}
+
 pkg_identity() {
-    local src="$1" dirname rev real="" replaced
+    local src="$1" dirname rev real="" replaced device epoch
     dirname="$(basename "${src}")"
 
     # The install_pkg dir name is "<pkgname>-<version_or_githash>". Strip
@@ -122,17 +151,8 @@ pkg_identity() {
     # either a 40-char git hash or starts with a digit (semver).
     name="$(echo "${dirname}" | sed -E 's/-[0-9a-f]{40}$//; s/-[0-9].*$//')"
 
-    # Try to recover the exact PKG_VERSION from a matching package.mk
-    # under either the ArchR overlay or the top-level packages tree.
-    # Search any depth; multiple categories share the same package name
-    # in some cases, take the ArchR overlay first.
-    pkgmk=""
-    pkgmk="$(find projects/ArchR/packages -mindepth 2 -maxdepth 6 \
-                -path "*/${name}/package.mk" -print -quit 2>/dev/null)"
-    if [ -z "${pkgmk}" ]; then
-        pkgmk="$(find packages -mindepth 2 -maxdepth 6 \
-                    -path "*/${name}/package.mk" -print -quit 2>/dev/null)"
-    fi
+    device="$(pkg_device "${src}")"
+    pkgmk="$(pkg_recipe "${device}" "${name}")"
 
     version=""
     if [ -n "${pkgmk}" ]; then
@@ -174,8 +194,7 @@ pkg_identity() {
     if [ -z "${relmk}" ] && [ -f "${src}/.archr-package" ]; then
         real="$(sed -n 's/^INFO_PKG_NAME="\(.*\)"$/\1/p' "${src}/.archr-package")"
         if [ -n "${real}" ]; then
-            relmk="$(find projects/ArchR/packages packages -mindepth 2 -maxdepth 6 \
-                        -path "*/${real}/package.mk" -print -quit 2>/dev/null)"
+            relmk="$(pkg_recipe "${device}" "${real}")"
         fi
     fi
 
@@ -218,8 +237,11 @@ pkg_identity() {
     # srcmk: the package.mk that builds this package, device packages
     # (projects/ArchR/devices) included; empty for a leftover install_pkg
     # dir whose package is gone (renamed or dropped).
-    srcmk="${relmk:-$(find projects/ArchR/devices -mindepth 3 -maxdepth 6 \
-                -path "*/${real:-${name}}/package.mk" -print -quit 2>/dev/null || :)}"
+    srcmk="${relmk}"
+    if [ -z "${srcmk}" ] && [ -z "${device}" ]; then
+        srcmk="$(find projects/ArchR/devices -mindepth 3 -maxdepth 6 \
+                    -path "*/${real:-${name}}/package.mk" -print -quit 2>/dev/null || :)"
+    fi
 
     # A PKG_VERSION pinned to a git commit (40 hex chars) cannot be the
     # pkgver: vercmp orders commit hashes arbitrarily, so a bump to a hash
@@ -229,6 +251,11 @@ pkg_identity() {
     if pkg_is_git_sha "${version}"; then
         version="$(pkg_git_pkgver "${version}" "${srcmk}" \
                     $(pkg_version_source "${srcmk}"))"
+    elif [ -n "${pkgmk}" ]; then
+        epoch="$(awk -F'"' '/^PKG_EPOCH=/ {print $2; exit}' "${pkgmk}")"
+        if [[ $epoch =~ ^[1-9][0-9]*$ ]]; then
+            version="${epoch}:${version}"
+        fi
     fi
 
     # The archive name leaves the epoch out: GitHub Releases rewrite ':' in

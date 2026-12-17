@@ -626,6 +626,11 @@ fi
 
 if [ -n "${INSTALL}" -a -d "${INSTALL}" ]; then
   echo "INFO_PKG_NAME=\"${PKG_NAME}\"" >"${INSTALL}/.archr-package"
+  # A staged install_pkg tree can lose the build directory's device name.
+  case "${PKG_DIR}" in
+    */devices/"${DEVICE}"/packages/*)
+      echo "INFO_PKG_DEVICE=\"${DEVICE}\"" >>"${INSTALL}/.archr-package" ;;
+  esac
   # The runtime dependencies as this device's build set them (a package.mk
   # may add some per device); pkg-identity prefers these to the first
   # PKG_PACMAN_DEPENDS line of the package.mk.

@@ -7,7 +7,10 @@
 
 PKG_NAME="u-boot"
 PKG_VERSION="1.0"
-PKG_REV="1"
+# Earlier repos used the generic U-Boot version 2025.04-1 for these
+# profiles. Keep the device's own version and supersede it in pacman.
+PKG_EPOCH="1"
+PKG_REV="2"
 PKG_LICENSE="GPL"
 PKG_SITE="https://github.com/archr-linux/Arch-R"
 PKG_URL=""
