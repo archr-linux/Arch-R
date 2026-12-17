@@ -1,0 +1,312 @@
+--- a/src/citra_libretro/CMakeLists.txt
++++ b/src/citra_libretro/CMakeLists.txt
+@@ -12,6 +12,7 @@
+         $<$<BOOL:${ENABLE_VULKAN}>: libretro_vk.cpp libretro_vk.h>
+         environment.cpp
+         environment.h
++        layout_hotkey.h
+         core_settings.cpp
+         core_settings.h)
+ 
+@@ -77,7 +78,7 @@
+   target_link_libraries(citra_libretro_common PRIVATE libretro_common)
+   target_link_libraries(citra_libretro PRIVATE libretro_common)
+   # Link Android log library for __android_log_print
+-  target_link_libraries(citra_libretro PRIVATE log)
++  target_link_libraries(citra_libretro PRIVATE log ${CMAKE_DL_LIBS})
+ endif()
+ 
+ if(MINGW)
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -37,6 +37,7 @@
+ #include "citra_libretro/citra_libretro.h"
+ #include "citra_libretro/core_settings.h"
+ #include "citra_libretro/environment.h"
++#include "citra_libretro/layout_hotkey.h"
+ #include "citra_libretro/frame_thread.h"
+ #include "common/a36_wait.h"
+ #include "core/perf_stats.h"
+@@ -385,9 +386,53 @@
+     auto& screens_swapped = emu_instance->screens_swapped;
+     bool screen_swap_btn =
+         !!LibRetro::CheckInput(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3);
+-    if (screen_swap_btn != screen_swap_button_state) {
++    if (LibRetro::TakeLayoutPress()) {
++        using Settings::LayoutOption;
++        using LibRetro::ScreenLayout;
++        ScreenLayout current = ScreenLayout::Other;
++        switch (Settings::values.layout_option.GetValue()) {
++        case LayoutOption::SingleScreen:
++            current = ScreenLayout::TopOnly;
++            break;
++        case LayoutOption::SideScreen:
++            current = ScreenLayout::SideBySide;
++            break;
++        case LayoutOption::LargeScreen:
++            current = ScreenLayout::LargeTop;
++            break;
++        default:
++            break;
++        }
++        const char* option;
++        switch (LibRetro::NextScreenLayout(current)) {
++        case ScreenLayout::SideBySide:
++            Settings::values.layout_option = LayoutOption::SideScreen;
++            option = "side_by_side";
++            break;
++        case ScreenLayout::LargeTop:
++            Settings::values.layout_option = LayoutOption::LargeScreen;
++            option = "large_screen";
++            break;
++        default:
++            Settings::values.layout_option = LayoutOption::SingleScreen;
++            option = "single_screen";
++            break;
++        }
++        if (!LibRetro::SaveGameLayout(option)) {
++            LOG_WARNING(Frontend, "Could not save this game's screen layout");
++            // Reading a frontend option clears any update flag from rollback.
++            LibRetro::FetchVariable("citra_layout_option", "default");
++        }
++        screen_swap_button_state = false;
++        screens_swapped = false;
++        Settings::values.swap_screen = false;
++        Core::System::GetInstance().ApplySettings();
++        emu_instance->emu_window->UpdateLayout();
++        changed = true;
++    } else if (screen_swap_btn != screen_swap_button_state) {
+         if (LibRetro::settings.swap_screen_mode == "Toggle") {
+-            if (!screen_swap_button_state)
++            // A standalone L3 release swaps. L3 held for the layout chord is consumed above.
++            if (screen_swap_button_state)
+                 screens_swapped = !screens_swapped;
+ 
+             if (screens_swapped)
+@@ -602,7 +647,8 @@
+ /// debug.a36.ahead: something only the old way can do (with the emulation idle) is due:
+ /// changed options, the screen swap button, the microphone.
+ static bool FrontendChangesPending() {
+-    return LibRetro::HasUpdatedConfig() || AudioCore::GetLibRetroInput() != nullptr ||
++    return LibRetro::LayoutPressPending() || LibRetro::HasUpdatedConfig() ||
++           AudioCore::GetLibRetroInput() != nullptr ||
+            !!LibRetro::CheckInput(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3) !=
+                emu_instance->screen_swap_button_state;
+ }
+@@ -1267,6 +1313,7 @@
+     emu_instance->context_ready = false;
+     emu_instance->screen_swap_button_state = false;
+     emu_instance->screens_swapped = false;
++    LibRetro::ResetLayoutHotkey();
+     emu_instance->reset_frame_timing = false;
+     LibRetro::FrameThread::out.reset_requested = false;
+     emu_instance->hw_render = {};
+--- a/src/citra_libretro/environment.cpp
++++ b/src/citra_libretro/environment.cpp
+@@ -7,6 +7,12 @@
+ #include <chrono>
+ #include <ctime>
+ #include <cstring>
++#include <string_view>
++#include <utility>
++
++#ifdef __ANDROID__
++#include <dlfcn.h>
++#endif
+ 
+ #include "audio_core/audio_types.h"
+ #include "audio_core/libretro_sink.h"
+@@ -18,6 +24,7 @@
+ #include "core_settings.h"
+ #include "emu_window/libretro_window.h"
+ #include "environment.h"
++#include "layout_hotkey.h"
+ 
+ #ifdef HAVE_LIBRETRO_VFS
+ #include "streams/file_stream.h"
+@@ -35,6 +42,42 @@
+ static retro_input_poll_t input_poll_cb;
+ static retro_input_state_t input_state_cb;
+ static retro_hw_get_current_framebuffer_t framebuffer_cb;
++static LayoutHotkey layout_hotkey;
++static bool layout_pressed;
++static int16_t layout_l3;
++
++static int16_t ReadInput(unsigned port, unsigned device, unsigned index, unsigned id) {
++    if (port == 0 && device == RETRO_DEVICE_JOYPAD && index == 0) {
++        if ((id == RETRO_DEVICE_ID_JOYPAD_L3 && layout_hotkey.BlockL3()) ||
++            (id == RETRO_DEVICE_ID_JOYPAD_R && layout_hotkey.BlockR()))
++            return 0;
++    }
++    return input_state_cb(port, device, index, id);
++}
++
++#ifdef __ANDROID__
++using CreateGameOptions = bool (*)(bool);
++
++static CreateGameOptions FindGameOptionsWriter() {
++    // There is no libretro command for selecting a game override. The shipped
++    // Android RetroArch exports its Quick Menu action. Resolve it from the
++    // library that supplied the environment callback, without a new dependency.
++    Dl_info frontend{};
++    if (!dladdr(reinterpret_cast<const void*>(environ_cb), &frontend) || !frontend.dli_fname)
++        return nullptr;
++    const std::string_view path = frontend.dli_fname;
++    if (path != "libretroarch-activity.so" && !path.ends_with("/libretroarch-activity.so"))
++        return nullptr;
++    void* handle = dlopen(frontend.dli_fname, RTLD_NOLOAD | RTLD_NOW);
++    void* symbol = dlsym(handle ? handle : RTLD_DEFAULT, "core_options_create_override");
++    if (handle)
++        dlclose(handle);
++    Dl_info owner{};
++    if (!symbol || !dladdr(symbol, &owner) || owner.dli_fbase != frontend.dli_fbase)
++        return nullptr;
++    return reinterpret_cast<CreateGameOptions>(symbol);
++}
++#endif
+ 
+ } // namespace
+ 
+@@ -69,12 +112,47 @@
+         return; // RetroArch's thread polls, once per retro_run
+     }
+     input_poll_cb();
++    layout_l3 = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3);
++    layout_pressed |= layout_hotkey.Poll(layout_l3 != 0, [] {
++        return input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R) != 0;
++    });
+     Input::PollSensors();
+     if (FrameThread::Wanted()) {
+-        FrameThread::input.Sample([](unsigned port, unsigned device, unsigned index, unsigned id) {
+-            return input_state_cb(port, device, index, id);
+-        });
+-    }
++        FrameThread::input.Sample(layout_hotkey.BlocksInput() ? ReadInput : input_state_cb);
++    }
++}
++
++void ResetLayoutHotkey() {
++    layout_hotkey = {};
++    layout_pressed = false;
++    layout_l3 = 0;
++}
++
++bool LayoutPressPending() {
++    return layout_pressed;
++}
++
++bool TakeLayoutPress() {
++    return std::exchange(layout_pressed, false);
++}
++
++bool SaveGameLayout(const char* layout) {
++#ifdef __ANDROID__
++    const auto create = FindGameOptionsWriter();
++    if (!create || !environ_cb(RETRO_ENVIRONMENT_SET_VARIABLE, nullptr))
++        return false;
++    const auto old_layout = FetchVariable("citra_layout_option", "default");
++    const auto old_screen = FetchVariable("citra_swap_screen", "Top");
++    const auto set = [](const char* key, const char* value) {
++        retro_variable var{key, value};
++        return environ_cb(RETRO_ENVIRONMENT_SET_VARIABLE, &var);
++    };
++    return SaveLayoutOptions(set, [create] { return create(true); }, old_layout.c_str(),
++                             old_screen.c_str(), layout);
++#else
++    (void)layout;
++    return false;
++#endif
+ }
+ 
+ bool GetSensorInterface(struct retro_sensor_interface* sensor_interface) {
+@@ -259,7 +337,12 @@
+     if (FrameThread::OnEmuThread()) {
+         return FrameThread::input.Get(port, device, index, id);
+     }
+-    return input_state_cb(port, device, index, id);
++    if (port == 0 && device == RETRO_DEVICE_JOYPAD && index == 0 &&
++        id == RETRO_DEVICE_ID_JOYPAD_L3) {
++        return layout_hotkey.BlockL3() ? 0 : layout_l3;
++    }
++    return layout_hotkey.BlocksInput() ? ReadInput(port, device, index, id)
++                                       : input_state_cb(port, device, index, id);
+ }
+ 
+ #ifdef HAVE_LIBRETRO_VFS
+--- a/src/citra_libretro/environment.h
++++ b/src/citra_libretro/environment.h
+@@ -27,6 +27,10 @@
+ /// Calls back to LibRetro to poll input.
+ /// @see retro_input_poll_t
+ void PollInput();
++void ResetLayoutHotkey();
++bool LayoutPressPending();
++bool TakeLayoutPress();
++bool SaveGameLayout(const char* layout);
+ 
+ /// Gets the sensor interface for motion input
+ bool GetSensorInterface(struct retro_sensor_interface* sensor_interface);
+--- /dev/null
++++ b/src/citra_libretro/layout_hotkey.h
+@@ -0,0 +1,61 @@
++// Copyright 2026 andr36oid contributors
++// Licensed under GPLv3 or any later version.
++#pragma once
++
++namespace LibRetro {
++
++enum class ScreenLayout { TopOnly, SideBySide, LargeTop, Other };
++
++inline ScreenLayout NextScreenLayout(ScreenLayout current) {
++    if (current == ScreenLayout::TopOnly)
++        return ScreenLayout::SideBySide;
++    if (current == ScreenLayout::SideBySide)
++        return ScreenLayout::LargeTop;
++    return ScreenLayout::TopOnly;
++}
++
++class LayoutHotkey {
++public:
++    template <typename ReadButton>
++    bool Poll(bool l3, ReadButton read_r) {
++        return Sample(l3, (l3 || swallow_r) && read_r());
++    }
++
++    bool Sample(bool l3, bool r) {
++        const bool down = l3 && r;
++        const bool pressed = down && !held;
++        held = down;
++        swallow_l3 = l3 && (held || swallow_l3);
++        swallow_r = r && (held || swallow_r);
++        return pressed;
++    }
++
++    bool BlockL3() const { return swallow_l3; }
++    bool BlockR() const { return swallow_r; }
++    bool BlocksInput() const { return swallow_l3 || swallow_r; }
++
++private:
++    bool held = false;
++    bool swallow_l3 = false;
++    bool swallow_r = false;
++};
++
++// Change both frontend options before saving a game override. Restore the
++// previous values if it cannot be saved so the global options are unchanged.
++template <typename Set, typename Save>
++bool SaveLayoutOptions(Set set, Save save, const char* old_layout, const char* old_screen,
++                       const char* layout) {
++    if (!set("citra_layout_option", layout))
++        return false;
++    if (!set("citra_swap_screen", "Top")) {
++        set("citra_layout_option", old_layout);
++        return false;
++    }
++    if (save())
++        return true;
++    set("citra_layout_option", old_layout);
++    set("citra_swap_screen", old_screen);
++    return false;
++}
++
++} // namespace LibRetro

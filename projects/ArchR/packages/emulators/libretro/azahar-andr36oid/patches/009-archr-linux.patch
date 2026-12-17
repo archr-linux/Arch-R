@@ -1,0 +1,260 @@
+ArchR: build the andr36oid series as a Linux libretro core.
+
+Android property switches read from the environment (src/common/linux_compat), the
+Mali tuning (IsMaliDevice: /dev/mali0 or panfrost), the JIT cache bound, dead work and
+the worker priority code compiled in. The real-time emulation thread stays off by
+default: real-time throttling is on in our kernels.
+
+diff --color -ruN pristine/a/CMakeLists.txt src/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -172,6 +172,12 @@
+ 
+ # Handle incompatible options for libretro builds
+ if(ENABLE_LIBRETRO)
++    if(NOT ANDROID AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
++        # ArchR: the andr36oid/GammaOS switches and Mali tuning on Linux, Android's property API
++        # read from the environment (src/common/linux_compat).
++        add_compile_definitions(ARCHR_A36)
++        include_directories(BEFORE ${PROJECT_SOURCE_DIR}/src/common/linux_compat)
++    endif()
+     if(ANDROID)
+         # libretro builds use Android API level 21, which does not support std::aligned_alloc(added in API level 28)
+         # and causes a compilation error. Mitigate this error by disabling the automatic detection and usage of std::aligned_alloc.
+diff --color -ruN pristine/a/src/common/gammaos_tweak.h src/src/common/gammaos_tweak.h
+--- a/src/common/gammaos_tweak.h
++++ b/src/common/gammaos_tweak.h
+@@ -4,7 +4,7 @@
+ 
+ #pragma once
+ 
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(ARCHR_A36)
+ #include <unistd.h>
+ #include <sys/system_properties.h>
+ #endif
+@@ -15,9 +15,15 @@
+ /// emulation thread tweaks below default on there only, so the Adreno devices keep the
+ /// behaviour they were validated with until a property turns a tweak on for them too.
+ inline bool IsMaliDevice() {
++#if defined(ANDROID) || defined(ARCHR_A36)
+ #ifdef ANDROID
+     static const bool mali =
+         access("/sys/class/kgsl/kgsl-3d0", F_OK) != 0 && access("/dev/mali0", F_OK) == 0;
++#else
++    // ArchR (Linux): the Arm driver opens /dev/mali0; Mesa's panfrost has no such node.
++    static const bool mali =
++        access("/dev/mali0", F_OK) == 0 || access("/sys/module/panfrost", F_OK) == 0;
++#endif
+     return mali;
+ #else
+     return false;
+@@ -28,7 +34,7 @@
+ /// on, 0 turns it off, unset leaves it on for the Mali devices only (off everywhere when
+ /// mali_default is false). Callers read it once and keep the result in a static.
+ inline bool TweakEnabled(const char* property, bool mali_default = true) {
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(ARCHR_A36)
+     char v[PROP_VALUE_MAX] = {};
+     __system_property_get(property, v);
+     if (v[0] == '1') {
+@@ -45,7 +51,7 @@
+ /// 1 on at priority 2, 2 to 9 that priority; unset: 2 on the Mali devices, off elsewhere).
+ /// 0 means a normal thread.
+ inline int EmuRtPriority() {
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(ARCHR_A36)
+     char v[PROP_VALUE_MAX] = {};
+     __system_property_get("persist.gammaos.azahar_nano.emu_rt", v);
+     if (v[0] >= '2' && v[0] <= '9') {
+@@ -57,8 +63,15 @@
+     if (v[0] == '0') {
+         return 0;
+     }
++#ifdef ANDROID
+     return IsMaliDevice() ? 2 : 0;
+ #else
++    // ArchR: off unless asked for (PERSIST_GAMMAOS_AZAHAR_NANO_EMU_RT). Our kernels keep
++    // real-time throttling on (sched_rt_runtime_us 950000), which andr36oid's had off: a busy
++    // SCHED_FIFO emulation thread would be stopped for 50 ms every second.
++    return 0;
++#endif
++#else
+     return 0;
+ #endif
+ }
+diff --color -ruN pristine/a/src/common/linux_compat/sys/system_properties.h src/src/common/linux_compat/sys/system_properties.h
+--- a/src/common/linux_compat/sys/system_properties.h
++++ b/src/common/linux_compat/sys/system_properties.h
+@@ -0,0 +1,45 @@
++// Copyright 2026 ArchR
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++// Linux stand-in for Android's property API, used by the andr36oid/GammaOS switches. A property
++// is read from the environment: dots become underscores, letters upper case
++// (debug.a36.pipe -> DEBUG_A36_PIPE, persist.gammaos.azahar_nano.emu_rt ->
++// PERSIST_GAMMAOS_AZAHAR_NANO_EMU_RT). Unset, it reads empty, as on a console that never set it.
++#pragma once
++
++#include <cctype>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++#define PROP_VALUE_MAX 92
++
++namespace ArchR::Props {
++inline std::string EnvName(const char* key) {
++    std::string name;
++    for (const char* c = key; *c; c++) {
++        name += (*c == '.') ? '_' : static_cast<char>(std::toupper(static_cast<unsigned char>(*c)));
++    }
++    return name;
++}
++} // namespace ArchR::Props
++
++inline int __system_property_get(const char* key, char* value) {
++    const char* env = std::getenv(ArchR::Props::EnvName(key).c_str());
++    if (!env) {
++        value[0] = '\0';
++        return 0;
++    }
++    std::strncpy(value, env, PROP_VALUE_MAX - 1);
++    value[PROP_VALUE_MAX - 1] = '\0';
++    return static_cast<int>(std::strlen(value));
++}
++
++inline int __system_property_set(const char* key, const char* value) {
++    const std::string name = ArchR::Props::EnvName(key);
++    if (value && value[0]) {
++        return setenv(name.c_str(), value, 1);
++    }
++    return unsetenv(name.c_str());
++}
+diff --color -ruN pristine/a/src/common/thread_worker.h src/src/common/thread_worker.h
+--- a/src/common/thread_worker.h
++++ b/src/common/thread_worker.h
+@@ -6,7 +6,7 @@
+ 
+ #include <deque>
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(ARCHR_A36)
+ #include <sched.h>
+ #include <sys/system_properties.h>
+ #include <cstdlib>
+@@ -60,7 +60,7 @@
+                          name.find("Shader") != std::string_view::npos} {
+         const auto lambda = [this, func](std::stop_token stop_token, std::size_t index) {
+             Common::SetCurrentThreadName(thread_name.data());
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(ARCHR_A36)
+             // GammaOS: keep shader and pipeline compiles on the CPUs in
+             // persist.gammaos.azahar_nano.compile_cpus (hex mask, e.g. f = the four small
+             // cores; default off) so they do not compete with the emulation threads.
+diff --color -ruN pristine/a/src/core/arm/dynarmic/arm_dynarmic.cpp src/src/core/arm/dynarmic/arm_dynarmic.cpp
+--- a/src/core/arm/dynarmic/arm_dynarmic.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
+@@ -408,7 +408,7 @@
+ 
+ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
+     Dynarmic::A32::UserConfig config;
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(ARCHR_A36)
+     // Unused pages are demand-paged. Bound the amount of generated code retained
+     // per guest CPU on low-memory Android consoles.
+     config.code_cache_size = static_cast<size_t>(a36_jit_cache_mb.load()) * 1024 * 1024;
+diff --color -ruN pristine/a/src/core/core.cpp src/src/core/core.cpp
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -105,7 +105,7 @@
+     WaitSaveWriter();
+ }
+ 
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(ARCHR_A36)
+ namespace {
+ // GammaOS: the emulation thread's real-time state (RunLoop below).
+ thread_local bool gamma_emu_rt_active = false;
+@@ -164,7 +164,7 @@
+         gpu->AsyncPoll();
+     }
+ 
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(ARCHR_A36)
+     // GammaOS: the emulation thread as a real-time thread (SCHED_FIFO), so other runnable
+     // threads wait for a free core instead of preempting it. A waking real-time thread only
+     // looks for another core when the running one has at least its priority, so the default is
+@@ -329,7 +329,7 @@
+             gpu->AsyncDrain();
+         }
+         try {
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(ARCHR_A36)
+             GammaRtPause rt_pause;
+ #endif
+             System::LoadState(slot);
+@@ -351,7 +351,7 @@
+         const u32 slot = save_state_slot;
+         LOG_INFO(Core, "Begin save to slot {}", slot);
+         try {
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(ARCHR_A36)
+             GammaRtPause rt_pause;
+ #endif
+             System::SaveState(slot);
+diff --color -ruN pristine/a/src/video_core/gpu.cpp src/src/video_core/gpu.cpp
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -233,7 +233,7 @@
+         }
+         // Same priority as the emulation thread: the two run side by side.
+         setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), -10);
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(ARCHR_A36)
+         // With a real-time emulation thread (emu_rt) a normal worker it wakes often queues on
+         // its own core; one priority below it, the worker goes to a free core at once (as the
+         // VulkanWorker does).
+diff --color -ruN pristine/a/src/video_core/pica/dead_work.cpp src/src/video_core/pica/dead_work.cpp
+--- a/src/video_core/pica/dead_work.cpp
++++ b/src/video_core/pica/dead_work.cpp
+@@ -12,7 +12,7 @@
+ #include "video_core/pica/dead_work.h"
+ #include "video_core/pica/regs_external.h"
+ #include "video_core/pica/regs_internal.h"
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(ARCHR_A36)
+ #include <sys/system_properties.h>
+ #endif
+ 
+@@ -34,7 +34,7 @@
+ constexpr u32 DORMANT_FRAMES = 3600;
+ 
+ bool PropEnabled() {
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(ARCHR_A36)
+     static const bool on = [] {
+         char v[PROP_VALUE_MAX] = {};
+         __system_property_get("persist.gammaos.azahar_nano.dead_work", v);
+@@ -424,7 +424,7 @@
+     mode = Mode::Skip;
+     LOG_INFO(HW_GPU, "dead work: frame of {} operations learned, {} never seen are skipped", n,
+              dead_count);
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(ARCHR_A36)
+     static const bool trace_log = [] {
+         char v[PROP_VALUE_MAX] = {};
+         __system_property_get("persist.gammaos.azahar_nano.dead_work_log", v);
+diff --color -ruN pristine/a/src/video_core/renderer_vulkan/vk_scheduler.cpp src/src/video_core/renderer_vulkan/vk_scheduler.cpp
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -135,7 +135,7 @@
+ void Scheduler::WorkerThread(std::stop_token stop_token) {
+     Common::SetCurrentThreadName("VulkanWorker");
+     Common::A36::SetRole(Common::A36::RoleVk);
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(ARCHR_A36)
+     // GammaOS: with a real-time emulation thread (persist.gammaos.azahar_nano.emu_rt) a normal
+     // worker woken by it is often queued on the emulation thread's own core and waits there
+     // until the load balancer moves it (the emulation thread then blocks in TickFrame for it:

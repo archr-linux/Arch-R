@@ -1,0 +1,196 @@
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -415,6 +415,26 @@
+     return changed;
+ }
+ 
++// andr36oid A36WAIT: why a retro_run ended without starting the speculative frame (the next
++// retro_run then emulates synchronously), and how often debug.a36.pipe2 started one anyway.
++enum A36Why : int {
++    WhyDeadline, // the job's 32 ms slice ended before the frame was presented
++    WhyNoFrame,  // the job ended with no frame for another reason (held incomplete frame, ...)
++    WhyPresent,  // the frame could not be handed to RetroArch (interface gone)
++    WhySlot,     // no free frame slot
++    WhyChanged,  // options or the screen layout changed
++    WhyFailed,   // the emulation failed
++    WhyDrop,     // a finished speculative frame was dropped (savestate with async work, reset)
++    WhyPipe2,    // pipe2: started after a run without a frame
++    WhyCount
++};
++static std::array<std::atomic<u32>, WhyCount> a36_why{};
++static void A36NoteWhy(A36Why why) {
++    if (Common::A36::On()) {
++        a36_why[why].fetch_add(1, std::memory_order_relaxed);
++    }
++}
++
+ /// Emulates until a frame was handed over or a threaded job's slice ended.
+ static void EmulateFrame() {
+     namespace FT = LibRetro::FrameThread;
+@@ -470,6 +490,9 @@
+         if (threaded && std::chrono::steady_clock::now() >= deadline) {
+             // Consume a frame submitted by the final slice; the Output still holds its image.
+             emu_instance->emu_window->HasSubmittedFrame();
++            if (!FT::out.has_frame) {
++                FT::out.deadline = true;
++            }
+             break;
+         }
+     }
+@@ -524,6 +547,10 @@
+     namespace FT = LibRetro::FrameThread;
+     FT::runner.WaitIdle();
+     RecordWorkerFailure();
++    if (FT::out.completed) {
++        A36NoteWhy(WhyDrop);
++    }
++    FT::out.deadline = false;
+     FT::out.completed = false;
+     FT::out.fatal = false;
+     FT::out.has_frame = false;
+@@ -601,16 +628,40 @@
+     }
+     FT::out.messages.clear();
+     const unsigned width = FT::out.width, height = FT::out.height;
++    const bool made_frame = FT::out.has_frame;
++    const bool hit_deadline = std::exchange(FT::out.deadline, false);
+     const bool frame = !emu_instance->frame_failed && FT::out.has_frame && FT::out.present &&
+                        FT::out.present();
+     FT::out.present = nullptr;
+     FT::out.has_frame = false;
+     FT::out.completed = false;
+     FT::out.fatal = false;
++    // andr36oid debug.a36.pipe2: a job that ended without a frame (its 32 ms slice ran out, or
++    // the renderer held an incomplete frame) did not start the next one, so the following
++    // retro_run emulated synchronously while the emulation thread had sat idle through this
++    // one's audio and video callbacks. The emulation simply continues: nothing was presented,
++    // RetroArch shows the previous picture, and the new job draws into a free slot.
++    static const bool pipe2 = Common::A36::Switch("pipe2", 1) == 1;
++    bool started = false;
+     if (frame && !changed && LibRetro::VulkanReserveFrame(false)) {
+         FT::runner.Start(EmulateFrame); // overlap the frontend audio and video callbacks
++        started = true;
+     } else if (!frame) {
+         LibRetro::VulkanDuplicateFrame();
++        if (pipe2 && !made_frame && !changed && !emu_instance->frame_failed &&
++            LibRetro::VulkanReserveFrame(false)) {
++            FT::runner.Start(EmulateFrame);
++            started = true;
++            A36NoteWhy(WhyPipe2);
++        }
++    }
++    if (!started) {
++        A36NoteWhy(emu_instance->frame_failed ? WhyFailed
++                   : changed                  ? WhyChanged
++                   : frame                    ? WhySlot
++                   : made_frame               ? WhyPresent
++                   : hit_deadline             ? WhyDeadline
++                                              : WhyNoFrame);
+     }
+     if (!emu_instance->frame_failed) {
+         constexpr std::size_t kChunk = 512;
+@@ -673,15 +724,40 @@
+                                      {A::GpuPipe, "pipeline"}, {A::GpuWorker, "vkworker"}});
+     const std::string vk = part({{A::VkIdle, "idle"}, {A::VkPipe, "pipeline"},
+                                  {A::VkLock, "queue-lock"}, {A::VkSubmit, "submit"}});
++    std::string why;
++    {
++        static constexpr std::array<const char*, WhyCount> names{
++            "deadline", "noframe", "present", "slot", "changed", "failed", "drop", "pipe2-start"};
++        for (int i = 0; i < WhyCount; i++) {
++            const u32 v = a36_why[i].exchange(0, std::memory_order_relaxed);
++            if (v != 0) {
++                why += fmt::format(" {} {:.2f}", names[i], v / n);
++            }
++        }
++        if (!why.empty()) {
++            why = " | sync-why" + why;
++        }
++        // RetroArch's audio callbacks: their CPU time and the part with the emulation idle.
++        for (const auto& [slot, name] : {std::pair{A::RaAudioCpu, "audio-cpu"},
++                                         std::pair{A::RaAudioCrit, "audio-emu-idle"}}) {
++            auto& s = A::g_stats[slot];
++            const double ms = s.ns.exchange(0) / 1e6 / n;
++            const double count = s.n.exchange(0) / n;
++            s.gpu_ns.exchange(0);
++            if (count > 0) {
++                why += fmt::format(" | {} {:.1f} ({:.1f}x)", name, ms, count);
++            }
++        }
++    }
+     if (last != 0) {
+         LOG_WARNING(Render_Vulkan,
+                     "A36WAIT run {:.1f} game {:.1f} fps, {:.1f} ms/run | GPU busy {:.1f} idle "
+                     "{:.1f} submits {:.1f} | EMU cpu {:.1f}{} | RA{} | GPUTHREAD cpu {:.1f}{} | "
+-                    "VKWORKER cpu {:.1f}{}",
++                    "VKWORKER cpu {:.1f}{}{}",
+                     n * 1000 / wall, game >= game_last ? (game - game_last) * 1000.0 / wall : 0.0,
+                     wall / n, (gpu - gpu_last) / 1e6 / n, (wall - (gpu - gpu_last) / 1e6) / n,
+                     (submits - submits_last) / n, cpu[A::RoleEmu], emu, ra, cpu[A::RoleGpu], worker,
+-                    cpu[A::RoleVk], vk);
++                    cpu[A::RoleVk], vk, why);
+     }
+     last = now;
+     gpu_last = gpu;
+--- a/src/citra_libretro/environment.cpp
++++ b/src/citra_libretro/environment.cpp
+@@ -5,6 +5,7 @@
+ #include "core/perf_stats.h"
+ #include "core/core.h"
+ #include <chrono>
++#include <ctime>
+ #include <cstring>
+ 
+ #include "audio_core/audio_types.h"
+@@ -320,11 +321,29 @@
+         return;
+     }
+     Common::A36::Scope wait{Common::A36::Audio};
++    timespec cpu0{};
++    if (Common::A36::On()) {
++        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0);
++    }
+     const auto start = std::chrono::steady_clock::now();
+     audio_batch_cb(data, frames);
+     const auto end = std::chrono::steady_clock::now();
+     // In threaded mode only the tail after the speculative job ends delays the next job.
+     const auto waited = may_overlap ? FrameThread::runner.IdleDuring(start, end) : end - start;
++    if (Common::A36::On()) {
++        timespec cpu1{};
++        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu1);
++        const std::int64_t cpu_ns = (cpu1.tv_sec - cpu0.tv_sec) * 1000000000ll +
++                                    (cpu1.tv_nsec - cpu0.tv_nsec);
++        auto& c = Common::A36::g_stats[Common::A36::RaAudioCpu];
++        c.ns.fetch_add(static_cast<std::uint64_t>(cpu_ns > 0 ? cpu_ns : 0), std::memory_order_relaxed);
++        c.n.fetch_add(1, std::memory_order_relaxed);
++        auto& k = Common::A36::g_stats[Common::A36::RaAudioCrit];
++        k.ns.fetch_add(static_cast<std::uint64_t>(
++                           std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count()),
++                       std::memory_order_relaxed);
++        k.n.fetch_add(1, std::memory_order_relaxed);
++    }
+     if (auto& stats = Core::System::GetInstance().perf_stats; stats) {
+         stats->audio_wait_ns.fetch_add(
+             std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count(),
+--- a/src/citra_libretro/frame_thread.h
++++ b/src/citra_libretro/frame_thread.h
+@@ -196,6 +196,7 @@
+     bool fatal = false;
+     bool reset_requested = false;
+     bool has_frame = false;
++    bool deadline = false; // andr36oid: the job's slice ended before a frame was presented
+     std::vector<std::string> messages;
+     unsigned width = 0, height = 0;
+     std::function<bool()> present; // waits for the submit, then hands the picture over
+--- a/src/common/a36_wait.h
++++ b/src/common/a36_wait.h
+@@ -37,6 +37,9 @@
+     // andr36oid debug.a36.pipe diagnostics: RetroArch's thread idling the whole queue for a
+     // free frame slot, and a retro_run that emulated its frame synchronously (no run-ahead).
+     RaQueueIdle, RaSync,
++    // andr36oid: CPU time of RetroArch's audio callbacks (not wall time), and the part of their
++    // wall time with the emulation thread idle (only that part delays the next frame).
++    RaAudioCpu, RaAudioCrit,
+     NumSlots
+ };
+ 

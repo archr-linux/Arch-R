@@ -1,0 +1,786 @@
+diff -ruN a/src/audio_core/codec.cpp b/src/audio_core/codec.cpp
+--- a/src/audio_core/codec.cpp
++++ b/src/audio_core/codec.cpp
+@@ -13,114 +13,123 @@
+ 
+ namespace AudioCore::Codec {
+ 
+-StereoBuffer16 DecodeADPCM(const u8* const data, const std::size_t sample_count,
+-                           const std::array<s16, 16>& adpcm_coeff, ADPCMState& state) {
++// andr36oid: the decoders write straight into the contiguous sample buffer. The value
++// returning versions wrap them, so both give the same samples and state.
++
++void DecodeADPCM(const u8* const data, const std::size_t sample_count,
++                 const std::array<s16, 16>& adpcm_coeff, ADPCMState& state, StereoBuffer16& out) {
+     // GC-ADPCM with scale factor and variable coefficients.
+     // Frames are 8 bytes long containing 14 samples each.
+     // Samples are 4 bits (one nibble) long.
+-
+     constexpr std::size_t FRAME_LEN = 8;
+     constexpr std::size_t SAMPLES_PER_FRAME = 14;
+-    static constexpr std::array<int, 16> SIGNED_NIBBLES{
+-        0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1,
+-    };
+ 
+-    const std::size_t ret_size =
+-        sample_count % 2 == 0 ? sample_count : sample_count + 1; // Ensure multiple of two.
+-    StereoBuffer16 ret(ret_size);
++    // The output is a multiple of two samples long. Samples are decoded in pairs (one byte), so
++    // for an odd count the last byte's second nibble is decoded too: it fills the extra sample
++    // and advances the filter state. Frames hold an even number of samples, so the extra sample
++    // never needs another frame.
++    const std::size_t ret_size = sample_count + (sample_count & 1);
++    std::array<s16, 2>* dst = out.Overwrite(ret_size);
+ 
+     int yn1 = state.yn1, yn2 = state.yn2;
+ 
+-    const std::size_t NUM_FRAMES =
+-        (sample_count + (SAMPLES_PER_FRAME - 1)) / SAMPLES_PER_FRAME; // Round up.
+-    for (std::size_t framei = 0; framei < NUM_FRAMES; framei++) {
+-        const int frame_header = data[framei * FRAME_LEN];
+-        const int scale = 1 << (frame_header & 0xF);
++    const u8* frame = data;
++    for (std::size_t left = ret_size; left > 0; frame += FRAME_LEN) {
++        const int frame_header = frame[0];
++        const unsigned shift = (frame_header & 0xF) + 11;
+         const int idx = (frame_header >> 4) & 0x7;
+ 
+         // Coefficients are fixed point with 11 bits fractional part.
+         const int coef1 = adpcm_coeff[idx * 2 + 0];
+         const int coef2 = adpcm_coeff[idx * 2 + 1];
+ 
+-        // Decodes an audio sample. One nibble produces one sample.
+-        const auto decode_sample = [&](const int nibble) -> s16 {
+-            const int xn = nibble * scale;
+-            // We first transform everything into 11 bit fixed point, perform the second order
+-            // digital filter, then transform back.
+-            // 0x400 == 0.5 in 11 bit fixed point.
+-            // Filter: y[n] = x[n] + 0.5 + c1 * y[n-1] + c2 * y[n-2]
+-            int val = ((xn << 11) + 0x400 + coef1 * yn1 + coef2 * yn2) >> 11;
+-            // Clamp to output range.
+-            val = std::clamp(val, -32768, 32767);
+-            // Advance output feedback.
++        // One nibble gives one sample. Filter: y[n] = x[n] + 0.5 + c1 * y[n-1] + c2 * y[n-2] in
++        // 11 bit fixed point (0x400 is 0.5), clamped to 16 bits. The sum is done in unsigned 32
++        // bit arithmetic: the same bits the signed int code produced when it overflowed (int
++        // addition wraps on the target), without the undefined behaviour.
++        const auto decode = [&](int nibble) -> s16 {
++            const u32 sum = (static_cast<u32>(nibble) << shift) + 0x400u +
++                            static_cast<u32>(coef1 * yn1) + static_cast<u32>(coef2 * yn2);
++            const int val = std::clamp(static_cast<s32>(sum) >> 11, -32768, 32767);
+             yn2 = yn1;
+             yn1 = val;
+-            return (s16)val;
++            return static_cast<s16>(val);
+         };
+ 
+-        std::size_t outputi = framei * SAMPLES_PER_FRAME;
+-        std::size_t datai = framei * FRAME_LEN + 1;
+-        for (std::size_t i = 0; i < SAMPLES_PER_FRAME && outputi < sample_count; i += 2) {
+-            const s16 sample1 = decode_sample(SIGNED_NIBBLES[data[datai] >> 4]);
+-            ret[outputi].fill(sample1);
+-            outputi++;
+-
+-            const s16 sample2 = decode_sample(SIGNED_NIBBLES[data[datai] & 0xF]);
+-            ret[outputi].fill(sample2);
+-            outputi++;
+-
+-            datai++;
++        const std::size_t count = std::min(left, SAMPLES_PER_FRAME);
++        for (std::size_t i = 0; i < count; i += 2) {
++            const int byte = frame[1 + i / 2];
++            // The high nibble first, both sign extended from 4 bits.
++            const s16 sample1 = decode(static_cast<s8>(byte) >> 4);
++            const s16 sample2 = decode(static_cast<s8>(byte << 4) >> 4);
++            dst[0] = {sample1, sample1};
++            dst[1] = {sample2, sample2};
++            dst += 2;
+         }
++        left -= count;
+     }
+ 
+     state.yn1 = static_cast<s16>(yn1);
+     state.yn2 = static_cast<s16>(yn2);
+-
+-    return ret;
+ }
+ 
+-StereoBuffer16 DecodePCM8(const unsigned num_channels, const u8* const data,
+-                          const std::size_t sample_count) {
++void DecodePCM8(const unsigned num_channels, const u8* const data, const std::size_t sample_count,
++                StereoBuffer16& out) {
+     ASSERT(num_channels == 1 || num_channels == 2);
+ 
+     const auto decode_sample = [](u8 sample) {
+         return static_cast<s16>(static_cast<u16>(sample) << 8);
+     };
+ 
+-    StereoBuffer16 ret(sample_count);
++    std::array<s16, 2>* dst = out.Overwrite(sample_count);
+ 
+     if (num_channels == 1) {
+         for (std::size_t i = 0; i < sample_count; i++) {
+-            ret[i].fill(decode_sample(data[i]));
++            const s16 s = decode_sample(data[i]);
++            dst[i] = {s, s};
+         }
+     } else {
+         for (std::size_t i = 0; i < sample_count; i++) {
+-            ret[i][0] = decode_sample(data[i * 2 + 0]);
+-            ret[i][1] = decode_sample(data[i * 2 + 1]);
++            dst[i] = {decode_sample(data[i * 2 + 0]), decode_sample(data[i * 2 + 1])};
+         }
+     }
+-
+-    return ret;
+ }
+ 
+-StereoBuffer16 DecodePCM16(const unsigned num_channels, const u8* const data,
+-                           const std::size_t sample_count) {
++void DecodePCM16(const unsigned num_channels, const u8* const data, const std::size_t sample_count,
++                 StereoBuffer16& out) {
+     ASSERT(num_channels == 1 || num_channels == 2);
+ 
+-    StereoBuffer16 ret(sample_count);
++    std::array<s16, 2>* dst = out.Overwrite(sample_count);
+ 
+     if (num_channels == 1) {
+         for (std::size_t i = 0; i < sample_count; i++) {
+             s16 sample;
+             std::memcpy(&sample, data + i * sizeof(s16), sizeof(s16));
+-            ret[i].fill(sample);
+-        }
+-    } else {
+-        for (std::size_t i = 0; i < sample_count; ++i) {
+-            std::memcpy(&ret[i], data + i * sizeof(s16) * 2, 2 * sizeof(s16));
++            dst[i] = {sample, sample};
+         }
++    } else if (sample_count > 0) {
++        std::memcpy(dst, data, sample_count * 2 * sizeof(s16));
+     }
++}
++
++StereoBuffer16 DecodeADPCM(const u8* const data, const std::size_t sample_count,
++                           const std::array<s16, 16>& adpcm_coeff, ADPCMState& state) {
++    StereoBuffer16 ret;
++    DecodeADPCM(data, sample_count, adpcm_coeff, state, ret);
++    return ret;
++}
+ 
++StereoBuffer16 DecodePCM8(const unsigned num_channels, const u8* const data,
++                          const std::size_t sample_count) {
++    StereoBuffer16 ret;
++    DecodePCM8(num_channels, data, sample_count, ret);
++    return ret;
++}
++
++StereoBuffer16 DecodePCM16(const unsigned num_channels, const u8* const data,
++                           const std::size_t sample_count) {
++    StereoBuffer16 ret;
++    DecodePCM16(num_channels, data, sample_count, ret);
+     return ret;
+ }
+ } // namespace AudioCore::Codec
+diff -ruN a/src/audio_core/codec.h b/src/audio_core/codec.h
+--- a/src/audio_core/codec.h
++++ b/src/audio_core/codec.h
+@@ -6,10 +6,14 @@
+ 
+ #include <array>
+ #include "audio_core/audio_types.h"
++#include "audio_core/interpolate.h"
+ #include "common/common_types.h"
+ 
+ namespace AudioCore::Codec {
+ 
++/// andr36oid: the decoders write into the contiguous buffer the resampler reads.
++using StereoBuffer16 = AudioInterp::StereoBuffer16;
++
+ /// See: Codec::DecodeADPCM
+ struct ADPCMState {
+     // Two historical samples from previous processed buffer,
+@@ -45,4 +49,13 @@
+  */
+ StereoBuffer16 DecodePCM16(const unsigned num_channels, const u8* const data,
+                            const std::size_t sample_count);
++
++/// andr36oid: the same three decoders writing into out (replacing its contents), so a buffer
++/// reuses its allocation. Output and state are identical to the versions above.
++void DecodeADPCM(const u8* data, std::size_t sample_count, const std::array<s16, 16>& adpcm_coeff,
++                 ADPCMState& state, StereoBuffer16& out);
++void DecodePCM8(unsigned num_channels, const u8* data, std::size_t sample_count,
++                StereoBuffer16& out);
++void DecodePCM16(unsigned num_channels, const u8* data, std::size_t sample_count,
++                 StereoBuffer16& out);
+ } // namespace AudioCore::Codec
+diff -ruN a/src/audio_core/hle/mixers.cpp b/src/audio_core/hle/mixers.cpp
+--- a/src/audio_core/hle/mixers.cpp
++++ b/src/audio_core/hle/mixers.cpp
+@@ -4,6 +4,9 @@
+ 
+ #include <algorithm>
+ #include <cstddef>
++#if defined(__aarch64__) && defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
+ #include "audio_core/hle/mixers.h"
+ #include "common/assert.h"
+ #include "common/logging/log.h"
+@@ -151,6 +154,38 @@
+         // fallthrough
+ 
+     case OutputFormat::Stereo:
++#if defined(__aarch64__) && defined(__ARM_NEON)
++    {
++        // andr36oid: four samples per step (independent work for the in-order core). Bit exact
++        // with the scalar code below as the target compiles it: gain * sample[0] + gain *
++        // sample[2] is contracted (C++ allows it within an expression) to fma(gain, sample[0],
++        // gain * sample[2]), done here with fmul and fmla; the s32 to float conversions round
++        // the same way; fcvtzs truncates and saturates like the cast; sqxtn is the clamp to s16
++        // and sqadd the clamped addition.
++        static_assert(samples_per_frame % 4 == 0);
++        const s32* src = samples[0].data();
++        s16* acc = current_frame[0].data();
++        for (std::size_t i = 0; i < samples_per_frame; i += 4) {
++            const int64x2_t a = vreinterpretq_s64_s32(vld1q_s32(src));
++            const int64x2_t b = vreinterpretq_s64_s32(vld1q_s32(src + 4));
++            const int64x2_t c = vreinterpretq_s64_s32(vld1q_s32(src + 8));
++            const int64x2_t d = vreinterpretq_s64_s32(vld1q_s32(src + 12));
++            // Channels 0 and 1 of two samples, and channels 2 and 3 of the same two.
++            const float32x4_t front0 = vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(a, b)));
++            const float32x4_t back0 = vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(a, b)));
++            const float32x4_t front1 = vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c, d)));
++            const float32x4_t back1 = vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c, d)));
++            const float32x4_t mixed0 = vfmaq_n_f32(vmulq_n_f32(back0, gain), front0, gain);
++            const float32x4_t mixed1 = vfmaq_n_f32(vmulq_n_f32(back1, gain), front1, gain);
++            const int16x8_t lr = vcombine_s16(vqmovn_s32(vcvtq_s32_f32(mixed0)),
++                                              vqmovn_s32(vcvtq_s32_f32(mixed1)));
++            vst1q_s16(acc, vqaddq_s16(vld1q_s16(acc), lr));
++            src += 16;
++            acc += 8;
++        }
++        return;
++    }
++#else
+         std::transform(
+             current_frame.begin(), current_frame.end(), samples.begin(), current_frame.begin(),
+             [gain](const std::array<s16, 2>& accumulator,
+@@ -162,6 +197,7 @@
+                 return AddAndClampToS16(accumulator, {left, right});
+             });
+         return;
++#endif
+     }
+ 
+     UNREACHABLE_MSG("Invalid output_format {}", static_cast<std::size_t>(state.output_format));
+diff -ruN a/src/audio_core/hle/source.cpp b/src/audio_core/hle/source.cpp
+--- a/src/audio_core/hle/source.cpp
++++ b/src/audio_core/hle/source.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cmath>
++#include <cstring>
+ #include "audio_core/codec.h"
+ #include "audio_core/hle/common.h"
+ #include "audio_core/hle/source.h"
+@@ -15,6 +17,33 @@
+ 
+ namespace AudioCore::HLE {
+ 
++namespace {
++
++/// True when every sample of the frame is zero.
++bool IsSilentFrame(const StereoFrame16& frame) {
++    u64 bits = 0;
++    const u8* p = reinterpret_cast<const u8*>(frame.data());
++    for (std::size_t i = 0; i < sizeof(frame); i += sizeof(u64)) {
++        u64 word;
++        std::memcpy(&word, p + i, sizeof(word));
++        bits |= word;
++    }
++    return bits == 0;
++}
++
++bool GainsFinite(const std::array<float, 4>& g) {
++    return std::isfinite(g[0]) && std::isfinite(g[1]) && std::isfinite(g[2]) &&
++           std::isfinite(g[3]);
++}
++
++/// The ramp computes start + (gain - start) * progress; the difference must be finite too.
++bool RampFinite(const std::array<float, 4>& g, const std::array<float, 4>& start) {
++    return std::isfinite(g[0] - start[0]) && std::isfinite(g[1] - start[1]) &&
++           std::isfinite(g[2] - start[2]) && std::isfinite(g[3] - start[3]);
++}
++
++} // namespace
++
+ SourceStatus::Status Source::Tick(SourceConfiguration::Configuration& config,
+                                   const s16_le (&adpcm_coeffs)[16]) {
+     ParseConfig(config, adpcm_coeffs);
+@@ -45,6 +74,18 @@
+         gains[2] == 0.0f && gains[3] == 0.0f) {
+         return;
+     }
++    // andr36oid: an enabled source with a silent frame (all samples zero) adds 0 to every sample
++    // as long as every gain is finite (a finite gain times zero is zero; the ramped gains lie
++    // between two finite values). Same switch as the skip above.
++    if (skip_silent && IsSilentFrame(current_frame) && GainsFinite(gains) &&
++        (!ramp_active || (GainsFinite(ramp_start) && RampFinite(gains, ramp_start)))) {
++        if (ramp_active) {
++            state.gain_ramp_start.at(intermediate_mix_id) = gains;
++            state.gain_ramp_active.at(intermediate_mix_id) = false;
++        }
++        return;
++    }
++
+     constexpr float ramp_scale = 1.0f / static_cast<float>(samples_per_frame - 1);
+ 
+     for (std::size_t samplei = 0; samplei < samples_per_frame; samplei++) {
+@@ -246,7 +287,7 @@
+                 // state.current_buffer = Codec::DecodePCM8(num_channels, memory, config.length);
+                 break;
+             case Format::PCM16:
+-                state.current_buffer = Codec::DecodePCM16(num_channels, memory, config.length);
++                Codec::DecodePCM16(num_channels, memory, config.length, state.current_buffer);
+                 state.current_buffer_length = config.length;
+                 state.current_buffer_mono_or_stereo = state.mono_or_stereo;
+                 state.current_buffer_format = state.format;
+@@ -278,9 +319,7 @@
+                 if (state.current_buffer.size() < state.current_sample_number) {
+                     state.current_sample_number = 0;
+                 } else {
+-                    state.current_buffer.erase(
+-                        state.current_buffer.begin(),
+-                        std::next(state.current_buffer.begin(), state.current_sample_number));
++                    state.current_buffer.PopFront(state.current_sample_number);
+                 }
+             }
+         }
+@@ -396,7 +435,7 @@
+ 
+         if (memory) {
+             const u32 remaining_samples = state.current_buffer_length - state.current_sample_number;
+-            state.current_buffer = Codec::DecodePCM16(num_channels, memory, remaining_samples);
++            Codec::DecodePCM16(num_channels, memory, remaining_samples, state.current_buffer);
+         }
+     }
+ 
+@@ -482,15 +521,15 @@
+         const unsigned num_channels = buf.mono_or_stereo == MonoOrStereo::Stereo ? 2 : 1;
+         switch (buf.format) {
+         case Format::PCM8:
+-            state.current_buffer = Codec::DecodePCM8(num_channels, memory, buf.length);
++            Codec::DecodePCM8(num_channels, memory, buf.length, state.current_buffer);
+             break;
+         case Format::PCM16:
+-            state.current_buffer = Codec::DecodePCM16(num_channels, memory, buf.length);
++            Codec::DecodePCM16(num_channels, memory, buf.length, state.current_buffer);
+             break;
+         case Format::ADPCM:
+             DEBUG_ASSERT(num_channels == 1);
+-            state.current_buffer =
+-                Codec::DecodeADPCM(memory, buf.length, state.adpcm_coeffs, state.adpcm_state);
++            Codec::DecodeADPCM(memory, buf.length, state.adpcm_coeffs, state.adpcm_state,
++                               state.current_buffer);
+             break;
+         default:
+             UNIMPLEMENTED();
+@@ -522,9 +561,7 @@
+ 
+     // Because our interpolation consumes samples instead of using an index,
+     // let's just consume the samples up to the current sample number.
+-    state.current_buffer.erase(
+-        state.current_buffer.begin(),
+-        std::next(state.current_buffer.begin(), state.current_sample_number));
++    state.current_buffer.PopFront(state.current_sample_number);
+ 
+     LOG_TRACE(Audio_DSP,
+               "source_id={} buffer_id={} from_queue={} current_buffer.size()={}, "
+diff -ruN a/src/audio_core/hle/source.h b/src/audio_core/hle/source.h
+--- a/src/audio_core/hle/source.h
++++ b/src/audio_core/hle/source.h
+@@ -187,7 +187,18 @@
+             ar & current_buffer_mono_or_stereo;
+             ar & current_buffer_format;
+             ar & current_buffer_is_looping;
+-            ar & current_buffer;
++            // andr36oid: current_buffer is contiguous now; it goes through a std::deque so the
++            // save state layout is the one it had when it was a deque.
++            if constexpr (Archive::is_saving::value) {
++                std::deque<std::array<s16, 2>> current_buffer_deque(current_buffer.begin(),
++                                                                    current_buffer.end());
++                ar & current_buffer_deque;
++            } else {
++                std::deque<std::array<s16, 2>> current_buffer_deque;
++                ar & current_buffer_deque;
++                current_buffer = AudioInterp::StereoBuffer16(current_buffer_deque.begin(),
++                                                             current_buffer_deque.end());
++            }
+             ar & buffer_update;
+             ar & current_buffer_id;
+             ar & adpcm_coeffs;
+diff -ruN a/src/audio_core/interpolate.cpp b/src/audio_core/interpolate.cpp
+--- a/src/audio_core/interpolate.cpp
++++ b/src/audio_core/interpolate.cpp
+@@ -3,10 +3,8 @@
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
+ #include <algorithm>
+-#include <vector>
+ #include "audio_core/interpolate.h"
+ #include "common/assert.h"
+-#include "common/gammaos_tweak.h"
+ 
+ namespace AudioCore::AudioInterp {
+ 
+@@ -15,127 +13,101 @@
+ constexpr u64 scale_factor = 1 << 24;
+ constexpr u64 scale_mask = scale_factor - 1;
+ 
++using Sample = std::array<s16, 2>;
++
+ /// Here we step over the input in steps of rate, until we consume all of the input.
+ /// Three adjacent samples are passed to fn each step.
++///
++/// The walk reads a virtual sequence: the two history samples xn2 and xn1, then the input. The
++/// input is contiguous, so after the first steps (which may still read the history) it reads the
++/// input memory directly. Output, state and consumed input are the same as when the history was
++/// inserted in front of a std::deque and the deque was indexed for every sample.
+ template <typename Function>
+-static void StepOverSamplesDeque(State& state, StereoBuffer16& input, float rate,
+-                                 StereoFrame16& output, std::size_t& outputi, Function fn) {
++static void StepOverSamples(State& state, StereoBuffer16& input, float rate, StereoFrame16& output,
++                            std::size_t& outputi, Function fn) {
+     ASSERT(rate > 0);
+ 
+     if (input.empty())
+         return;
+ 
+-    input.insert(input.begin(), {state.xn2, state.xn1});
+-
+     const u64 step_size = static_cast<u64>(rate * scale_factor);
+     u64 fposition = state.fposition;
+-    std::size_t inputi = 0;
+-
+-    while (outputi < output.size()) {
+-        inputi = static_cast<std::size_t>(fposition / scale_factor);
+-
+-        if (inputi + 2 >= input.size()) {
+-            inputi = input.size() - 2;
+-            break;
+-        }
+-
+-        u64 fraction = fposition & scale_mask;
+-        output[outputi++] = fn(fraction, input[inputi], input[inputi + 1], input[inputi + 2]);
+-
+-        fposition += step_size;
+-    }
+-
+-    state.xn2 = input[inputi];
+-    state.xn1 = input[inputi + 1];
+-    state.fposition = fposition - inputi * scale_factor;
+-
+-    input.erase(input.begin(), std::next(input.begin(), inputi + 2));
+-}
+-
+-/// GammaOS: the same walk over a contiguous copy of only the samples it can reach this call
+-/// (the two history samples, then the front of the input), instead of inserting the history into
+-/// the deque and indexing the deque for every sample. Same output, state and consumed input.
+-template <typename Function>
+-static void StepOverSamplesWindow(State& state, StereoBuffer16& input, float rate,
+-                                  StereoFrame16& output, std::size_t& outputi, Function fn) {
+-    ASSERT(rate > 0);
+-
+-    if (input.empty())
+-        return;
+ 
+-    const u64 step_size = static_cast<u64>(rate * scale_factor);
+-    u64 fposition = state.fposition;
+-    // Virtual sequence: xn2, xn1, then the input; the loop reads indices up to the last
+-    // step's position plus two.
++    const Sample* const in = input.data();
++    // Length of the virtual sequence; the walk stops before it would read past its end.
+     const std::size_t n = input.size() + 2;
+-    const std::size_t remaining = outputi < output.size() ? output.size() - outputi : 0;
+-    std::size_t need = 2;
+-    if (remaining > 0) {
+-        const u64 last = (fposition + static_cast<u64>(remaining - 1) * step_size) / scale_factor;
+-        need = static_cast<std::size_t>(std::min<u64>(n, last + 3));
+-    }
+-    thread_local std::vector<std::array<s16, 2>> window;
+-    if (window.size() < need) {
+-        window.resize(need);
+-    }
+-    window[0] = state.xn2;
+-    window[1] = state.xn1;
+-    std::copy(input.begin(), std::next(input.begin(), need - 2), window.begin() + 2);
+-
++    // The start of the virtual sequence. Index 3 exists only with two or more input samples,
++    // and the walk reads it only then.
++    const Sample head[4] = {state.xn2, state.xn1, in[0], n > 3 ? in[1] : Sample{}};
++
++    Sample* const out = output.data();
++    const std::size_t out_size = output.size();
++    std::size_t oi = outputi;
+     std::size_t inputi = 0;
+-    while (outputi < output.size()) {
+-        inputi = static_cast<std::size_t>(fposition / scale_factor);
++    bool at_end = false;
+ 
++    // Steps whose first sample is one of the history samples.
++    while (oi < out_size) {
++        inputi = static_cast<std::size_t>(fposition / scale_factor);
+         if (inputi + 2 >= n) {
+             inputi = n - 2;
++            at_end = true;
+             break;
+         }
+-
+-        u64 fraction = fposition & scale_mask;
+-        output[outputi++] = fn(fraction, window[inputi], window[inputi + 1], window[inputi + 2]);
+-
++        if (inputi >= 2) {
++            break;
++        }
++        out[oi++] = fn(fposition & scale_mask, head[inputi], head[inputi + 1], head[inputi + 2]);
+         fposition += step_size;
+     }
+ 
+-    state.xn2 = window[inputi];
+-    state.xn1 = window[inputi + 1];
++    // The rest reads the input only: virtual index k is in[k - 2].
++    if (!at_end) {
++        while (oi < out_size) {
++            inputi = static_cast<std::size_t>(fposition / scale_factor);
++            if (inputi + 2 >= n) {
++                inputi = n - 2;
++                break;
++            }
++            const Sample* const x = in + (inputi - 2);
++            out[oi++] = fn(fposition & scale_mask, x[0], x[1], x[2]);
++            fposition += step_size;
++        }
++    }
++    outputi = oi;
++
++    state.xn2 = inputi < 2 ? head[inputi] : in[inputi - 2];
++    state.xn1 = inputi + 1 < 2 ? head[inputi + 1] : in[inputi - 1];
+     state.fposition = fposition - inputi * scale_factor;
+ 
+-    input.erase(input.begin(), std::next(input.begin(), inputi));
+-}
+-
+-// persist.gammaos.azahar_nano.audio_fast=0 keeps the deque walk; default Mali only.
+-template <typename Function>
+-static void StepOverSamples(State& state, StereoBuffer16& input, float rate, StereoFrame16& output,
+-                            std::size_t& outputi, Function fn) {
+-    static const bool window =
+-        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.audio_fast");
+-    if (window) {
+-        StepOverSamplesWindow(state, input, rate, output, outputi, fn);
+-    } else {
+-        StepOverSamplesDeque(state, input, rate, output, outputi, fn);
+-    }
++    input.PopFront(inputi);
+ }
+ 
+ void None(State& state, StereoBuffer16& input, float rate, StereoFrame16& output,
+           std::size_t& outputi) {
+-    StepOverSamples(
+-        state, input, rate, output, outputi,
+-        [](u64 fraction, const auto& x0, const auto& x1, const auto& x2) { return x0; });
++    StepOverSamples(state, input, rate, output, outputi,
++                    [](u64 fraction, const Sample& x0, const Sample& x1, const Sample& x2) {
++                        return x0;
++                    });
+ }
+ 
+ void Linear(State& state, StereoBuffer16& input, float rate, StereoFrame16& output,
+             std::size_t& outputi) {
+     // Note on accuracy: Some values that this produces are +/- 1 from the actual firmware.
+     StepOverSamples(state, input, rate, output, outputi,
+-                    [](u64 fraction, const auto& x0, const auto& x1, const auto& x2) {
++                    [](u64 fraction, const Sample& x0, const Sample& x1, const Sample& x2) {
+                         // This is a saturated subtraction. (Verified by black-box fuzzing.)
+-                        s64 delta0 = std::clamp<s64>(x1[0] - x0[0], -32768, 32767);
+-                        s64 delta1 = std::clamp<s64>(x1[1] - x0[1], -32768, 32767);
++                        const s32 delta0 = std::clamp<s32>(x1[0] - x0[0], -32768, 32767);
++                        const s32 delta1 = std::clamp<s32>(x1[1] - x0[1], -32768, 32767);
+ 
+-                        return std::array<s16, 2>{
+-                            static_cast<s16>(x0[0] + fraction * delta0 / scale_factor),
+-                            static_cast<s16>(x0[1] + fraction * delta1 / scale_factor),
++                        // The original sum was x0 + fraction * delta / scale_factor in unsigned
++                        // 64 bit arithmetic, cut to 16 bits. Its low 16 bits are the same as an
++                        // arithmetic shift of the signed product (which needs at most 40 bits),
++                        // so one 32x32 to 64 bit multiply and a shift do it.
++                        const s64 f = static_cast<s64>(fraction);
++                        return Sample{
++                            static_cast<s16>(x0[0] + static_cast<s32>((f * delta0) >> 24)),
++                            static_cast<s16>(x0[1] + static_cast<s32>((f * delta1) >> 24)),
+                         };
+                     });
+ }
+diff -ruN a/src/audio_core/interpolate.h b/src/audio_core/interpolate.h
+--- a/src/audio_core/interpolate.h
++++ b/src/audio_core/interpolate.h
+@@ -4,15 +4,87 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <array>
+-#include <deque>
++#include <cstddef>
++#include <vector>
+ #include "audio_core/audio_types.h"
+ #include "common/common_types.h"
+ 
+ namespace AudioCore::AudioInterp {
+ 
+-/// A variable length buffer of signed PCM16 stereo samples.
+-using StereoBuffer16 = std::deque<std::array<s16, 2>>;
++/// A variable length buffer of signed PCM16 stereo samples, consumed from the front.
++/// andr36oid: contiguous (a vector and a read offset) instead of a std::deque, so the decoders
++/// write and the resampler reads plain memory and consuming samples is one addition. A save
++/// state still stores it as the std::deque it used to be (see SourceState::serialize).
++class StereoBuffer16 {
++public:
++    using value_type = std::array<s16, 2>;
++    using iterator = value_type*;
++    using const_iterator = const value_type*;
++
++    StereoBuffer16() = default;
++    explicit StereoBuffer16(std::size_t count) : samples(count) {}
++    template <typename It>
++    StereoBuffer16(It first, It last) : samples(first, last) {}
++
++    bool empty() const {
++        return head == samples.size();
++    }
++    std::size_t size() const {
++        return samples.size() - head;
++    }
++
++    value_type* data() {
++        return samples.data() + head;
++    }
++    const value_type* data() const {
++        return samples.data() + head;
++    }
++    iterator begin() {
++        return data();
++    }
++    iterator end() {
++        return samples.data() + samples.size();
++    }
++    const_iterator begin() const {
++        return data();
++    }
++    const_iterator end() const {
++        return samples.data() + samples.size();
++    }
++    value_type& operator[](std::size_t i) {
++        return samples[head + i];
++    }
++    const value_type& operator[](std::size_t i) const {
++        return samples[head + i];
++    }
++
++    void clear() {
++        samples.clear();
++        head = 0;
++    }
++
++    /// Makes the buffer count samples long for the caller to overwrite completely and returns
++    /// the first one. The allocation is kept from one buffer to the next.
++    value_type* Overwrite(std::size_t count) {
++        head = 0;
++        samples.resize(count);
++        return samples.data();
++    }
++
++    /// Drops the first count samples (all of them when count is larger than the size).
++    void PopFront(std::size_t count) {
++        head += std::min(count, size());
++        if (head == samples.size()) {
++            clear();
++        }
++    }
++
++private:
++    std::vector<value_type> samples;
++    std::size_t head = 0;
++};
+ 
+ struct State {
+     /// Two historical samples.
+diff -ruN a/src/citra_libretro/core_settings.cpp b/src/citra_libretro/core_settings.cpp
+--- a/src/citra_libretro/core_settings.cpp
++++ b/src/citra_libretro/core_settings.cpp
+@@ -1321,6 +1321,7 @@
+     v.a36_spirv_fix = A36Option(config::a36::spirv_fix, "spv_fix");
+     v.a36_present_noclear = A36Option(config::a36::present_noclear, "present_noclear");
+     LibRetro::settings.a36_perflog = A36Option(config::a36::perflog, "perflog");
++    v.a36_perflog = LibRetro::settings.a36_perflog.load();
+     LOG_INFO(Frontend,
+              "A36OPT merge_passes {} pair_clears {} no_sample_shading {} idvs {} implicit_lod {} "
+              "mediump {} spirv_fix {} present_noclear {} perflog {}",
+diff -ruN a/src/common/settings.h b/src/common/settings.h
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -685,6 +685,9 @@
+     std::atomic<bool> a36_mediump{false};          // debug.a36.fs_mediump
+     std::atomic<bool> a36_spirv_fix{false};        // debug.a36.spv_fix
+     std::atomic<bool> a36_present_noclear{false};  // debug.a36.present_noclear
++    // Mirror of the frontend's citra_a36_perflog option, so the renderer's swap trace runs only
++    // while the perf log is on.
++    std::atomic<bool> a36_perflog{false};
+     SwitchableSetting<SecondaryDisplayLayout> secondary_display_layout{
+         SecondaryDisplayLayout::OppositeScreenOnly, Keys::secondary_display_layout};
+     SwitchableSetting<std::vector<LayoutOption>> layouts_to_cycle{
+diff -ruN a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -1642,6 +1642,15 @@
+         system.frame_limiter.PaceBeforePresent(system.CoreTiming().GetGlobalTimeUs());
+     }
+ #ifdef ANDROID
++    // andr36oid: the swap trace (thread CPU clock, interval histogram, long frame warnings and
++    // the swap trace summary line) runs only while the citra_a36_perflog option is on. Its log
++    // lines kept the log thread busy on every slow frame.
++    const bool trace = Settings::values.a36_perflog.load(std::memory_order_relaxed);
++    if (!trace) {
++        // Forget the last swap, so turning the option on later does not log one bogus long
++        // frame covering the whole time it was off.
++        g_swap_trace.last = {};
++    } else {
+     const auto trace_t0 = std::chrono::steady_clock::now();
+     const double trace_cpu = ThreadCpuMs();
+     if (g_swap_trace.last.time_since_epoch().count() != 0) {
+@@ -1668,6 +1677,7 @@
+     }
+     g_swap_trace.last = trace_t0;
+     g_swap_trace.last_cpu_ms = trace_cpu;
++    }
+ #endif
+     if (!GammaGpu::g.enabled && !GammaGpu::g.checked) {
+         GammaGpu::g.checked = true;
+@@ -1825,6 +1835,7 @@
+     }
+     if (++g_swap_trace.n >= 120) {
+         auto& t = g_swap_trace;
++        if (trace) {
+         LOG_INFO(Render_Vulkan,
+                  "swap trace: interval avg {:.2f} max {:.2f} ms hist <10:{} 10-14:{} 14-20:{} "
+                  "20-28:{} >28:{} | primary avg {:.2f} max {:.2f} | secondary avg {:.2f} max "
+@@ -1836,6 +1847,7 @@
+                  t.max_e, t.sum_pre / t.n, t.max_pre, t.sum_fin / t.n, t.max_fin, t.skipped,
+                  t.sum_tick / t.n, t.max_tick, t.n_short ? t.cpu_short / t.n_short : 0.0,
+                  t.n_short, t.n_long ? t.cpu_long / t.n_long : 0.0, t.n_long);
++        }
+         {
+             auto& pt = Core::g_pace_trace;
+             LOG_INFO(Render_Vulkan,

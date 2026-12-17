@@ -1,0 +1,160 @@
+--- a/src/common/a36_wait.h
++++ b/src/common/a36_wait.h
+@@ -34,6 +34,9 @@
+     VkIdle, VkPipe, VkLock, VkSubmit,
+     // RetroArch's thread when the emulation runs on its own (frame_thread)
+     RaFrame, RaSubmit,
++    // andr36oid debug.a36.pipe diagnostics: RetroArch's thread idling the whole queue for a
++    // free frame slot, and a retro_run that emulated its frame synchronously (no run-ahead).
++    RaQueueIdle, RaSync,
+     NumSlots
+ };
+ 
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -578,6 +578,7 @@
+     try {
+         if (!emu_instance->frame_failed && !FT::out.completed &&
+             LibRetro::VulkanReserveFrame(true)) {
++            Common::A36::Scope wait{Common::A36::RaSync};
+             FT::runner.Call(EmulateFrame);
+             RecordWorkerFailure();
+             if (FT::out.reset_requested) {
+@@ -666,7 +667,8 @@
+                                   {A::EmuHand, "hand"}});
+     const std::string ra = part({{A::Video, "video"}, {A::Audio, "audio"},
+                                  {A::Frontend, "frontend"}, {A::RaFrame, "emulation"},
+-                                 {A::RaSubmit, "submit"}});
++                                 {A::RaSubmit, "submit"}, {A::RaQueueIdle, "queue-idle"},
++                                 {A::RaSync, "sync-emulation"}});
+     const std::string worker = part({{A::GpuIdle, "idle"}, {A::GpuFence, "fence"},
+                                      {A::GpuPipe, "pipeline"}, {A::GpuWorker, "vkworker"}});
+     const std::string vk = part({{A::VkIdle, "idle"}, {A::VkPipe, "pipeline"},
+--- a/src/citra_libretro/libretro_vk.cpp
++++ b/src/citra_libretro/libretro_vk.cpp
+@@ -3,6 +3,7 @@
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
+ #include <algorithm>
++#include <bit>
+ #include <memory>
+ #include <stdexcept>
+ #include <vector>
+@@ -26,7 +27,13 @@
+ static const retro_hw_render_interface_vulkan* vulkan_intf;
+ static bool use_frame_thread;
+ // Three frontend swapchain images plus the speculative render slot on the target.
+-static constexpr unsigned kFrameSlots = 4;
++// andr36oid debug.a36.pipe=1: one slot per RetroArch sync index (get_sync_index_mask) plus the
++// one being drawn plus a spare. With video_max_swapchain_images = 4 (our setup) the 4 fixed
++// slots were all still marked as read by RetroArch every fourth frame: the speculative frame
++// could not start (the emulation thread sat idle through video_cb), and the next retro_run
++// emulated synchronously after a vkQueueWaitIdle (VulkanReserveFrame(true)).
++static constexpr unsigned kFrameSlots = 8; // array size; frame_slots is the number in use
++static unsigned frame_slots = 4;
+ static std::array<u32, kFrameSlots> frontend_indices{};
+ static unsigned last_frame_slot = kFrameSlots;
+ static unsigned render_slot;
+@@ -276,6 +283,14 @@
+     context_interface = *current;
+     vulkan_intf = &context_interface;
+     use_frame_thread = FrameThread::Wanted() && current->get_sync_index && current->wait_sync_index;
++    frame_slots = 4;
++    if (use_frame_thread && Common::A36::Switch("pipe", 1) == 1 && current->get_sync_index_mask) {
++        const unsigned images =
++            static_cast<unsigned>(std::popcount(current->get_sync_index_mask(current->handle)));
++        frame_slots = std::clamp(images + 2, 4u, kFrameSlots);
++        LOG_INFO(Render_Vulkan, "A36PIPE frontend sync indices {}, frame slots {}", images,
++                 frame_slots);
++    }
+ 
+     // Initialize dispatcher with LibRetro's function pointers
+     VULKAN_HPP_DEFAULT_DISPATCHER.init(vulkan_intf->get_instance_proc_addr);
+@@ -326,7 +341,7 @@
+     if (!CurrentVulkanInterface()) {
+         return false;
+     }
+-    for (unsigned slot = 0; slot < kFrameSlots; ++slot) {
++    for (unsigned slot = 0; slot < frame_slots; ++slot) {
+         if (slot != last_frame_slot && !frontend_indices[slot]) {
+             render_slot = slot;
+             return true;
+@@ -336,15 +351,18 @@
+         return false;
+     }
+     // More frontend indices than free images. No video callback is in flight on this thread.
+-    WaitFrontendQueue();
++    {
++        Common::A36::Scope wait{Common::A36::RaQueueIdle};
++        WaitFrontendQueue();
++    }
+     frontend_indices = {};
+-    render_slot = (last_frame_slot + 1) % kFrameSlots;
++    render_slot = (last_frame_slot + 1) % frame_slots;
+     return true;
+ }
+ 
+ void VulkanDuplicateFrame() {
+     const auto* current = CurrentVulkanInterface();
+-    if (current && last_frame_slot < kFrameSlots) {
++    if (current && last_frame_slot < frame_slots) {
+         frontend_indices[last_frame_slot] |= FrontendIndexBit(*current);
+     }
+ }
+@@ -606,7 +624,8 @@
+     output_image_view = device.createImageView(output_view_create_info);
+ 
+     if (LibRetro::VulkanUsesFrameThread()) {
+-        for (auto& o : more_outputs) {
++        for (unsigned i = 0; i + 1 < frame_slots && i < more_outputs.size(); i++) {
++            auto& o = more_outputs[i];
+             VkImage more;
+             if (vmaCreateImage(instance.GetAllocator(),
+                                reinterpret_cast<const VkImageCreateInfo*>(&image_info), &alloc_info,
+@@ -722,7 +741,7 @@
+ void PresentWindow::CreateFrameResources() {
+     const vk::Device device = instance.GetDevice();
+     const bool threaded = LibRetro::VulkanUsesFrameThread();
+-    const u32 frame_count = threaded ? kFrameSlots : 2;
++    const u32 frame_count = threaded ? frame_slots : 2;
+ 
+     // Destroy existing frames
+     DestroyFrameResources();
+--- a/src/citra_libretro/libretro_vk.h
++++ b/src/citra_libretro/libretro_vk.h
+@@ -191,7 +191,9 @@
+         VmaAllocation allocation{};
+         vk::ImageViewCreateInfo info{};
+     };
+-    std::array<OutputImage, 3> more_outputs{};
++    // andr36oid debug.a36.pipe: up to 7 (one slot more than RetroArch's swapchain images
++    // plus the one being drawn); only the first FrameSlots() - 1 are created.
++    std::array<OutputImage, 7> more_outputs{};
+     OutputImage retired_output{}; // preserves the frontend's last image across resize and dupes
+ 
+     // Frame management
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -642,10 +642,22 @@
+                 }
+                 stop = true;
+                 live_chain = true;
++                // andr36oid debug.a36.chain_flush=1 (with async_gpu_chain_copy=1): a chain the
++                // replay copied in full is run from that copy (ChainedCopyFor), so it does not
++                // keep smart_flush's CacheFlush drain; a null or empty target ends the chain
++                // without a read. A chain left uncopied (depth limit, unmapped) stays live.
++                static const bool chain_flush = Common::A36::Switch("chain_flush", 0) == 1;
++                if (chain_flush && (caddr == 0 || csize == 0)) {
++                    live_chain = false;
++                }
+                 if (caddr != 0 && csize != 0 && depth < 64 && chain_copy) {
+                     u32 cirqs = 0;
+                     copy.chained.push_back(CopyCmdList(caddr, csize, cirqs, depth + 1, ranges, cb, visited));
+                     irqs += cirqs;
++                    if (chain_flush) {
++                        const auto& child = copy.chained.back();
++                        live_chain = child.live || child.words.empty();
++                    }
+                 }
+                 return;
+             }

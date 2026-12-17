@@ -1,0 +1,980 @@
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/address_space.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/address_space.cpp
+@@ -18,6 +18,10 @@
+ #include "dynarmic/common/llvm_disassemble.h"
+ #include "dynarmic/interface/exclusive_monitor.h"
+ 
++#include <atomic>
++/// andr36oid: how often a guest CPU's whole JIT code cache was thrown away (cache full)
++std::atomic<unsigned> a36_jit_clears{0};
++
+ namespace Dynarmic::Backend::Arm64 {
+ 
+ AddressSpace::AddressSpace(size_t code_cache_size)
+@@ -91,6 +95,7 @@
+ }
+ 
+ void AddressSpace::ClearCache() {
++    a36_jit_clears.fetch_add(1, std::memory_order_relaxed);
+     FastDispatchClear();
+     emit_order.clear();
+     clear_generation++;
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -3,6 +3,8 @@
+ // Refer to the LICENSE.txt file included.
+ 
+ #include <atomic>
++#include <cstdio>
++#include <malloc.h>
+ #include <chrono>
+ #include <list>
+ #include <thread>
+@@ -689,6 +691,59 @@
+ /**
+  * libretro callback; Called every game tick.
+  */
++/// andr36oid citra_a36_perflog: once a second, the emulated game's frame rate (frames the game
++/// finished, from perf_stats, which is only read) and how often RetroArch called retro_run.
++extern std::atomic<unsigned> a36_jit_clears;
++
++static long A36RssKb() {
++    long pages = 0, rss = 0;
++    if (FILE* f = std::fopen("/proc/self/statm", "r")) {
++        if (std::fscanf(f, "%ld %ld", &pages, &rss) != 2) rss = 0;
++        std::fclose(f);
++    }
++    return rss * 4;
++}
++
++static void A36Heap(long& live_mb, long& mapped_mb) {
++    const struct mallinfo mi = mallinfo();
++    live_mb = static_cast<long>(mi.uordblks >> 20);
++    mapped_mb = static_cast<long>((mi.arena + mi.hblkhd) >> 20) * 1000 + static_cast<long>(mi.fordblks >> 20);
++}
++
++static void A36PerfLog() {
++    static bool active = false;
++    static auto t0 = std::chrono::steady_clock::now();
++    static std::uint64_t last_game = 0;
++    static std::uint32_t sys_frames = 0;
++    if (!LibRetro::settings.a36_perflog.load(std::memory_order_relaxed)) {
++        active = false;
++        return;
++    }
++    auto& system = Core::System::GetInstance();
++    const std::uint64_t game = system.perf_stats ? system.perf_stats->GetGameFrameCount() : 0;
++    const auto now = std::chrono::steady_clock::now();
++    if (!active || game < last_game) {
++        // Just switched on, or a new game (new counters): start a new interval.
++        active = true;
++        t0 = now;
++        last_game = game;
++        sys_frames = 0;
++        return;
++    }
++    sys_frames++;
++    const double dt = std::chrono::duration<double>(now - t0).count();
++    if (dt >= 1.0) {
++        long live_mb = 0, mapped_mb = 0;
++        A36Heap(live_mb, mapped_mb);
++        LOG_INFO(Frontend, "A36PERF game_fps={:.2f} sys_fps={:.2f} game_frames={} jit_clears={} rss_kb={} heap_live_mb={} heap_arena_x1000_free={}",
++                 (game - last_game) / dt, sys_frames / dt, game,
++                 a36_jit_clears.load(std::memory_order_relaxed), A36RssKb(), live_mb, mapped_mb);
++        t0 = now;
++        last_game = game;
++        sys_frames = 0;
++    }
++}
++
+ void retro_run() {
+     // The time between two calls is the frontend's (menu, its own limiter).
+     static std::uint64_t left = 0;
+@@ -702,6 +757,7 @@
+             left = Common::A36::Now();
+         }
+     } leave;
++    A36PerfLog();
+     DropSavestate();
+     if (!emu_instance->game_loaded || !emu_instance->context_ready) {
+         // Game failed to load or is between hardware contexts.
+--- a/src/citra_libretro/core_settings.cpp
++++ b/src/citra_libretro/core_settings.cpp
+@@ -4,11 +4,15 @@
+ 
+ #include <array>
+ #include <cstdlib>
++#include <atomic>
++extern std::atomic<int> a36_jit_cache_mb; // arm_dynarmic.cpp
++extern std::atomic<bool> a36_trim_ram; // memory.cpp
+ #include <boost/hana/string.hpp>
+ 
+ #include "citra_libretro/core_settings.h"
+ #include "citra_libretro/environment.h"
+ 
++#include "common/a36_wait.h"
+ #include "common/file_util.h"
+ #include "common/settings.h"
+ #include "core/hle/service/cfg/cfg.h"
+@@ -37,6 +41,7 @@
+ static constexpr const char* layout = "layout";
+ static constexpr const char* storage = "storage";
+ static constexpr const char* input = "input";
++static constexpr const char* a36 = "a36";
+ } // namespace category
+ 
+ namespace cpu {
+@@ -106,6 +111,21 @@
+ static constexpr const char* motion_sensitivity = citra_setting(BaseKeys::motion_sensitivity);
+ } // namespace input
+ 
++// andr36oid GPU test options. Each has a debug.a36.<prop> property that overrides it when set.
++namespace a36 {
++static constexpr const char* merge_passes = "citra_a36_merge_passes";
++static constexpr const char* pair_clears = "citra_a36_pair_clears";
++static constexpr const char* no_sample_shading = "citra_a36_no_sample_shading";
++static constexpr const char* idvs = "citra_a36_idvs";
++static constexpr const char* implicit_lod = "citra_a36_implicit_lod";
++static constexpr const char* mediump = "citra_a36_mediump";
++static constexpr const char* spirv_fix = "citra_a36_spirv_fix";
++static constexpr const char* present_noclear = "citra_a36_present_noclear";
++static constexpr const char* perflog = "citra_a36_perflog";
++static constexpr const char* jit_cache = "citra_a36_jit_cache";
++static constexpr const char* trim_ram = "citra_a36_trim_ram";
++} // namespace a36
++
+ } // namespace config
+ 
+ // clang-format off
+@@ -141,6 +161,11 @@
+         "Save data and virtual SD card settings."
+     },
+     {
++        config::category::a36,
++        "GPU Tests",
++        "andr36oid test switches for the Mali GPU. All off is the normal behaviour."
++    },
++    {
+         config::category::input,
+         "Input",
+         "Controller and touchscreen input configuration."
+@@ -828,6 +853,135 @@
+         "1.0"
+     },
+ 
++    // andr36oid GPU Tests
++    {
++        config::a36::merge_passes,
++        "Merge Contained Render Passes",
++        "Merge Contained Render Passes",
++        "Keep the open render pass when a draw lies inside it on the same target, instead of storing and reloading the picture. Applies at once.",
++        nullptr,
++        config::category::a36,
++        {
++            { config::disabled, "Disabled" },
++            { config::enabled, "Enabled" },
++            { nullptr, nullptr }
++        },
++        config::disabled
++    },
++    {
++        config::a36::pair_clears,
++        "Pair Full Clears",
++        "Pair Full Clears",
++        "Let a full color clear and a full depth clear fold into the same next render pass. Applies at once.",
++        nullptr,
++        config::category::a36,
++        {
++            { config::disabled, "Disabled" },
++            { config::enabled, "Enabled" },
++            { nullptr, nullptr }
++        },
++        config::disabled
++    },
++    {
++        config::a36::idvs,
++        "Indexed Draws for Mali (IDVS)",
++        "Indexed Draws for Mali (IDVS)",
++        "Draw non-indexed geometry through a 0, 1, 2 ... index list so the Mali driver can use index-driven vertex shading. Applies at once.",
++        nullptr,
++        config::category::a36,
++        {
++            { config::disabled, "Disabled" },
++            { config::enabled, "Enabled" },
++            { nullptr, nullptr }
++        },
++        config::disabled
++    },
++    {
++        config::a36::implicit_lod,
++        "GPU Texture LOD (changes the picture slightly)",
++        "GPU Texture LOD (changes the picture slightly)",
++        "Let the GPU pick the mipmap level instead of the 3DS formula. Not pixel exact. Restart the game to apply. Uses its own shader cache.",
++        nullptr,
++        config::category::a36,
++        {
++            { config::disabled, "Disabled" },
++            { config::enabled, "Enabled" },
++            { nullptr, nullptr }
++        },
++        config::disabled
++    },
++    {
++        config::a36::mediump,
++        "Half Precision Shaders (changes the picture slightly)",
++        "Half Precision Shaders (changes the picture slightly)",
++        "Compile 3DS fragment shaders with relaxed precision. Not pixel exact. Restart the game to apply. Uses its own shader cache.",
++        nullptr,
++        config::category::a36,
++        {
++            { config::disabled, "Disabled" },
++            { config::enabled, "Enabled" },
++            { nullptr, nullptr }
++        },
++        config::disabled
++    },
++    {
++        config::a36::present_noclear,
++        "Skip Output Clear When Covered",
++        "Skip Output Clear When Covered",
++        "Do not clear the output picture when the first screen covers all of it opaquely. Applies at once.",
++        nullptr,
++        config::category::a36,
++        {
++            { config::disabled, "Disabled" },
++            { config::enabled, "Enabled" },
++            { nullptr, nullptr }
++        },
++        config::disabled
++    },
++    {
++        config::a36::jit_cache,
++        "JIT Code Cache Size",
++        "JIT Code Cache Size",
++        "Space for recompiled game code per emulated CPU. When it fills up, all of it is thrown away and recompiled. Larger uses more memory only as it fills. Restart the game to apply.",
++        nullptr,
++        config::category::a36,
++        {
++            { "16", "16 MB" },
++            { "32", "32 MB" },
++            { "64", "64 MB" },
++            { nullptr, nullptr }
++        },
++        "16"
++    },
++    {
++        config::a36::trim_ram,
++        "Trim Guest RAM After State Load",
++        "Trim Guest RAM After State Load",
++        "Loading a save state writes all of the emulated RAM, zeros included, which costs real memory. This gives the all-zero pages back right after the load. Helps 1 GB consoles.",
++        nullptr,
++        config::category::a36,
++        {
++            { config::disabled, "Disabled" },
++            { config::enabled, "Enabled" },
++            { nullptr, nullptr }
++        },
++        config::enabled
++    },
++    {
++        config::a36::perflog,
++        "Performance Log",
++        "Performance Log",
++        "Write an A36PERF line with game fps and frontend fps to the log once a second.",
++        nullptr,
++        config::category::a36,
++        {
++            { config::disabled, "Disabled" },
++            { config::enabled, "Enabled" },
++            { nullptr, nullptr }
++        },
++        config::disabled
++    },
++
+     // Terminator
+     { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, { { nullptr, nullptr } }, nullptr }
+ };
+@@ -1136,6 +1290,46 @@
+              Settings::values.gammaos_async_gpu_flush_lag.load());
+ }
+ 
++/// andr36oid: a GPU test option; a set debug.a36.<prop> property overrides it (adb testing).
++static bool A36Option(const char* key, const char* prop) {
++    const bool option = LibRetro::FetchVariable(key, config::disabled) == config::enabled;
++    const int forced = Common::A36::Switch(prop, -1);
++    return forced < 0 ? option : forced != 0;
++}
++
++static void ParseA36Options(void) {
++    auto& v = Settings::values;
++    {
++        const int mb = std::atoi(LibRetro::FetchVariable(config::a36::jit_cache, "16").c_str());
++        const int forced = Common::A36::Switch("jit_cache_mb", -1);
++        a36_jit_cache_mb = forced > 0 ? forced : (mb == 32 || mb == 64 ? mb : 16);
++        LOG_INFO(Frontend, "A36OPT jit_cache_mb {}", a36_jit_cache_mb.load());
++    }
++    {
++        const bool option =
++            LibRetro::FetchVariable(config::a36::trim_ram, config::enabled) == config::enabled;
++        const int forced = Common::A36::Switch("trim_ram", -1);
++        a36_trim_ram = forced < 0 ? option : forced != 0;
++    }
++    LOG_INFO(Frontend, "A36OPT trim_ram {}", a36_trim_ram.load());
++    v.a36_merge_passes = A36Option(config::a36::merge_passes, "merge_contained_pass");
++    v.a36_pair_clears = A36Option(config::a36::pair_clears, "pair_full_clears");
++    v.a36_no_sample_shading = A36Option(config::a36::no_sample_shading, "no_sample_shading");
++    v.a36_idvs = A36Option(config::a36::idvs, "idvs");
++    v.a36_implicit_lod = A36Option(config::a36::implicit_lod, "tex_implicit_lod");
++    v.a36_mediump = A36Option(config::a36::mediump, "fs_mediump");
++    v.a36_spirv_fix = A36Option(config::a36::spirv_fix, "spv_fix");
++    v.a36_present_noclear = A36Option(config::a36::present_noclear, "present_noclear");
++    LibRetro::settings.a36_perflog = A36Option(config::a36::perflog, "perflog");
++    LOG_INFO(Frontend,
++             "A36OPT merge_passes {} pair_clears {} no_sample_shading {} idvs {} implicit_lod {} "
++             "mediump {} spirv_fix {} present_noclear {} perflog {}",
++             v.a36_merge_passes.load(), v.a36_pair_clears.load(),
++             v.a36_no_sample_shading.load(), v.a36_idvs.load(), v.a36_implicit_lod.load(),
++             v.a36_mediump.load(), v.a36_spirv_fix.load(), v.a36_present_noclear.load(),
++             LibRetro::settings.a36_perflog.load());
++}
++
+ static void ParseGraphicsOptions(void) {
+     Settings::values.graphics_api =
+         GetGraphicsAPI(LibRetro::FetchVariable(config::graphics::graphics_api, "auto"));
+@@ -1178,6 +1372,7 @@
+     Settings::values.gammaos_jit_warmup = true;
+ 
+     ParseStereoSwitches();
++    ParseA36Options();
+ 
+     Settings::values.use_disk_shader_cache =
+         LibRetro::FetchVariable(config::graphics::use_disk_shader_cache, config::enabled) ==
+--- a/src/citra_libretro/core_settings.h
++++ b/src/citra_libretro/core_settings.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <string>
+ #include "core/hle/service/cfg/cfg.h"
+ 
+@@ -35,6 +36,8 @@
+ 
+     u64 program_id = 0; // dArkOS: the loaded title, for the options at Auto
+ 
++    std::atomic<bool> a36_perflog{false}; // andr36oid citra_a36_perflog: A36PERF log lines
++
+ } extern settings;
+ 
+ void RegisterCoreOptions(void);
+--- a/src/citra_libretro/libretro_vk.cpp
++++ b/src/citra_libretro/libretro_vk.cpp
+@@ -486,6 +486,7 @@
+ 
+     // Create render pass for LibRetro output
+     present_renderpass = CreateRenderpass();
++    present_renderpass_noclear = CreateRenderpass(false);
+ 
+     // Start with initial dimensions from layout
+     const auto& layout = emu_window.GetFramebufferLayout();
+@@ -522,6 +523,9 @@
+     if (present_renderpass) {
+         device.destroyRenderPass(present_renderpass);
+     }
++    if (present_renderpass_noclear) {
++        device.destroyRenderPass(present_renderpass_noclear);
++    }
+ }
+ 
+ void PresentWindow::CreateOutputTexture(u32 width, u32 height) {
+@@ -645,11 +649,22 @@
+     output_height = 0;
+ }
+ 
+-vk::RenderPass PresentWindow::CreateRenderpass() {
++vk::RenderPass PresentWindow::RenderpassNoClear() const noexcept {
++    // The renderer asks for this pass only when its first screen is drawn opaque over the
++    // whole frame. Same attachments and dependencies as present_renderpass, so the frames'
++    // framebuffers and the present pipelines work with either.
++    if (present_renderpass_noclear &&
++        Settings::values.a36_present_noclear.load(std::memory_order_relaxed)) {
++        return present_renderpass_noclear;
++    }
++    return present_renderpass;
++}
++
++vk::RenderPass PresentWindow::CreateRenderpass(bool clear) {
+     const vk::AttachmentDescription color_attachment = {
+         .format = output_format,
+         .samples = vk::SampleCountFlagBits::e1,
+-        .loadOp = vk::AttachmentLoadOp::eClear,
++        .loadOp = clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eDontCare,
+         .storeOp = vk::AttachmentStoreOp::eStore,
+         .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
+         .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+--- a/src/citra_libretro/libretro_vk.h
++++ b/src/citra_libretro/libretro_vk.h
+@@ -142,10 +142,10 @@
+     }
+ 
+     /// The GammaOS renderer skips the clear when the first screen covers the frame; the
+-    /// output pass here always clears, which is right for every layout.
+-    [[nodiscard]] vk::RenderPass RenderpassNoClear() const noexcept {
+-        return present_renderpass;
+-    }
++    /// output pass here always clears, which is right for every layout, unless the andr36oid
++    /// test option citra_a36_present_noclear is on (then the pass leaves the old contents
++    /// undefined, compatible with the clearing one).
++    [[nodiscard]] vk::RenderPass RenderpassNoClear() const noexcept;
+ 
+     u32 ImageCount() const noexcept {
+         return static_cast<u32>(frame_pool.size());
+@@ -157,7 +157,7 @@
+ 
+ private:
+     /// Creates the render pass for LibRetro output
+-    vk::RenderPass CreateRenderpass();
++    vk::RenderPass CreateRenderpass(bool clear = true);
+ 
+     /// Creates output texture for LibRetro submission
+     void CreateOutputTexture(u32 width, u32 height);
+@@ -196,6 +196,7 @@
+ 
+     // Frame management
+     vk::RenderPass present_renderpass{};
++    vk::RenderPass present_renderpass_noclear{}; // andr36oid citra_a36_present_noclear
+     vk::CommandPool command_pool{};
+     std::vector<Frame> frame_pool;
+     u32 current_frame_index{0};
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -673,6 +673,18 @@
+     // Read at every display transfer and cache flush, so a change applies at once.
+     std::atomic<int> gammaos_stereo_skip{-1};
+     std::atomic<int> gammaos_async_gpu_flush_lag{-1};
++    // andr36oid GPU test options (libretro citra_a36_*; a set property debug.a36.<name>
++    // overrides the option). All off is the shipping behaviour. The pass, clear and index
++    // options are read at every draw; sample shading at each pipeline build; the shader
++    // options when the renderer starts (game restart).
++    std::atomic<bool> a36_merge_passes{false};     // debug.a36.merge_contained_pass
++    std::atomic<bool> a36_pair_clears{false};      // debug.a36.pair_full_clears
++    std::atomic<bool> a36_no_sample_shading{false}; // debug.a36.no_sample_shading
++    std::atomic<bool> a36_idvs{false};             // debug.a36.idvs
++    std::atomic<bool> a36_implicit_lod{false};     // debug.a36.tex_implicit_lod
++    std::atomic<bool> a36_mediump{false};          // debug.a36.fs_mediump
++    std::atomic<bool> a36_spirv_fix{false};        // debug.a36.spv_fix
++    std::atomic<bool> a36_present_noclear{false};  // debug.a36.present_noclear
+     SwitchableSetting<SecondaryDisplayLayout> secondary_display_layout{
+         SecondaryDisplayLayout::OppositeScreenOnly, Keys::secondary_display_layout};
+     SwitchableSetting<std::vector<LayoutOption>> layouts_to_cycle{
+--- a/src/core/arm/dynarmic/arm_dynarmic.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
+@@ -1,3 +1,4 @@
++#include <atomic>
+ #include <cstdio>
+ // Copyright 2016-2026 Citra Emulator Project / Azahar Emulator Project
+ // Licensed under GPLv2 or any later version
+@@ -38,6 +39,9 @@
+ constexpr u32 SIGTRAP = 5;
+ #endif
+ 
++/// andr36oid citra_a36_jit_cache: JIT code cache per guest CPU in MB (shipped: 16)
++std::atomic<int> a36_jit_cache_mb{16};
++
+ namespace Core {
+ 
+ class DynarmicUserCallbacks final : public Dynarmic::A32::UserCallbacks {
+@@ -407,7 +411,7 @@
+ #ifdef ANDROID
+     // Unused pages are demand-paged. Bound the amount of generated code retained
+     // per guest CPU on low-memory Android consoles.
+-    config.code_cache_size = 16 * 1024 * 1024;
++    config.code_cache_size = static_cast<size_t>(a36_jit_cache_mb.load()) * 1024 * 1024;
+ #endif
+     config.callbacks = cb.get();
+     if (current_page_table) {
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -48,6 +48,60 @@
+ constexpr u32 SIGSEGV = 11;
+ #endif
+ 
++#include <atomic>
++#include <chrono>
++#include <fcntl.h>
++#include <sys/mman.h>
++#ifndef FALLOC_FL_PUNCH_HOLE
++#include <linux/falloc.h>
++#endif
++
++/// andr36oid citra_a36_trim_ram: after a save state restores guest RAM, give its all-zero
++/// pages back (the state writes every page of FCRAM, zeros included, which commits them).
++std::atomic<bool> a36_trim_ram{false};
++
++static void A36TrimZeroPages(u8* base, int fd, std::size_t total) {
++    constexpr std::size_t kPage = 4096;
++    const auto t0 = std::chrono::steady_clock::now();
++    std::size_t freed = 0, run_start = 0, run_len = 0;
++    auto flush = [&] {
++        if (run_len == 0) {
++            return;
++        }
++        bool ok = false;
++        if (fd >= 0) {
++            ok = fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
++                           static_cast<off_t>(run_start), static_cast<off_t>(run_len)) == 0;
++        }
++        if (!ok) {
++            ok = madvise(base + run_start, run_len, MADV_DONTNEED) == 0;
++        }
++        if (ok) {
++            freed += run_len;
++        }
++        run_len = 0;
++    };
++    for (std::size_t off = 0; off + kPage <= total; off += kPage) {
++        const u64* w = reinterpret_cast<const u64*>(base + off);
++        u64 acc = 0;
++        for (std::size_t i = 0; i < kPage / sizeof(u64); i++) {
++            acc |= w[i];
++        }
++        if (acc == 0) {
++            if (run_len == 0) {
++                run_start = off;
++            }
++            run_len += kPage;
++        } else {
++            flush();
++        }
++    }
++    flush();
++    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                        std::chrono::steady_clock::now() - t0).count();
++    LOG_INFO(HW_Memory, "A36TRIM gave back {} MB of zero guest RAM pages in {} ms", freed >> 20, ms);
++}
++
+ namespace Memory {
+ 
+ void PageTable::Clear() {
+@@ -594,6 +648,12 @@
+         ar& boost::serialization::make_binary_object(
+             n3ds_extra_ram.get(), save_n3ds_ram ? Memory::N3DS_EXTRA_RAM_SIZE : 0);
+         ar& boost::serialization::make_binary_object(dsp_ram.get(), Memory::DSP_RAM_SIZE);
++        if constexpr (Archive::is_loading::value) {
++            if (a36_trim_ram.load()) {
++                A36TrimZeroPages(ram.base, g_guest_ram.base == ram.base ? g_guest_ram.fd : -1,
++                                 RamBlock::kTotal);
++            }
++        }
+         ar & cache_marker;
+         ar & page_table_list;
+         // dsp is set from Core::System at startup
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -235,8 +235,11 @@
+     // A screen drawn first at full opacity: the first in draw order, or the second when the first
+     // is disabled and the second's opacity is 1.
+     const bool swap = Settings::values.swap_screen.GetValue();
++    // andr36oid: and the layout is at least as large as the frame's render area (the libretro
++    // no-clear pass leaves anything outside the layout undefined).
+     const auto covers = [&](const Common::Rectangle<u32>& r) {
+-        return r.left == 0 && r.top == 0 && r.right >= layout.width && r.bottom >= layout.height;
++        return r.left == 0 && r.top == 0 && r.right >= layout.width && r.bottom >= layout.height &&
++               layout.width >= frame->width && layout.height >= frame->height;
+     };
+     // Draw order (DrawScreens): without swap, top (opacity 1) then bottom (bottom_opacity);
+     // with swap, bottom (opacity 1) then top (top_opacity).
+@@ -1887,6 +1890,13 @@
+         }
+         {
+             namespace GS = GammaStats;
++            const auto merges = GS::Take(GS::ContainedPassMerges);
++            const auto clear_pairs = GS::Take(GS::FoldedClearPairs);
++            if (merges || clear_pairs) {
++                LOG_INFO(Render_Vulkan, "tile passes per frame: contained merges {:.2f} "
++                                        "color/depth clear pairs {:.2f}",
++                         merges / double(t.n), clear_pairs / double(t.n));
++            }
+             u32 twin_copies = 0;
+             const u32 twin_pairs = rasterizer.TakeTwinStats(twin_copies);
+             if (twin_pairs || twin_copies) {
+--- a/src/video_core/renderer_vulkan/vk_gammaos_stats.h
++++ b/src/video_core/renderer_vulkan/vk_gammaos_stats.h
+@@ -17,7 +17,7 @@
+     Mipmaps,
+     Draws, RenderPasses,
+     Reinterprets,
+-    PassBreaksAreaOnly,
++    PassBreaksAreaOnly, ContainedPassMerges, FoldedClearPairs,
+     DrawsZBuffer, DrawsWBuffer, DrawsShadow, DrawsAlphaTest, DrawsBlend,
+     CmdLists, CmdListsTop, CmdListsBlocked, Transfers, TransfersBlocked,
+     PipesFast, PipesQueued, DrawsSkippedPending, ShadersCompiled,
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -423,9 +423,16 @@
+         .lineWidth = 1.0f,
+     };
+ 
++    // andr36oid option citra_a36_no_sample_shading: no sample rate shading on single sample
++    // targets, where it can change nothing. The libretro device never enables the
++    // sampleRateShading feature, so asking for it is not valid there either; how the Arm driver
++    // treats it is unknown (a fragment shader run per sample can lose early optimisations).
++    // Read at each pipeline build: restart the game so every pipeline uses the same value.
++    const bool no_sample_shading = info.state.attachments.sample_count <= 1 &&
++                                   Settings::values.a36_no_sample_shading.load(std::memory_order_relaxed);
+     const vk::PipelineMultisampleStateCreateInfo multisampling = {
+         .rasterizationSamples = vk::SampleCountFlagBits(info.state.attachments.sample_count),
+-        .sampleShadingEnable = true,
++        .sampleShadingEnable = !no_sample_shading,
+         .minSampleShading = 1.0f,
+     };
+ 
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -163,13 +163,20 @@
+         .vk_disable_spirv_optimizer = Settings::values.disable_spirv_optimizer.GetValue(),
+         // GammaOS: medium precision fragment shaders (both generators); in the profile so the
+         // disk shader cache regenerates when it is switched.
+-        .fs_mediump = Settings::values.gammaos_fs_mediump,
++        // andr36oid option citra_a36_mediump: the same, as a test option (fp16 math on Mali).
++        .fs_mediump = static_cast<u8>(Settings::values.gammaos_fs_mediump ||
++                                      Settings::values.a36_mediump.load()),
+         .light_skip = GammaFsProp("light_skip"),
+         .no_shadow = GammaFsPropInt("no_shadow_map"),
+         .light_max = GammaFsPropInt("light_max"),
+         .vk_use_spirv_generator = Settings::values.spirv_shader_gen.GetValue(),
+         .is_vulkan = true,
++        .a36_fs = static_cast<u8>(
++            (Settings::values.a36_implicit_lod.load() ? Pica::Shader::A36FsImplicitLod : 0) |
++            (Settings::values.a36_spirv_fix.load() ? Pica::Shader::A36FsValidSpirv : 0)),
+     };
++    LOG_INFO(Render_Vulkan, "A36FS fs_mediump {} a36_fs {} vertex_depth {} hw_scissor {}",
++             profile.fs_mediump, profile.a36_fs, profile.vertex_depth, profile.hw_scissor);
+ 
+     const auto& traits = instance.GetAllTraits();
+     size_t i = 0;
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -785,7 +785,11 @@
+     // index array, which is allocated after the render pass begins) must fit before the ring
+     // wraps: a wrap inside the pass can submit and end it (see StreamBuffer::Reserve).
+     ReserveVertexStream(vertex_info.vs_input_size + 16 + 17 * sizeof(Common::Vec4f) +
+-                        (is_indexed ? regs.pipeline.num_vertices * 2 + 2 : 0) + 64);
++                        // andr36oid: citra_a36_idvs gives non-indexed draws an index list too
++                        (is_indexed || Settings::values.a36_idvs.load(std::memory_order_relaxed)
++                             ? regs.pipeline.num_vertices * 2 + 2
++                             : 0) +
++                        64);
+     {
+         SlowStep t{"SetupVertexArray"};
+         if (!SetupVertexArray()) {
+@@ -929,12 +933,37 @@
+         }
+     }
+ 
++    // andr36oid option citra_a36_idvs: a non-indexed draw goes through a sequential index
++    // buffer (0, 1, 2, ...). Same vertices in the same order, but Mali's Bifrost GPUs shade only
++    // the position of a vertex first and the other outputs only for triangles that survive
++    // culling and clipping (index-driven vertex shading), which the Arm driver uses for indexed
++    // draws only. Cost: the driver scans the indices on the CPU for the vertex range.
++    bool draw_indexed = is_indexed;
++    if (!is_indexed && regs.pipeline.num_vertices <= 65536 &&
++        Settings::values.a36_idvs.load(std::memory_order_relaxed)) {
++        static const std::vector<u16> sequence = [] {
++            std::vector<u16> v(65536);
++            for (u32 i = 0; i < v.size(); i++) {
++                v[i] = static_cast<u16>(i);
++            }
++            return v;
++        }();
++        const u32 size = regs.pipeline.num_vertices * sizeof(u16);
++        auto [index_ptr, index_offset, _] = stream_buffer->Map(size, 2);
++        std::memcpy(index_ptr, sequence.data(), size);
++        stream_buffer->Commit(size);
++        scheduler.Record([this, index_offset = index_offset](vk::CommandBuffer cmdbuf) {
++            cmdbuf.bindIndexBuffer(stream_buffer->Handle(), index_offset, vk::IndexType::eUint16);
++        });
++        draw_indexed = true;
++    }
++
+     const DrawParams params = {
+         .vertex_count = regs.pipeline.num_vertices,
+-        .vertex_offset = -static_cast<s32>(vertex_info.vs_input_index_min),
++        .vertex_offset = is_indexed ? -static_cast<s32>(vertex_info.vs_input_index_min) : 0,
+         .binding_count = pipeline_info.state.vertex_layout.binding_count,
+         .bindings = binding_offsets,
+-        .is_indexed = is_indexed,
++        .is_indexed = draw_indexed,
+     };
+ 
+     scheduler.Record([this, params, q = gamma_dump_query, qpool = GammaDump::d.pool,
+--- a/src/video_core/renderer_vulkan/vk_render_manager.cpp
++++ b/src/video_core/renderer_vulkan/vk_render_manager.cpp
+@@ -6,6 +6,7 @@
+ #include <boost/container/static_vector.hpp>
+ #include "common/a36_wait.h"
+ #include "common/assert.h"
++#include "common/settings.h"
+ #include "video_core/rasterizer_cache/pixel_format.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_render_manager.h"
+@@ -21,6 +22,12 @@
+ using VideoCore::PixelFormat;
+ using VideoCore::SurfaceType;
+ 
++static bool ContainsRenderArea(const vk::Rect2D& outer, const vk::Rect2D& inner) {
++    return outer.offset.x <= inner.offset.x && outer.offset.y <= inner.offset.y &&
++           s64{outer.offset.x} + outer.extent.width >= s64{inner.offset.x} + inner.extent.width &&
++           s64{outer.offset.y} + outer.extent.height >= s64{inner.offset.y} + inner.extent.height;
++}
++
+ RenderManager::RenderManager(const Instance& instance, Scheduler& scheduler)
+     : instance{instance}, scheduler{scheduler} {}
+ 
+@@ -55,12 +62,21 @@
+         .clears = {},
+         .do_clear = false,
+     };
+-    images = framebuffer->Images();
+-    aspects = framebuffer->Aspects();
+-    shadow_rendering = framebuffer->shadow_rendering;
++    // andr36oid option citra_a36_merge_passes: a PICA draw also programs its own rectangle
++    // as the Vulkan scissor. A contained draw can use the current render area without
++    // expanding the tiles loaded/stored.
++    if (Settings::values.a36_merge_passes.load(std::memory_order_relaxed) && pass.render_pass && !pass.do_clear && pending_clears.empty() &&
++        !framebuffer->shadow_rendering && framebuffer->Samples() == 1 &&
++        pass.framebuffer == new_pass.framebuffer &&
++        (pass.folded_count ? pass.base_render_pass : pass.render_pass) == new_pass.render_pass &&
++        pass.render_area != render_area && ContainsRenderArea(pass.render_area, render_area)) {
++        GammaStats::Add(GammaStats::ContainedPassMerges);
++        ++num_draws;
++        return;
++    }
+ 
+     RenderPass folded_pass = new_pass;
+-    if (!pending_clears.empty() && !shadow_rendering) {
++    if (!pending_clears.empty() && !framebuffer->shadow_rendering && framebuffer->Samples() == 1) {
+         // Fold pending full-surface clears of this pass's attachments into its
+         // load ops when the pass covers the whole framebuffer.
+         const auto fb_images = framebuffer->Images();
+@@ -82,6 +98,9 @@
+             }
+         }
+         if (mask) {
++            if (mask == 3) {
++                GammaStats::Add(GammaStats::FoldedClearPairs);
++            }
+             std::erase_if(pending_clears, [&](const PendingClear& pc) {
+                 return (pc.image == fb_images[0] && (mask & 1)) ||
+                        (pc.image == fb_images[1] && (mask & 2));
+@@ -96,7 +115,7 @@
+             folded_pass.folded_count = n;
+         }
+     }
+-    BeginRendering(folded_pass);
++    BeginRendering(folded_pass, framebuffer);
+ }
+ 
+ void RenderManager::DeferClear(PendingClear&& clear) {
+@@ -119,6 +138,10 @@
+ }
+ 
+ void RenderManager::BeginRendering(const RenderPass& new_pass) {
++    BeginRendering(new_pass, nullptr);
++}
++
++void RenderManager::BeginRendering(const RenderPass& new_pass, const Framebuffer* framebuffer) {
+     if (pass == new_pass) [[likely]] {
+         num_draws++;
+         return;
+@@ -153,6 +176,12 @@
+     }
+ 
+     EndRendering();
++    // Keep the old attachments until EndRendering has recorded their barriers.
++    if (framebuffer) {
++        images = framebuffer->Images();
++        aspects = framebuffer->Aspects();
++        shadow_rendering = framebuffer->shadow_rendering;
++    }
+     // Clears not folded into this pass are recorded first, in order.
+     if (!pending_clears.empty()) {
+         if (new_pass.folded_count) {
+--- a/src/video_core/renderer_vulkan/vk_render_manager.h
++++ b/src/video_core/renderer_vulkan/vk_render_manager.h
+@@ -88,6 +88,8 @@
+     void DropPendingClear(vk::Image image);
+ 
+ private:
++    void BeginRendering(const RenderPass& new_pass, const Framebuffer* framebuffer);
++
+     /// Creates a renderpass configured appropriately and stores it in cached_renderpasses
+     vk::UniqueRenderPass CreateRenderPass(vk::Format color, vk::Format depth,
+                                           vk::AttachmentLoadOp color_load,
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+@@ -704,24 +704,40 @@
+     return true;
+ }
+ 
++// andr36oid: the citra_a36 shader options get their own cache files, so a run with one on
++// never reads shaders built without it (and switching back does not rebuild everything).
++static std::string A36CacheSuffix(const Pica::Shader::Profile& profile) {
++    std::string s;
++    if (profile.fs_mediump) {
++        s += "_mp";
++    }
++    if (profile.a36_fs & Pica::Shader::A36FsImplicitLod) {
++        s += "_il";
++    }
++    if (profile.a36_fs & Pica::Shader::A36FsValidSpirv) {
++        s += "_vf";
++    }
++    return s;
++}
++
+ std::string ShaderDiskCache::GetVSFile(u64 title_id, bool is_temp) const {
+     return parent.GetTransferableDir() + DIR_SEP + fmt::format("{:016X}_vs", title_id) +
+-           (parent.profile.vertex_depth ? (parent.profile.vd_keep_fs_depth ? "_vdk" : "_vd") : "") + (parent.profile.hw_scissor ? "_hs" : "") + (is_temp ? "_temp" : "") + ".vkch";
++           (parent.profile.vertex_depth ? (parent.profile.vd_keep_fs_depth ? "_vdk" : "_vd") : "") + (parent.profile.hw_scissor ? "_hs" : "") + A36CacheSuffix(parent.profile) + (is_temp ? "_temp" : "") + ".vkch";
+ }
+ 
+ std::string ShaderDiskCache::GetFSFile(u64 title_id, bool is_temp) const {
+     return parent.GetTransferableDir() + DIR_SEP + fmt::format("{:016X}_fs", title_id) +
+-           (parent.profile.vertex_depth ? (parent.profile.vd_keep_fs_depth ? "_vdk" : "_vd") : "") + (parent.profile.hw_scissor ? "_hs" : "") + (is_temp ? "_temp" : "") + ".vkch";
++           (parent.profile.vertex_depth ? (parent.profile.vd_keep_fs_depth ? "_vdk" : "_vd") : "") + (parent.profile.hw_scissor ? "_hs" : "") + A36CacheSuffix(parent.profile) + (is_temp ? "_temp" : "") + ".vkch";
+ }
+ 
+ std::string ShaderDiskCache::GetGSFile(u64 title_id, bool is_temp) const {
+     return parent.GetTransferableDir() + DIR_SEP + fmt::format("{:016X}_gs", title_id) +
+-           (parent.profile.vertex_depth ? (parent.profile.vd_keep_fs_depth ? "_vdk" : "_vd") : "") + (parent.profile.hw_scissor ? "_hs" : "") + (is_temp ? "_temp" : "") + ".vkch";
++           (parent.profile.vertex_depth ? (parent.profile.vd_keep_fs_depth ? "_vdk" : "_vd") : "") + (parent.profile.hw_scissor ? "_hs" : "") + A36CacheSuffix(parent.profile) + (is_temp ? "_temp" : "") + ".vkch";
+ }
+ 
+ std::string ShaderDiskCache::GetPLFile(u64 title_id, bool is_temp) const {
+     return parent.GetTransferableDir() + DIR_SEP + fmt::format("{:016X}_pl", title_id) +
+-           (parent.profile.vertex_depth ? (parent.profile.vd_keep_fs_depth ? "_vdk" : "_vd") : "") + (parent.profile.hw_scissor ? "_hs" : "") + (is_temp ? "_temp" : "") + ".vkch";
++           (parent.profile.vertex_depth ? (parent.profile.vd_keep_fs_depth ? "_vdk" : "_vd") : "") + (parent.profile.hw_scissor ? "_hs" : "") + A36CacheSuffix(parent.profile) + (is_temp ? "_temp" : "") + ".vkch";
+ }
+ 
+ bool ShaderDiskCache::RecreateCache(CacheFile& file, CacheFileType type) {
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+@@ -401,8 +401,16 @@
+ bool TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClear& clear) {
+     GammaStats::Add(GammaStats::Clears);
+     GammaStats::Add(GammaStats::ClearPixels, u64{clear.texture_rect.GetWidth()} * clear.texture_rect.GetHeight() * surface.res_scale * surface.res_scale);
++    const bool defer = clear.texture_rect == surface.GetScaledRect() && clear.texture_level == 0 &&
++                       clear.texture_layer == 0 && surface.GetSampleCount() == 1 &&
++                       Settings::values.gammaos_renderpass_clears &&
++                       Settings::values.gammaos_fold_clears;
+     renderpass_cache.EndRendering();
+-    renderpass_cache.FlushPendingClears();
++    // andr36oid option citra_a36_pair_clears: a deferred full clear does not flush the one
++    // before it, so a color and a depth clear can both fold into the next pass.
++    if (!Settings::values.a36_pair_clears.load(std::memory_order_relaxed) || !defer) {
++        renderpass_cache.FlushPendingClears();
++    }
+     const int gpu_q = GammaGpu::Begin(scheduler, GammaGpu::Clear);
+     SCOPE_EXIT({ GammaGpu::End(scheduler, gpu_q); });
+ 
+@@ -469,11 +477,9 @@
+         return true;
+     }
+ 
+-    const bool full = clear.texture_rect == surface.GetScaledRect() && clear.texture_level == 0 &&
+-                      clear.texture_layer == 0;
+-    ClearTextureWithRenderpass(surface, clear,
+-                               full && Settings::values.gammaos_renderpass_clears &&
+-                                   Settings::values.gammaos_fold_clears);
++    // Consecutive deferred clears of level/layer zero can wait for the same draw.
++    // Transfers, partial clears and other image users still drain the queue first.
++    ClearTextureWithRenderpass(surface, clear, defer);
+     return true;
+ }
+ 
+--- a/src/video_core/shader/generator/profile.h
++++ b/src/video_core/shader/generator/profile.h
+@@ -23,6 +23,19 @@
+     auto operator<=>(const VKFormatTraits&) const = default;
+ };
+ 
++/// andr36oid: bits of Profile::a36_fs.
++enum A36Fs : u8 {
++    /// citra_a36_implicit_lod: mipmapped 2D samples take the GPU's own level of detail
++    /// plus the bias instead of the PICA formula (no size query, no derivative math).
++    A36FsImplicitLod = 1,
++    /// citra_a36_spirv_fix: two generator bugs that make invalid SPIR-V, fixed. (1) The
++    /// lighting/fog lookup table is loaded once at the top of main: loaded at its first use, the
++    /// load can sit inside the first light's skip branch (light_skip, on by default) while later
++    /// lights and the fog use it after the branch ("does not dominate its use"). (2) ProcTex
++    /// with a linear mipmap filter mixed two vec4 colours into a float result.
++    A36FsValidSpirv = 2,
++};
++
+ struct Profile {
+     u8 enable_accurate_mul{};
+     u8 has_separable_shaders{};
+@@ -53,6 +66,9 @@
+     std::array<VKFormatTraits, 16> vk_format_traits{};
+ 
+     u8 is_vulkan{};
++    // andr36oid fragment shader test options, one bit each (A36Fs). In the tail padding, so
++    // the struct and the cache files keep their size; the cache file names carry the bits.
++    u8 a36_fs{};
+ 
+     auto operator<=>(const Profile&) const = default;
+ };
+--- a/src/video_core/shader/generator/spv_fs_shader_gen.cpp
++++ b/src/video_core/shader/generator/spv_fs_shader_gen.cpp
+@@ -38,6 +38,15 @@
+ void FragmentModule::Generate() {
+     AddLabel(OpLabel());
+ 
++    // andr36oid (A36FsValidSpirv): the lookup table the lighting and the fog read, loaded here
++    // in the entry block, which dominates every use. Loaded at its first use instead, the load
++    // can sit inside the first light's skip branch (light_skip) while later lights and the fog
++    // use it after the branch: the module fails validation (spirv-val, "does not dominate its
++    // use") and the driver's compiler gets an invalid shader.
++    if ((profile.a36_fs & A36FsValidSpirv) &&
++        (config.lighting.enable || config.texture.fog_mode == TexturingRegs::FogMode::Fog)) {
++        texture_buffer_lut_lf = OpLoad(image_buffer_id, texture_buffer_lut_lf_id);
++    }
+     rounded_primary_color = Byteround(OpLoad(vec_ids.Get(4), primary_color_id), 4);
+     primary_fragment_color = ConstF32(0.f, 0.f, 0.f, 0.f);
+     secondary_fragment_color = ConstF32(0.f, 0.f, 0.f, 0.f);
+@@ -1226,6 +1235,19 @@
+                                                       ConstF32(0.f))};
+         OpBranch(merge_label);
+         AddLabel(slow_label);
++        if (profile.a36_fs & A36FsImplicitLod) {
++            // andr36oid (A36FsImplicitLod): the texture unit derives the level of
++            // detail from its own quad derivatives, plus the PICA bias. No size query (a texture
++            // instruction of its own on Mali), no derivative and log2 math in the shader. The
++            // GPU's rho is the length of the gradient, the PICA one its largest component: the
++            // level differs by at most log2(sqrt(2)) = 0.5 where the texture runs diagonally.
++            const Id implicit_sample{OpImageSampleImplicitLod(vec_ids.Get(4), sampled_image,
++                                                              texcoord, spv::ImageOperandsMask::Bias,
++                                                              bias_value)};
++            OpBranch(merge_label);
++            AddLabel(merge_label);
++            return OpPhi(vec_ids.Get(4), fast_sample, fast_label, implicit_sample, slow_label);
++        }
+         const Id tex_image{OpImage(image2d_id, sampled_image)};
+         const Id tex_size{OpImageQuerySizeLod(ivec_ids.Get(2), tex_image, ConstS32(0))};
+         const Id coord{OpFMul(vec_ids.Get(2), texcoord, OpConvertSToF(vec_ids.Get(2), tex_size))};
+@@ -1391,6 +1413,13 @@
+         const Id lod_f{OpFract(f32_id, lod)};
+         const Id color1{SampleProcTexColor(lut_coord, lod_i)};
+         const Id color2{SampleProcTexColor(lut_coord, OpIAdd(i32_id, lod_i, ConstS32(1)))};
++        if (profile.a36_fs & A36FsValidSpirv) {
++            // andr36oid (A36FsValidSpirv): mix of two vec4 colours is a vec4 with a vec4 weight;
++            // the line below declares a float result for vec4 operands, which fails validation.
++            const Id lod_f4{OpCompositeConstruct(vec_ids.Get(4), lod_f, lod_f, lod_f, lod_f)};
++            final_color = OpFMix(vec_ids.Get(4), color1, color2, lod_f4);
++            break;
++        }
+         final_color = OpFMix(f32_id, color1, color2, lod_f);
+         break;
+     }
