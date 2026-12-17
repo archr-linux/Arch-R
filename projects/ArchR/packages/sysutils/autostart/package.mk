@@ -3,7 +3,7 @@
 
 PKG_NAME="autostart"
 PKG_VERSION=""
-PKG_REV="7"
+PKG_REV="8"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""

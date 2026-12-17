@@ -285,11 +285,30 @@ systemctl start ${UI_SERVICE} 2>&1 >>${BOOTLOG} &
 ### the lowest CPU and I/O priority: the UI is loading off the SD card
 ### right now, and at normal priority this phase made EmulationStation,
 ### the previous UI, take ~3s longer to show its window.
-for script in "${DEFERRED[@]}"; do
-  ( renice 19 -p ${BASHPID} >/dev/null 2>&1
-    ionice -c 3 -p ${BASHPID} >/dev/null 2>&1
-    run_common "${script}" ) &
-done
+### The menu first (the idea of ZyperOS): phase C waits for the UI's first
+### frame, up to 15 s. Even at nice 19 its 17 scripts forked and read the
+### card while sway and the launcher started on the same four cores.
+ui_first_frame() {
+  local fd pid unit units=()
+  # UI_SERVICE can name several units (sway.service archr-launcher-...).
+  for unit in ${UI_SERVICE}; do units+=(-u "${unit}"); done
+  exec {fd}< <(exec timeout 15 journalctl -b -f -n all -q -o cat \
+    "${units[@]}" -g 'first frame' 2>/dev/null)
+  pid=$!
+  read -r -t 15 _ <&"${fd}"
+  exec {fd}<&-
+  # Not left following the journal: the phase's wait would hold it, and
+  # the governor after it, until the 15 s timeout.
+  kill "${pid}" 2>/dev/null
+}
+( ui_first_frame
+  log "UI drawn: phase C"
+  for script in "${DEFERRED[@]}"; do
+    ( renice 19 -p ${BASHPID} >/dev/null 2>&1
+      ionice -c 3 -p ${BASHPID} >/dev/null 2>&1
+      run_common "${script}" ) &
+  done
+  wait ) &
 # Detached: the governor below must not wait for it (up to ~35 s).
 ( renice 19 -p ${BASHPID} >/dev/null 2>&1; ui_prefetch_list ) &
 disown $!
