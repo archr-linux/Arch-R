@@ -19,8 +19,9 @@ pre_configure_target() {
   else
     # The layer builds with -Werror -Wconversion, and on armhf size_t is
     # 32 bits: its 64-bit sizes narrow with a warning (lib32 build).
-    TARGET_CFLAGS+=" -Wno-error=conversion"
-    TARGET_CXXFLAGS+=" -Wno-error=conversion"
+    # setup_toolchain has already exported CFLAGS by now.
+    export CFLAGS+=" -Wno-error=conversion"
+    export CXXFLAGS+=" -Wno-error=conversion"
   fi
   PKG_CMAKE_OPTS_TARGET="-DCMAKE_BUILD_TYPE=Release \
                          -DBUILD_WSI_HEADLESS=ON \
