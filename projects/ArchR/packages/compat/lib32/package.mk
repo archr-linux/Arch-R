@@ -3,7 +3,7 @@
 
 PKG_NAME="lib32"
 PKG_VERSION="1.0"
-PKG_REV="3"
+PKG_REV="4"
 PKG_ARCH="aarch64"
 PKG_LICENSE="GPLv2"
 PKG_DEPENDS_TARGET="toolchain retroarch SDL2 libsndfile libmodplug"
@@ -32,4 +32,34 @@ makeinstall_target() {
 
   mkdir -p ${INSTALL}/usr/bin
   cp ${LIBROOT}/usr/bin/ldd ${INSTALL}/usr/bin/ldd32
+
+  # Vulkan for 32-bit programs: the 32-bit loader reads the same icd.d and
+  # implicit_layer.d as the 64-bit one, so the 32-bit libmali driver and WSI
+  # layer get manifests of their own, marked 32 so the 64-bit loader skips
+  # them. gpudriver masks mali*.json and
+  # VkLayer_window_system_integration*.json under panfrost.
+  if [ -f "${LIBROOT}/usr/share/vulkan/icd.d/mali.json" ] &&
+     [ -e "${INSTALL}/usr/lib32/mali/libMaliVulkan.so.1" ]; then
+    mkdir -p "${INSTALL}/usr/share/vulkan/icd.d"
+    ${TOOLCHAIN}/bin/python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["file_format_version"] = "1.0.1"
+d["ICD"]["library_path"] = "/usr/lib32/mali/libMaliVulkan.so.1"
+d["ICD"]["library_arch"] = "32"
+json.dump(d, sys.stdout, indent=2)' "${LIBROOT}/usr/share/vulkan/icd.d/mali.json" \
+      > "${INSTALL}/usr/share/vulkan/icd.d/mali_32.json"
+  fi
+  LAYER="${LIBROOT}/usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration.json"
+  if [ -f "${LAYER}" ] &&
+     [ -e "${INSTALL}/usr/lib32/libVkLayer_window_system_integration.so" ]; then
+    mkdir -p "${INSTALL}/usr/share/vulkan/implicit_layer.d"
+    ${TOOLCHAIN}/bin/python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["layer"]["library_path"] = "/usr/lib32/libVkLayer_window_system_integration.so"
+d["layer"]["library_arch"] = "32"
+json.dump(d, sys.stdout, indent=2)' "${LAYER}" \
+      > "${INSTALL}/usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration_32.json"
+  fi
 }

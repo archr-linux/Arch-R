@@ -120,8 +120,18 @@ touch "$cache/ld.so.cache"
 
 rm "$root/dev/mali0"
 touch "$pan/ff400000.gpu"
+# libmali's Vulkan manifests, 64-bit and lib32's 32-bit, must be hidden from
+# the loader while panfrost drives the GPU.
+mkdir -p "$root/usr/share/vulkan/implicit_layer.d"
+touch "$root"/usr/share/vulkan/icd.d/mali{,_32}.json \
+      "$root"/usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration{,_32}.json
 run
 expect "$events" 'probe panfrost with libmali'
+for f in icd.d/mali.json icd.d/mali_32.json implicit_layer.d/VkLayer_window_system_integration.json \
+         implicit_layer.d/VkLayer_window_system_integration_32.json; do
+    expect "$events" "mount --bind /dev/null $root/usr/share/vulkan/$f"
+done
+rm "$root"/usr/share/vulkan/icd.d/mali{,_32}.json "$root"/usr/share/vulkan/implicit_layer.d/*.json
 expect "$events" 'ldconfig -X'
 expect "$cache/ld.so.cache.driver" panfrost
 expect "$root/driver" panfrost

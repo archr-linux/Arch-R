@@ -322,12 +322,14 @@ load_driver() {
         [ -f "${icd}" ] || continue
         mount | grep -q "on ${icd}" && umount "${icd}" 2>/dev/null
       done
-      [ -f /usr/share/vulkan/icd.d/mali.json ] && \
-        ( mount | grep -q "on /usr/share/vulkan/icd.d/mali.json" || \
-          mount --bind /dev/null /usr/share/vulkan/icd.d/mali.json )
+      # mali.json and lib32's mali_32.json.
+      for icd in /usr/share/vulkan/icd.d/mali*.json; do
+        [ -f "${icd}" ] || continue
+        mount | grep -q "on ${icd}" || mount --bind /dev/null "${icd}"
+      done
       # The WSI layer gives the mali ICD its Wayland surface; panvk has its
-      # own and must not get the layer on top of it.
-      for layer in /usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration.json; do
+      # own and must not get the layer on top of it (64- and 32-bit).
+      for layer in /usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration*.json; do
         [ -f "${layer}" ] || continue
         mount | grep -q "on ${layer}" || mount --bind /dev/null "${layer}"
       done
