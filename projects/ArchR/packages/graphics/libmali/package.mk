@@ -132,8 +132,10 @@ post_makeinstall_target() {
     rm -f "${INSTALL}"/usr/lib*/libVkLayer_window_system_integration.so
     rm -rf "${INSTALL}"/usr/share/vulkan/implicit_layer.d
     # libMaliVulkan.so.1 lives in /usr/lib/mali, out of the loader's path.
+    # Marked 64 so the 32-bit loader skips it for lib32's mali_32.json.
     if [ -f "${INSTALL}"/usr/share/vulkan/icd.d/mali.json ]; then
-      sed -i 's#"library_path" *: *"libMaliVulkan.so.1"#"library_path" : "/usr/lib/mali/libMaliVulkan.so.1"#' \
+      sed -i 's#"library_path" *: *"libMaliVulkan.so.1"#"library_path" : "/usr/lib/mali/libMaliVulkan.so.1", "library_arch" : "64"#;
+              s#"file_format_version" *: *"1.0.0"#"file_format_version" : "1.0.1"#' \
         "${INSTALL}"/usr/share/vulkan/icd.d/mali.json
     fi
   fi

@@ -37,10 +37,12 @@ makeinstall_target() {
   mkdir -p ${INSTALL}/usr/lib ${INSTALL}/usr/share/vulkan/implicit_layer.d
   cp -P libVkLayer_window_system_integration.so ${INSTALL}/usr/lib/
   # Implicit, so SDL sees VK_KHR_wayland_surface when it asks the loader.
+  # Marked 64 so the 32-bit loader takes lib32's _32 copy instead (on the
+  # arm pass lib32 rewrites this one as that copy).
   # gpudriver masks this file while panfrost drives the GPU (panvk has its
   # own WSI and must not get this layer on top).
   sed -e 's#"library_path": *"[^"]*"#"library_path": "/usr/lib/libVkLayer_window_system_integration.so"#' \
       VkLayer_window_system_integration.json \
-    | ${TOOLCHAIN}/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); d["layer"]["disable_environment"]={"DISABLE_WSI_LAYER":"1"}; json.dump(d,sys.stdout,indent=2)' \
+    | ${TOOLCHAIN}/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); d["layer"]["disable_environment"]={"DISABLE_WSI_LAYER":"1"}; d["layer"]["library_arch"]="64"; json.dump(d,sys.stdout,indent=2)' \
     > ${INSTALL}/usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration.json
 }
