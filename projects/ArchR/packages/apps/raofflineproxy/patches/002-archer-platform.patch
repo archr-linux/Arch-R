@@ -1,0 +1,12 @@
+ArcherOS supplies the account directory and always uses the generic Linux
+adapter. Detecting other distributions can probe /home/ark, which the
+service cannot stat with ProtectHome=yes and no capabilities.
+
+--- a/linux/raofflineproxy/platforms/__init__.py
++++ b/linux/raofflineproxy/platforms/__init__.py
+@@ -20,5 +20,2 @@
+ def current() -> Platform:
+-    for platform in PLATFORMS:
+-        if platform.detect():
+-            return platform
+     return generic.PLATFORM

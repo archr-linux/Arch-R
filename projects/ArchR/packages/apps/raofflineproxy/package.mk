@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 PKG_NAME="raofflineproxy"
 PKG_VERSION="3.3.0.alpha1"
-PKG_REV="2"
+PKG_REV="3"
 PKG_LICENSE="GPL-3.0-only"
 PKG_SITE="https://github.com/misantronic/RAOfflineProxy"
 PKG_URL="${PKG_SITE}/archive/88dc0ec88ff556b6e53d29381296a92800dfc7c5.tar.gz"

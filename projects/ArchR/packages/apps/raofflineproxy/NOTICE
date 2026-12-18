@@ -11,4 +11,8 @@ original proxy identification and Casual submission protocol are retained.
 Corresponding source is installed as executable source in
 /usr/lib/archr-ra-offline/ and /usr/bin/archr-ra-offline. The service
 definition is /usr/lib/systemd/system/archr-ra-offline.service.
-The build recipe and patch are alongside this notice.
+The build recipe and patches are alongside this notice.
+
+ArcherOS modifications, 2026-12-18, GNU GPL version 3
+Use the generic Linux adapter without probing other firmware homes.
+Report sanitized service failures to the system journal.

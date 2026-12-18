@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """ArcherOS control plane. Only serve imports the proxy, after selecting its home."""
+from contextlib import redirect_stderr
+import errno
 import json
 import logging
 import os
@@ -184,6 +186,25 @@ def serve():
     return 0
 
 
+def report_failure(exc):
+    # Never format the exception, traceback, dynamic filenames or request data.
+    # Only use known source locations from the packaged adapter.
+    location = "unknown"
+    trace = exc.__traceback__
+    while trace:
+        name = Path(trace.tb_frame.f_code.co_filename).name
+        if name in ("pilot.py", "backend.py", "storage.py", "proxy_service.py", "config.py"):
+            location = f"{name}:{trace.tb_lineno}"
+        trace = trace.tb_next
+    reason = next((kind.__name__ for kind in (
+        PermissionError, FileNotFoundError, OSError, sqlite3.DatabaseError, sqlite3.Error,
+        ImportError, ValueError, KeyError, TypeError, RuntimeError, Exception
+    ) if isinstance(exc, kind)), "Exception")
+    if isinstance(exc, OSError) and exc.errno in errno.errorcode:
+        reason += " " + errno.errorcode[exc.errno]
+    print(f"archr-ra-offline serve failed: {reason} at {location}", file=sys.stderr)
+
+
 def main(action, *args):
     os.umask(0o077)
     if action == "status":
@@ -191,7 +212,13 @@ def main(action, *args):
     elif action == "eligible":
         return int(not eligible())
     elif action == "serve":
-        return serve()
+        # Keep upstream diagnostics (including socketserver tracebacks) private.
+        try:
+            with open(os.devnull, "w") as sink, redirect_stderr(sink):
+                return serve()
+        except Exception as exc:
+            report_failure(exc)
+            return 1
     elif action == "prepare":
         return prepare(*args)
     elif action == "reconcile":
