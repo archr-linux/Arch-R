@@ -20,7 +20,7 @@ expect() { [ "$2" = "$3" ] || fail "$1: got '$3', expected '$2'"; }
 
 mkdir -p "${TMP}/bin" "${TMP}/default"
 cp "${PKG}/config/dsperate.ini" "${TMP}/default/"
-printf '#!/bin/sh\nexit 0\n' >"${TMP}/bin/dsperate"
+printf '#!/bin/sh\n[ "$DS_AUDIO_SDL" = 1 ]\n' >"${TMP}/bin/dsperate"
 chmod +x "${TMP}/bin/dsperate"
 cat >"${TMP}/profile" <<PROFILE
 set_kill() { :; }
@@ -37,7 +37,7 @@ sed -e "s#^\. /etc/profile#. ${TMP}/profile#" \
 bash -n "${TMP}/start.sh" || fail "start_dsperate.sh syntax"
 INI="${TMP}/conf/dsperate.ini"
 
-run() { bash "${TMP}/start.sh" "${TMP}/roms/nds/Game.nds" >/dev/null 2>&1 || fail "start_dsperate.sh exited with $?"; }
+run() { DS_AUDIO_SDL= bash "${TMP}/start.sh" "${TMP}/roms/nds/Game.nds" >/dev/null 2>&1 || fail "start_dsperate.sh exited with $?"; }
 # key SECTION KEY: the active values of KEY in [SECTION], one per line.
 key() {
   awk -v want="$1" -v k="$2" '
