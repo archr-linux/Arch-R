@@ -12,9 +12,11 @@ PKG_TOOLCHAIN="cmake"
 
 pre_configure_target() {
   # The layer links with --no-undefined; outline atomics would need
-  # libgcc's LSE helpers.
-  TARGET_CFLAGS+=" -mno-outline-atomics"
-  TARGET_CXXFLAGS+=" -mno-outline-atomics"
+  # libgcc's LSE helpers (aarch64 only: armhf has no such option).
+  if [ "${ARCH}" = "aarch64" ]; then
+    TARGET_CFLAGS+=" -mno-outline-atomics"
+    TARGET_CXXFLAGS+=" -mno-outline-atomics"
+  fi
   PKG_CMAKE_OPTS_TARGET="-DCMAKE_BUILD_TYPE=Release \
                          -DBUILD_WSI_HEADLESS=ON \
                          -DBUILD_WSI_WAYLAND=ON \
