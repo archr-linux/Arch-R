@@ -128,7 +128,8 @@ post_makeinstall_target() {
   if [ "${LIBMALI_NEXT}" = "yes" ]; then
     # Our vulkan-wsi-layer package (patched for sway) replaces the prebuilt
     # one libmali-next ships, which lacks opaque composite alpha.
-    rm -f "${INSTALL}"/usr/lib/libVkLayer_window_system_integration.so
+    # (/usr/lib32 on the arm pass).
+    rm -f "${INSTALL}"/usr/lib*/libVkLayer_window_system_integration.so
     rm -rf "${INSTALL}"/usr/share/vulkan/implicit_layer.d
     # libMaliVulkan.so.1 lives in /usr/lib/mali, out of the loader's path.
     if [ -f "${INSTALL}"/usr/share/vulkan/icd.d/mali.json ]; then
