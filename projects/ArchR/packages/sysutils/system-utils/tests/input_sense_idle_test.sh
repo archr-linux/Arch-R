@@ -232,4 +232,19 @@ events "0.3 $(key BTN_TL 1)" "0.1 $(key BTN_EAST 1)" "0.1 $(key BTN_EAST 0)" "2.
 check "after it, the next press captures again" "$(shots 5.5)" "shot notify shot notify"
 check "the shortcut can be turned off" "$(shots 3 "hotkey.screenshot.enabled=0")" ""
 
+# First boot: the autostart quirks write 050-modifiers while input_sense
+# starts. The function key must still work once the file appears, or
+# SELECT + volume only changes the volume until the next boot.
+mkdir -p "${TMP}/quirks/platforms/RK3326"
+touch "${TMP}/quirks/platforms/RK3326/050-modifiers"
+printf 'INPUT_SENSE_MODIFIERS=%s\nINPUT_SENSE_QUIRKS=%s\nHW_DEVICE=RK3326\n' \
+  "${TMP}/050-modifiers" "${TMP}/quirks" >>"${TMP}/profile"
+rm -f "${TMP}/050-modifiers"
+( sleep 1; printf 'DEVICE_FUNC_KEYA_MODIFIER="BTN_SELECT"\nDEVICE_FUNC_KEYB_MODIFIER="BTN_START"\n' >"${TMP}/050-modifiers" ) &
+VOLDN="Event: time 1.0, type 1 (EV_KEY), code 114 (KEY_VOLUMEDOWN), value"
+levels() { run "$@" | tr ' ' '\n' | grep -vx renew | tr '\n' ' ' | sed 's/ $//'; }
+events "2 $(key BTN_SELECT 1)" "0.2 ${VOLDN} 1" "0.2 ${VOLDN} 0" "0.1 $(key BTN_SELECT 0)"
+check "first boot: SELECT + volume sets the brightness" "$(levels 4)" "release brightness hold down osd release"
+rm -f "${TMP}/050-modifiers"
+
 exit ${FAILED}
