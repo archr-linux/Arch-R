@@ -51,9 +51,7 @@ ini_key_default() {
 }
 # The Action Replay database is looked for in ${CHEATS} (issue #94).
 ini_key_default paths cheats "${CHEATS}/usrcheat.dat"
-# Loading a save state keeps the layout set here instead of bringing back
-# the one the state was made in (DSperate issue #53, patch 002; the key
-# goes away with the patch once upstream has its own option).
+# Upstream supports video.state_layout since 4.6.0. Keep explicit choices.
 ini_key_default video state_layout false
 
 # BIOS and firmware dumps, under melonDS's names or DraStic's.
@@ -175,5 +173,7 @@ nds_from_7z() {
 nds_from_7z
 
 export HOME=/storage
+# Keep SDL in charge of audio even when it selects the ALSA driver.
+export DS_AUDIO_SDL=1
 cd "${CONF}" || exit 1
 ${EMUPERF} dsperate "${ARGS[@]}" "${ROM}"

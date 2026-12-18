@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0
 # Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
 #
-# Device test for patches/002-state-layout-option.patch (DSperate issue
+# Device test for upstream video.state_layout (DSperate issue
 # #53): with [video] state_layout = false, loading a save state keeps the
 # configured layout. Runs the real dsperate binary off screen on a tiny
 # made-up ROM, in a scratch folder; nothing in /storage/.config is used.
