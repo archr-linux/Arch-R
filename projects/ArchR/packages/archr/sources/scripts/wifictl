@@ -380,13 +380,17 @@ connect_wifi() {
     fi
     sleep 2
     station_status || continue
-    [ "$pending" = 1 ] && [ "$SCANNING" = no ] || continue
-    pending=0
+    [ "$SCANNING" = no ] || continue
     list=$(/usr/bin/iwd_get-networks --detail 2>/dev/null) || continue
     if cut -f1 <<< "$list" | grep -qxF -- "$name"; then
       SSID_SEEN=1
       break
     fi
+    # iwd refuses our scan while it runs its own (a slow USB radio is
+    # almost always scanning). Its list can still show the network, but
+    # only a scan of ours that came back empty is a confirmed miss.
+    [ "$pending" = 1 ] || continue
+    pending=0
     SSID_SEEN=0
   done
 
@@ -447,6 +451,13 @@ connect_wifi() {
         sleep 1
         IWCTL_TIMEOUT=30 iwctl --dont-ask station "$WIFI_DEV" connect "$SSID" 2>&1
       fi
+    elif [ "$SAVED" = 0 ] && [ "$PSK_GIVEN" = 1 ] && [ ! -f "$PROFILE.psk" ] &&
+         [ ! -f "$PROFILE.open" ] && [ ! -f "$PROFILE.8021x" ]; then
+      # A new network the scans could not confirm: without a profile iwd
+      # would never join it. Save it and ask once; iwd keeps trying.
+      echo "== rede nova sem confirmação na varredura, perfil salvo"
+      write_iwd_profile || return 1
+      IWCTL_TIMEOUT=30 iwctl --dont-ask station "$WIFI_DEV" connect "$SSID" 2>&1
     else
       # iwd keeps scanning for known networks, including Hidden=true.
       # Unlinking one here would make its watch forget the network.

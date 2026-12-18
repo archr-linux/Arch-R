@@ -41,7 +41,7 @@ timeout() {
             if [ "$CASE" = late ] && [ ! -e iwd/LabSSID.psk ]; then
                 printf '[Security]\nPassphrase=synthetic\n[Settings]\nHidden=true\n' > iwd/LabSSID.psk
             fi
-            [ "$CASE" != busy ] ;;
+            [ "$CASE" != busy ] && [ "$CASE" != busy_visible ] ;;
         *" connect-hidden "*)
             echo hidden >> calls
             if [ "$CASE" = hidden_failure ]; then return 1; fi
@@ -156,6 +156,24 @@ class Reconnect(unittest.TestCase):
         self.assertEqual(self.changes, [])
         self.assertNotIn("hidden", self.calls)
 
+    def test_new_network_joins_when_iwd_refuses_our_scan(self):
+        # A slow USB radio (AIC8800DC) keeps iwd busy with its own scans:
+        # every request of ours is refused, but iwd's list has the network.
+        path = self.attempt("busy_visible", "LabSSID", "synthetic", initial=None)
+        self.assertEqual(path.read_text(), "[Security]\nPassphrase=synthetic\n")
+        self.assertIn("connect", self.calls)
+        self.assertNotIn("hidden", self.calls)
+
+    def test_new_network_unconfirmed_by_scan_still_gets_its_profile(self):
+        # Without a profile iwd has nothing to join on its own: waiting for
+        # its periodic scan would leave a new network unjoined forever.
+        for case in ("busy", "bus", "scanning"):
+            with self.subTest(case=case):
+                path = self.attempt(case, "LabSSID", "synthetic", initial=None)
+                self.assertEqual(path.read_text(), "[Security]\nPassphrase=synthetic\n")
+                self.assertIn("connect", self.calls)
+                self.assertNotIn("hidden", self.calls)
+
     def test_autoconnect_has_priority(self):
         for case in ("joined", "associating"):
             with self.subTest(case=case):
@@ -166,7 +184,7 @@ class Reconnect(unittest.TestCase):
     def test_only_a_confirmed_miss_can_provision_hidden(self):
         for case in ("busy", "bus", "scanning"):
             with self.subTest(case=case):
-                self.attempt(case, "LabSSID", "synthetic", initial=None, status=1)
+                self.attempt(case, "LabSSID", "synthetic", initial=None)
                 self.assertNotIn("hidden", self.calls)
         self.attempt("miss", initial=None, status=1)
         self.assertNotIn("hidden", self.calls)
