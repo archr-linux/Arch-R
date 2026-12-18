@@ -30,6 +30,48 @@ def configure(user=USER, token=TOKEN, hardcore=0, offline=1):
             "username": user, "token": token, "hardcore": hardcore, "offline": offline
         }.items()))
 
+class ServiceStartup(unittest.TestCase):
+    def test_sandbox_does_not_probe_foreign_firmware(self):
+        from raofflineproxy import platforms
+        # ProtectHome=yes and an empty CapabilityBoundingSet deny /home/ark
+        # even to the service's root process on Python 3.13.
+        with patch.object(platforms.darkos.PLATFORM, "detect",
+                          side_effect=PermissionError(13, "protected", "/home/ark")):
+            self.assertIs(platforms.current(), platforms.generic.PLATFORM)
+
+    def test_serve_reports_only_safe_diagnostics(self):
+        import contextlib
+        import io
+        import sys
+
+        def broken():
+            print(TOKEN, file=sys.stderr)
+            raise PermissionError(13, TOKEN, "/private/" + USER)
+
+        output = io.StringIO()
+        with patch.object(pilot, "serve", broken), contextlib.redirect_stderr(output):
+            self.assertEqual(pilot.main("serve"), 1)
+        self.assertRegex(output.getvalue(),
+                         r"^archr-ra-offline serve failed: PermissionError EACCES at pilot\.py:[0-9]+\n$")
+
+    def test_serve_reports_storage_failure_without_message(self):
+        import contextlib
+        import io
+        import sqlite3
+        output = io.StringIO()
+        with patch.object(pilot, "serve", side_effect=sqlite3.DatabaseError(TOKEN)), \
+                contextlib.redirect_stderr(output):
+            self.assertEqual(pilot.main("serve"), 1)
+        self.assertIn("DatabaseError", output.getvalue())
+        self.assertNotIn(TOKEN, output.getvalue())
+
+    def test_service_keeps_sandbox_and_captures_errors(self):
+        unit = (Path(pilot.__file__).parents[1] / "systemd/system" / pilot.UNIT).read_text()
+        for line in ("ProtectHome=yes", "CapabilityBoundingSet=", "StandardError=journal",
+                     "StandardOutput=null", "Type=notify"):
+            self.assertIn(line, unit.splitlines())
+
+
 class Pilot(unittest.TestCase):
     def setUp(self):
         configure()
