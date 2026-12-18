@@ -104,6 +104,22 @@ FUNCTION_POWER_PRESSED_EVENT='*(KEY_POWER), value 1'
 FUNCTION_LID_OPEN_EVENT='*(SW_LID), value 0'
 FUNCTION_LID_CLOSE_EVENT='*(SW_LID), value 1'
 
+### First boot: the autostart quirks write 050-modifiers while this service
+### starts. Wait for it (10 s at most), or the function key stays undefined
+### until the next boot and FN + volume only changes the volume.
+: "${INPUT_SENSE_MODIFIERS:=/storage/.config/profile.d/050-modifiers}"
+: "${INPUT_SENSE_QUIRKS:=/usr/lib/autostart/quirks}"
+if [ -z "${DEVICE_FUNC_KEYA_MODIFIER}${DEVICE_FUNC_KEYB_MODIFIER}" ] &&
+   { [ -f "${INPUT_SENSE_QUIRKS}/platforms/${HW_DEVICE}/050-modifiers" ] ||
+     [ -f "${INPUT_SENSE_QUIRKS}/devices/${QUIRK_DEVICE}/050-modifiers" ]; }; then
+  for _ in {1..20}; do
+    [ -s "${INPUT_SENSE_MODIFIERS}" ] && break
+    sleep 0.5
+  done
+  # The quirk writes two short lines at once: let it finish.
+  [ -s "${INPUT_SENSE_MODIFIERS}" ] && sleep 0.1 && . "${INPUT_SENSE_MODIFIERS}"
+fi
+
 ### Define matching function hotkeys from controller values, but allow them to be overridden in system.cfg.
 KEYA_MODIFIER=$(get_setting key.function.a)
 [ -z "${KEYA_MODIFIER}" ] && KEYA_MODIFIER="${DEVICE_FUNC_KEYA_MODIFIER}"
