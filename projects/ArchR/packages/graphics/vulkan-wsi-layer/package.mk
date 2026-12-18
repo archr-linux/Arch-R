@@ -16,6 +16,11 @@ pre_configure_target() {
   if [ "${ARCH}" = "aarch64" ]; then
     TARGET_CFLAGS+=" -mno-outline-atomics"
     TARGET_CXXFLAGS+=" -mno-outline-atomics"
+  else
+    # The layer builds with -Werror -Wconversion, and on armhf size_t is
+    # 32 bits: its 64-bit sizes narrow with a warning (lib32 build).
+    TARGET_CFLAGS+=" -Wno-error=conversion"
+    TARGET_CXXFLAGS+=" -Wno-error=conversion"
   fi
   PKG_CMAKE_OPTS_TARGET="-DCMAKE_BUILD_TYPE=Release \
                          -DBUILD_WSI_HEADLESS=ON \
