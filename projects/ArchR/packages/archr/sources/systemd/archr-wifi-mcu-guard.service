@@ -1,0 +1,11 @@
+[Unit]
+Description=ArcherOS: re-plug an MT7601U Wi-Fi adapter whose MCU stopped answering
+After=iwd.service archr-wifi-usb-guard.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/archr-wifi-mcu-guard
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

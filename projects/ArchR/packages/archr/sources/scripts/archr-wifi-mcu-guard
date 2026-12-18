@@ -1,0 +1,77 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# An MT7601U adapter can hang its MCU after a while in use: from then on
+# every command fails ("send MCU cmd failed:-110", "MCU resp urb failed")
+# and Wi-Fi stays dead until a power cut. The R36S family cannot cut the
+# port's 5 V in software (the RK817 boost is always on), so this watches
+# the kernel log for a burst of those errors at any time, re-plugs the
+# adapter (archr-wifi-usb-guard replug: a new probe, where the kernel
+# driver resets the MCU and loads the firmware again) and lets iwd join
+# again. At most MAX_PER_HOUR re-plugs in any hour.
+
+BURST=${ARCHR_WIFI_MCU_BURST:-5}		# errors in a row...
+SPAN_S=${ARCHR_WIFI_MCU_SPAN:-30}		# ...within this many seconds
+MAX_PER_HOUR=${ARCHR_WIFI_MCU_MAX:-3}
+COOLDOWN_S=${ARCHR_WIFI_MCU_COOLDOWN:-60}	# errors from the old probe, ignored
+JOURNAL=${ARCHR_WIFI_MCU_JOURNAL:-journalctl -k -b -f -n 0 -o short-monotonic}
+REPLUG=${ARCHR_WIFI_MCU_REPLUG:-/usr/bin/archr-wifi-usb-guard replug}
+
+log() { echo "archr-wifi-mcu-guard: $*"; }
+
+# Seconds since boot from a short-monotonic line ("[ 3508.153287] host
+# kernel: ..."), so a burst is measured by the kernel's clock.
+stamp() {
+    local t=${1#\[}
+    t=${t%%]*}
+    t=${t%%.*}
+    t=${t// /}
+    [[ "${t}" =~ ^[0-9]+$ ]] && echo "${t}"
+}
+
+# The adapter is still an mt7601u and nothing else holds Wi-Fi now.
+eligible() {
+    local dev
+    dev=$(ls /sys/class/net 2>/dev/null | grep -m1 '^wl') || return 1
+    [ "$(basename "$(readlink -f "/sys/class/net/${dev}/device/driver" 2>/dev/null)")" = mt7601u ] || return 1
+    [ ! -e /run/usbgadget/wifi-held ] || return 1
+    [ ! -e /run/archr-sleep-governors ] || return 1
+    return 0
+}
+
+count=0
+first=0
+last=-999999
+replugs=()
+while read -r line; do
+    case "${line}" in
+        *" mt7601u "*"Error: send MCU cmd failed:-110"*|*" mt7601u "*"Error: MCU resp urb failed"*) ;;
+        *) continue ;;
+    esac
+    t=$(stamp "${line}") || continue
+    # The adapter being re-plugged still logs a few failures on its way out.
+    [ $((t - last)) -lt "${COOLDOWN_S}" ] && continue
+    if [ "${count}" -eq 0 ] || [ $((t - first)) -gt "${SPAN_S}" ]; then
+        count=0
+        first=${t}
+    fi
+    count=$((count + 1))
+    [ "${count}" -lt "${BURST}" ] && continue
+    count=0
+    recent=()
+    for r in "${replugs[@]}"; do
+        [ $((t - r)) -lt 3600 ] && recent+=("${r}")
+    done
+    replugs=("${recent[@]}")
+    if [ "${#replugs[@]}" -ge "${MAX_PER_HOUR}" ]; then
+        log "MCU still hung after ${#replugs[@]} re-plugs this hour; waiting"
+        continue
+    fi
+    eligible || { log "MCU errors, but the adapter is not eligible now"; continue; }
+    log "mt7601u MCU stopped answering: re-plugging the adapter"
+    replugs+=("${t}")
+    last=${t}
+    ${REPLUG} || log "re-plug failed"
+done < <(${JOURNAL} 2>/dev/null)
+exit 0

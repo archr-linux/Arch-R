@@ -320,6 +320,11 @@ EOF
   # re-plugged in software (archr-wifi-usb-guard).
   cp ${PKG_DIR}/sources/systemd/archr-wifi-usb-guard.service ${units}
   ln -sf ../archr-wifi-usb-guard.service ${units}/multi-user.target.wants/archr-wifi-usb-guard.service
+  # An MT7601U whose MCU hangs mid-session (every command -110) is
+  # re-plugged, so the patched driver loads its firmware again
+  # (archr-wifi-mcu-guard).
+  cp ${PKG_DIR}/sources/systemd/archr-wifi-mcu-guard.service ${units}
+  ln -sf ../archr-wifi-mcu-guard.service ${units}/multi-user.target.wants/archr-wifi-mcu-guard.service
   # Boot tuning (archr-boot-tuning): its stop at a clean shutdown tells the
   # initramfs guard that the voltages held.
   cp ${PKG_DIR}/sources/systemd/archr-boot-tuning.service ${units}

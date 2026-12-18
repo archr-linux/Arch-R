@@ -1,0 +1,70 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] wifi: mt7601u: reload a firmware left running on probe
+
+An MT7601U can hang its MCU mid-session: every command then fails with
+-110 ("send MCU cmd failed:-110") and the adapter never recovers. A new
+probe (a USB re-plug in software) did not help, because the driver found
+MT_MCU_COM_REG0 still set and kept the hung firmware. On the R36S family
+the port's 5 V cannot be cut in software, so the only way back was a
+power cycle of the console.
+
+On probe, reset the MCU and load the firmware again, as on a cold start,
+and clear MT_MCU_COM_REG0 after the reset so the wait for the new
+firmware is real. Resume keeps the running firmware, as before.
+
+---
+--- a/drivers/net/wireless/mediatek/mt7601u/mt7601u.h
++++ b/drivers/net/wireless/mediatek/mt7601u/mt7601u.h
+@@ -154,6 +154,8 @@
+ 	struct device *dev;
+ 
+ 	unsigned long state;
++	/* Set during probe: reload a firmware left running on the MCU */
++	bool fw_reload;
+ 
+ 	struct mutex mutex;
+ 
+--- a/drivers/net/wireless/mediatek/mt7601u/mcu.c
++++ b/drivers/net/wireless/mediatek/mt7601u/mcu.c
+@@ -413,8 +413,16 @@
+ 	mt7601u_wr(dev, MT_USB_DMA_CFG, (MT_USB_DMA_CFG_RX_BULK_EN |
+ 					 MT_USB_DMA_CFG_TX_BULK_EN));
+ 
+-	if (firmware_running(dev))
+-		return firmware_request_cache(dev->dev, MT7601U_FIRMWARE);
++	if (firmware_running(dev)) {
++		if (!dev->fw_reload)
++			return firmware_request_cache(dev->dev, MT7601U_FIRMWARE);
++		/* A new probe can find the MCU still running a firmware that
++		 * hung (every command then times out with -110, and only a
++		 * power cut brought the adapter back).  Reset it and load the
++		 * firmware again, as on a cold start.
++		 */
++		dev_info(dev->dev, "Firmware already running, reloading it\n");
++	}
+ 
+ 	ret = request_firmware(&fw, MT7601U_FIRMWARE, dev->dev);
+ 	if (ret)
+@@ -448,6 +456,10 @@
+ 
+ 	mt7601u_vendor_reset(dev);
+ 	msleep(5);
++	/* Cleared so the wait below sees the new firmware start, not the
++	 * flag left by one that ran before the reset.
++	 */
++	mt7601u_wr(dev, MT_MCU_COM_REG0, 0);
+ 
+ 	mt7601u_wr(dev, 0xa44, 0);
+ 	mt7601u_wr(dev, 0x230, 0x84210);
+--- a/drivers/net/wireless/mediatek/mt7601u/usb.c
++++ b/drivers/net/wireless/mediatek/mt7601u/usb.c
+@@ -305,7 +305,9 @@
+ 	if (!(mt7601u_rr(dev, MT_EFUSE_CTRL) & MT_EFUSE_CTRL_SEL))
+ 		dev_warn(dev->dev, "Warning: eFUSE not present\n");
+ 
++	dev->fw_reload = true;
+ 	ret = mt7601u_init_hardware(dev);
++	dev->fw_reload = false;
+ 	if (ret)
+ 		goto err;
+ 	ret = mt7601u_register_device(dev);
