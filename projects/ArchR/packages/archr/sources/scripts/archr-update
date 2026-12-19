@@ -1392,6 +1392,12 @@ cmd_update_offline() {
     logged "${WORK}/sync" pacman -Syy --noconfirm --color never "${PACMAN_ARGS[@]}" ||
         fail offline-invalid "The update file was refused: its package database is damaged or not signed by ArcherOS." \
             "$(last_error "${WORK}/sync")"
+    # pacman copies a file:// db into the sync dir but checks its signature
+    # where it is: the sync dir kept the previous signature, and every later
+    # pacman call reported the db as badly signed. Keep the pair together.
+    if cmp -s "${OFFLINE_WORK}/archr.db" "${PACMAN_DB}/sync/archr.db"; then
+        cp -f "${OFFLINE_WORK}/archr.db.sig" "${PACMAN_DB}/sync/archr.db.sig"
+    fi
     targets="$(list_targets)" ||
         fail sync "Cannot list the upgrade." "$(last_error "${WORK}/targets")"
     while read -r name _ _ _ file; do

@@ -83,6 +83,9 @@ case "$1" in
       echo "error: archr: signature from \"Someone <x@example.invalid>\" is invalid"
       echo "error: failed to synchronize all databases (invalid or corrupted database (PGP signature))"
       exit 1; }
+    # Like pacman 7 with a file:// server: the db is copied into the sync
+    # dir, its signature is checked where it is and not copied.
+    mkdir -p "${PACMAN_DB}/sync" && cp "${SERVER}/archr.db" "${PACMAN_DB}/sync/archr.db"
     exit 0 ;;
   -Sy)
     echo ":: Synchronizing package databases..."
@@ -713,6 +716,8 @@ check "offline scan: a human line" "$(run)" \
 offline_reset
 bundle "${CARD}/archr-update.tar" 20261113.4
 SIZE=$(stat -c %s "${CARD}/archr-update.tar")
+# The signature of the db the console had before.
+mkdir -p "${TMP}/db/sync" && echo old >"${TMP}/db/sync/archr.db.sig"
 ARGS=(update --from "${CARD}/archr-update.tar" --progress)
 OUT=$(FAKE_PING=1 run)
 check "update --from exits 0 without network" "$?" 0
@@ -738,6 +743,7 @@ check "update --from: cache in the work dir, SigLevel untouched" \
   "1 1 SigLevel    = PackageNever DatabaseRequired"
 check "update --from: the tar is deleted" "$(count "${CARD}")" 0
 check "update --from: the work dir is removed" "$(count "${TMP}/storage")" 0
+check "update --from: the bundle's db signature replaces the old one" "$(cat "${TMP}/db/sync/archr.db.sig" 2>/dev/null)" sig
 check "update --from: id recorded" "$(cat "${TMP}/state/update-id") $(cat "${TMP}/state/version")" "20261113.4 20261113.4"
 check "update --from: the progress file holds the same lines" "$(cat "${TMP}/run/progress")" "${OUT}"
 check "update --from: a clock already past the file's date is left alone" "$(grep -c '^date\|^hwclock' "${TMP}/calls")" 0
