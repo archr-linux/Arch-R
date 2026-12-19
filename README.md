@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="distributions/ArchR/logos/archr-logo.png" width="280" alt="Arch R" style="background:#000">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="distributions/ArchR/logos/archeros-logo-white.svg">
+    <img src="distributions/ArchR/logos/archeros-logo.svg" width="360" alt="ArcherOS">
+  </picture>
 </p>
 
 <p align="center">
@@ -14,7 +17,7 @@
 
 ---
 
-Arch R is an **Arch Linux** distribution for handheld gaming consoles: the **R36S** and its many variants (Rockchip RK3326) and, in beta since 3.1.1, the **AISLPC RG43V PRO** and **RG52 MINI** (Rockchip RK3562). In the same spirit as SteamOS, it pairs a genuine Arch userland (pacman, systemd, up-to-date packages) with a curated console experience: flash it, turn the device on, play. System updates are delivered through the built-in updater, kernel included; reflashing is only needed for a fresh install or recovery.
+ArcherOS (formerly Arch R) is an **Arch Linux** distribution for handheld gaming consoles: the **R36S** and its many variants (Rockchip RK3326) and the **AISLPC RG43V PRO**, **RG52 MINI** and **RG43H PRO** (Rockchip RK3562). In the same spirit as SteamOS, it pairs a genuine Arch userland (pacman, systemd, up-to-date packages) with a curated console experience: flash it, turn the device on, play. System updates are delivered through the built-in updater, kernel included; reflashing is only needed for a fresh install or recovery.
 
 The image build pipeline descends from the LibreELEC family of embedded build systems (through JELOS and ROCKNIX), but the operating system it assembles is Arch Linux ARM, not a JELOS derivative.
 
@@ -46,9 +49,9 @@ Website and documentation: https://arch-r.io
 | GameForce Chi, MagicX XU10, Powkiddy RGB10 | RK3326 | Original | Stable |
 | K36 / R36S V20 clones / EE Clone | RK3326 | Clone | Stable |
 | Powkiddy RGB10X, MagicX XU-Mini-M | RK3326 | Clone | Stable |
-| AISLPC RG43V PRO (1024x768) | RK3562 | AISLPC | Beta 1 |
-| AISLPC RG43H PRO (1024x768) | RK3562 | AISLPC | Beta 1, community tested |
-| AISLPC RG52 MINI (720x1280) | RK3562 | AISLPC | Beta 1, not yet tested on the console |
+| AISLPC RG43V PRO (1024x768) | RK3562 | AISLPC | Stable |
+| AISLPC RG43H PRO (1024x768) | RK3562 | AISLPC | Community tested |
+| AISLPC RG52 MINI (720x1280) | RK3562 | AISLPC | Stable, not yet tested on the console |
 
 How well a board works also depends on its revision and panel.
 
@@ -59,20 +62,20 @@ How well a board works also depends on its revision and panel.
 - RAM at 528 MHz through the kernel's memory frequency scaling, switched in the vertical blank.
 - Kernel: Linux 6.12 LTS, board DTB selected at boot via SARADC for recognised boards.
 
-### AISLPC RG43V PRO and RG52 MINI (RK3562), Beta 1
+### AISLPC RG43V PRO, RG52 MINI and RG43H PRO (RK3562)
 
 - CPU: 4x Cortex-A53 up to 2.0 GHz. GPU: Mali-G52 2EE up to 900 MHz.
 - Kernel: Linux 7.3.x, used only on the RK3562 (the R36S family stays on 6.12 LTS).
 - GPU: libmali by default (Arm, kbase r52p0 with the g24p0 driver), Panfrost selectable. OpenGL ES runs on libmali; Vulkan exists only through PanVK 1.0 and is experimental here.
 - Tested on an RG43V PRO, board v10: display, GPU, Wi-Fi (RK915), battery, controls, audio, restart, firewall, gamma/temperature/saturation, rumble with strength (**Settings › Controls › Vibration**) and the stick RGB LEDs (**Settings › Controls › Stick LEDs**). The RG52 MINI and the v14 boards (AIC8800 Wi-Fi) are supported from their stock device trees and have not been on the bench yet.
-- Not in Beta 1: HDMI (RK628 bridge, coming by update), Bluetooth, the RG43V PRO 1024x600 panel, an Arch R U-Boot (the console boots through the factory U-Boot on its eMMC), installing to the eMMC (planned).
+- Not supported yet: HDMI (RK628 bridge, coming by update), Bluetooth, the RG43V PRO 1024x600 panel, an ArcherOS U-Boot (the console boots through the factory U-Boot on its eMMC), installing to the eMMC (planned).
 - Own update channel (`repo-stable-rk3562`): `archr-update` reads the SoC from the device tree, so these consoles never install R36S packages.
 
 Details: https://arch-r.io/docs/aislpc/
 
 ## Display Panels (R36S family)
 
-Panel overlays are not baked into the RK3326 images. Generate the overlay for your exact motherboard revision at the online generator, https://arch-r.io/overlay-generator/ (pick your board, or upload the stock `dtb` from the SD card that shipped with the device), then copy the resulting file to `overlays/mipi-panel.dtbo` on the boot partition. The Arch R Flasher can also generate and install the overlay during flashing. The `/flash/overlays/` folder on a fresh install contains a `README.txt` with the same instructions. The generator also extracts board-specific wiring (audio amplifier, jack detect, LEDs, PMIC interrupt, Wi-Fi) from your stock DTB.
+Panel overlays are not baked into the RK3326 images. Generate the overlay for your exact motherboard revision at the online generator, https://arch-r.io/overlay-generator/ (pick your board, or upload the stock `dtb` from the SD card that shipped with the device), then copy the resulting file to `overlays/mipi-panel.dtbo` on the boot partition. The ArcherOS Flasher installs the overlay you generated while it writes the card. The `/flash/overlays/` folder on a fresh install contains a `README.txt` with the same instructions. The generator also extracts board-specific wiring (audio amplifier, jack detect, LEDs, PMIC interrupt, Wi-Fi) from your stock DTB.
 
 If the online generator cannot load (it downloads an 8 MB WebAssembly runtime first), the same generator is published as an offline terminal script: https://arch-r.io/archr-dtbo-offline.zip (about 100 KB, Python 3 only, no `pip`, no network). Extract it, open a terminal in the folder and run:
 
@@ -90,9 +93,9 @@ Download the latest images from [Releases](https://github.com/archr-linux/Arch-R
 
 - **Original image** (`ArchR-R36S.aarch64-<date>-original.img.gz`) for genuine R36S and compatible boards.
 - **Clone image** (`ArchR-R36S.aarch64-<date>-clone.img.gz`) for K36 clones and compatible boards.
-- **AISLPC image** (`ArchR-RK3562.aarch64-<date>-beta1-aislpc.img.gz`) for the RG43V PRO and RG52 MINI.
+- **AISLPC image** (`ArchR-RK3562.aarch64-<date>-aislpc.img.gz`) for the RG43V PRO, RG52 MINI and RG43H PRO.
 
-The easiest path is the [Arch R Flasher](https://github.com/archr-linux/archr-flasher) (1.4.0 or later), which downloads, verifies and flashes the image: on the R36S family it also installs your panel overlay, and on the AISLPC consoles it sets the board's `extlinux.conf` for the model you pick. Manual flashing works for every image:
+The easiest path is the [ArcherOS Flasher](https://github.com/archr-linux/archr-flasher) (1.7.0 or later), which downloads, verifies and flashes the image: on the R36S family it also installs your panel overlay, and on the AISLPC consoles it sets the board's `extlinux.conf` for the model you pick. Manual flashing works for every image:
 
 ```bash
 gzip -d ArchR-<device>.aarch64-<date>-<variant>.img.gz
@@ -154,7 +157,7 @@ Full guide: https://arch-r.io/docs/build/
 
 ## Architecture
 
-On the R36S family, Arch R separates **board configuration** from **panel configuration**:
+On the R36S family, ArcherOS separates **board configuration** from **panel configuration**:
 
 - **Board DTB** = hardware profile (GPIOs, PMIC, joypad, audio codec). Selected automatically by the boot script via SARADC. One generic DTB per hardware family; board-revision differences are carried by the overlay.
 - **Panel overlay** = display init sequence, timings and board-specific wiring extracted from the stock DTB. Applied on top of the board DTB at boot time.
@@ -195,7 +198,7 @@ Contributions are welcome. Please open issues or pull requests on [GitHub](https
 
 ## Licenses
 
-The Arch R operating system is Arch Linux ARM plus original Arch R software. The image build tooling in this repository descends from [ROCKNIX](https://github.com/ROCKNIX/distribution) and [JELOS](https://github.com/JustEnoughLinuxOS/distribution/); the licenses of that inherited tooling continue to apply to the portions derived from it.
+The ArcherOS operating system is Arch Linux ARM plus original ArcherOS software. The image build tooling in this repository descends from [ROCKNIX](https://github.com/ROCKNIX/distribution) and [JELOS](https://github.com/JustEnoughLinuxOS/distribution/); the licenses of that inherited tooling continue to apply to the portions derived from it.
 
 You are free to:
 
@@ -208,11 +211,11 @@ Under the following terms:
 - **NonCommercial**: You may not use the material for commercial purposes.
 - **ShareAlike**: If you remix, transform, or build upon the material, you must distribute your contributions under the same license as the original.
 
-### Arch R Software
+### ArcherOS Software
 
-Copyright (C) 2026-present [Arch R](https://github.com/archr-linux/Arch-R)
+Copyright (C) 2026-present [ArcherOS](https://github.com/archr-linux/Arch-R)
 
-Original software and scripts developed by Arch R are licensed under the terms of the [GNU GPL Version 2](https://choosealicense.com/licenses/gpl-2.0/). The full license can be found in this project's licenses folder.
+Original software and scripts developed by ArcherOS are licensed under the terms of the [GNU GPL Version 2](https://choosealicense.com/licenses/gpl-2.0/). The full license can be found in this project's licenses folder.
 
 ### Bundled Works
 
@@ -224,8 +227,8 @@ Like any Linux distribution, this project is not the work of one person. It is t
 
 Special thanks to:
 
-- **[Arch Linux](https://archlinux.org/)** and **[Arch Linux ARM](https://archlinuxarm.org/)** -- the operating system Arch R is built on.
-- **[ROCKNIX](https://github.com/ROCKNIX/distribution)** and **[JELOS](https://github.com/JustEnoughLinuxOS/distribution/)** -- the projects whose build tooling and RK3326 device knowledge Arch R inherited and still learns from.
+- **[Arch Linux](https://archlinux.org/)** and **[Arch Linux ARM](https://archlinuxarm.org/)** -- the operating system ArcherOS is built on.
+- **[ROCKNIX](https://github.com/ROCKNIX/distribution)** and **[JELOS](https://github.com/JustEnoughLinuxOS/distribution/)** -- the projects whose build tooling and RK3326 device knowledge ArcherOS inherited and still learns from.
 - **[CoreELEC](https://coreelec.org/)** and **[LibreELEC](https://libreelec.tv/)** -- the embedded Linux distributions whose build system forms the backbone of the image pipeline.
 - **[Hardkernel](https://www.hardkernel.com/)** -- for the Odroid Go Advance BSP U-Boot and kernel device trees.
 - **[Armbian](https://www.armbian.com/)** -- for the RK3562 kernel patch series the RK3562 kernel builds on.
