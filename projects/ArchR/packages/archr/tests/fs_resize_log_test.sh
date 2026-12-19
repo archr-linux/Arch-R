@@ -53,6 +53,7 @@ setup() {
     p=$(sed -e "s#/tmp/#${R}/tmp/#g" -e "s#/usr/lib/archr/#${R}/lib/#g" \
       -e "s#/storage#${R}/storage#g" -e "s#/flash#${R}/flash#g" \
       -e "s#/proc/#${R}/proc/#g" -e "s#/dev/\.progress#${R}/dev/.progress#g" \
+      -e "s#/usr/bin/archr-splash#${T}/bin/archr-splash#g" \
       -e "s/@DISTRO_PRETTYNAME@/ArcherOS/g" -e "s/@DISTRONAME@/ArchR/g" "${BB}/${f}")
     printf '%s\n' "${p}" >"${R}/lib/${f}"
   done
@@ -191,5 +192,21 @@ check "stuck remount: emergency restart still requested" '[ "$(cat "${SYSRQ_TRIG
 stop_run
 check "stuck remount: nothing of the run is left" '! strays'
 RPGID=
+
+### 7. The boot screen is up: the resize notice goes on it, not on the text
+### console, whose text lands in the top left corner over the animation.
+setup
+printf '#!/bin/bash\necho "archr-splash $*" >>%s/calls\n' "${T}" >"${T}/bin/archr-splash"
+chmod +x "${T}/bin/archr-splash"
+run
+check "splash: the notice is shown on the boot screen" 'grep -q "^archr-splash msg .*do not turn off" "${T}/calls"'
+check "splash: nothing about it on the text console" '! grep -q "RESIZING" "${T}/out"'
+
+### 8. No boot screen (archr-splash fails): the notice stays on the console.
+setup
+printf '#!/bin/bash\nexit 1\n' >"${T}/bin/archr-splash"
+chmod +x "${T}/bin/archr-splash"
+run
+check "no splash: the notice is on the text console" 'grep -q "PARTITION RESIZING IN PROGRESS" "${T}/out"'
 
 exit "${FAILED}"
