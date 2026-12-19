@@ -10,9 +10,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/archr-linux/Arch-R/releases/latest"><img src="https://img.shields.io/github/release/archr-linux/Arch-R.svg?color=0080FF&label=latest%20version&style=flat-square" alt="Latest Version"></a>
-  <a href="https://github.com/archr-linux/Arch-R/commits"><img src="https://img.shields.io/github/commit-activity/m/archr-linux/Arch-R?color=0080FF&style=flat-square" alt="Activity"></a>
-  <a href="https://github.com/archr-linux/Arch-R/pulls"><img src="https://img.shields.io/github/issues-pr-closed/archr-linux/Arch-R?color=0080FF&style=flat-square" alt="Pull Requests"></a>
+  <a href="https://github.com/archr-linux/Arch-R/releases/latest"><img src="https://img.shields.io/github/v/release/archr-linux/Arch-R?style=for-the-badge&label=Download&color=0080FF" height="34" alt="Download the latest ArcherOS release"></a>&nbsp;
+  <a href="https://github.com/archr-linux/Arch-R/releases"><img src="https://img.shields.io/github/downloads/archr-linux/Arch-R/total?style=for-the-badge&label=Downloads&color=00A6FF" height="34" alt="Total downloads of every ArcherOS release"></a>&nbsp;
+  <a href="https://discord.gg/dvxUb2UvA3"><img src="https://img.shields.io/badge/Discord-Join_us-5865F2?style=for-the-badge&logo=discord&logoColor=white" height="34" alt="Join the ArcherOS Discord"></a>&nbsp;
+  <a href="https://www.reddit.com/r/ArcherOS/"><img src="https://img.shields.io/badge/Reddit-r%2FArcherOS-FF4500?style=for-the-badge&logo=reddit&logoColor=white" height="34" alt="ArcherOS on Reddit"></a>
+</p>
+
+<p align="center">
+  <a href="https://arch-r.io"><b>arch-r.io</b></a> &nbsp;·&nbsp; <a href="#supported-hardware">Hardware</a> &nbsp;·&nbsp; <a href="#quick-start">Install</a> &nbsp;·&nbsp; <a href="#updates">Updates</a> &nbsp;·&nbsp; <a href="https://discord.gg/dvxUb2UvA3">Discord</a> &nbsp;·&nbsp; <a href="https://www.reddit.com/r/ArcherOS/">Reddit</a>
 </p>
 
 ---
@@ -194,7 +199,7 @@ Power On
 
 ## Community
 
-Contributions are welcome. Please open issues or pull requests on [GitHub](https://github.com/archr-linux/Arch-R).
+Contributions are welcome. Please open issues or pull requests on [GitHub](https://github.com/archr-linux/Arch-R). For help and news, join the [Discord](https://discord.gg/dvxUb2UvA3) or [r/ArcherOS](https://www.reddit.com/r/ArcherOS/) on Reddit.
 
 ## Licenses
 
