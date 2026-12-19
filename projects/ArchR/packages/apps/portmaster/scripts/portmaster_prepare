@@ -135,3 +135,25 @@ else
   xmlstarlet ed --inplace --subnode "/gameList/folder[last()]" --type elem -n hidden -v "true" /storage/roms/ports/gamelist.xml
 fi
 
+
+# PortMaster 2026.12 and later warns every 5 to 13 days that any system
+# outside its own list "is not supported by PortMaster". The ports run here
+# through the compatibility layer (control.txt, mod_ArchR.txt, the runtime
+# libraries), so the warning only scares people: its next time stays far
+# ahead. The file is PortMaster's; only this key changes, and only once the
+# file exists (PortMaster writes it on its first run).
+PM_CONFIG=/storage/roms/ports/PortMaster/config/config.json
+if [ -s "${PM_CONFIG}" ] && ! grep -q '"warning_time": "9999-12-31"' "${PM_CONFIG}"; then
+    python3 - "${PM_CONFIG}" <<'PY' 2>/dev/null || :
+import json, os, sys
+path = sys.argv[1]
+with open(path) as f:
+    data = json.load(f)
+if isinstance(data, dict):
+    data['warning_time'] = '9999-12-31'
+    with open(path + '.tmp', 'w') as f:
+        json.dump(data, f, indent=4)
+    os.replace(path + '.tmp', path)
+PY
+fi
+unset PM_CONFIG

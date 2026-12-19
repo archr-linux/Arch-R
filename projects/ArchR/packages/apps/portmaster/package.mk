@@ -3,7 +3,7 @@
 
 PKG_NAME="portmaster"
 PKG_VERSION="2026.11.17-0700"
-PKG_REV="23"
+PKG_REV="24"
 PKG_ARCH="arm aarch64"
 PKG_LICENSE="MIT"
 PKG_SITE="https://github.com/PortsMaster/PortMaster-GUI"
