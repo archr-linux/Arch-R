@@ -19,6 +19,24 @@ iface() {
     return 1
 }
 
+# A device straight on the OTG port (no hub) is the onboard adapter only
+# where a hardware mux shares that port with it (patch 0026: usb_switch_gpio
+# reads 0 or 1). Without the mux (R36S and its clones) it is the user's
+# dongle: 3.3.0 took it for the onboard adapter, and "internal Wi-Fi off"
+# blocked it for good.
+has_mux() {
+    local f v
+    for f in /sys/devices/platform/*/*usb2phy*/usb_switch_gpio \
+             /sys/devices/platform/*usb2phy*/usb_switch_gpio; do
+        [ -e "$f" ] && read -r v <"$f" 2>/dev/null || continue
+        case "$v" in 0|1) return 0 ;; esac
+    done
+    return 1
+}
+
+# A USB device name without a dot sits on the controller's own port.
+direct() { [[ ${1##*/} != *.* ]]; }
+
 find_adapter() {
     local root node class key bus port
     adapter=
@@ -33,6 +51,7 @@ find_adapter() {
             # A direct OTG plug with unknown removability can look exactly
             # like a soldered NIC. Never select an explicitly removable one.
             [ "$node" = "$root" ] || [ "$class" = 09 ] || continue
+            [ "$node" != "$root" ] || has_mux || continue
             [ "$(cat "$node/bDeviceClass")" != 09 ] || continue
             [ "$(cat "$node/removable" 2>/dev/null)" != removable ] || continue
             key=$(identity "$node") || continue
@@ -57,9 +76,19 @@ enabled=$(get_setting wifi.internal.enabled)
 saved=$(get_setting wifi.internal.usb)
 # Called while the recovery guard holds the same lock.
 if [ "$1" = blocked ]; then
+    direct "$2" && ! has_mux && exit 1
     [ "$enabled" = 0 ] && [ -n "$saved" ] && [ -f "$2/idVendor" ] &&
         [ "$(identity "$2")" = "$saved" ]
     exit $?
+fi
+# Give back the OTG dongle that 3.3.0 saved as the onboard adapter of a
+# board without one: forget it, the switch back on, the dongle authorized.
+if [ "$1" != status ] && [ "$enabled" = 0 ] && [ -n "$saved" ] &&
+   direct "${saved%%:*}" && ! has_mux; then
+    set_setting wifi.internal.usb "" && set_setting wifi.internal.enabled 1 || exit 1
+    auth=/sys/bus/usb/devices/${saved%%:*}/authorized
+    [ ! -f "$auth" ] || echo 1 >"$auth"
+    exit 0
 fi
 [ "$1" != boot ] || [ "$enabled" = 0 ] || exit 0
 find_adapter || exit 1
