@@ -1,0 +1,12 @@
+[Unit]
+Description=ArcherOS: install again the package of a library the launcher misses
+Documentation=file:///usr/bin/archr-lib-repair
+# Started by archr-error-report when the launcher exits with 127; no boot
+# starts it on its own.
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/archr-lib-repair
+Nice=10
+TimeoutStartSec=10min

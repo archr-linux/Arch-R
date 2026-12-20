@@ -1076,6 +1076,11 @@ case "${1:-}" in
   # A port run comes with reports off too: its toast (see port).
   port) shift; port "$@" ;;
   game | unit | kernel | launcher | module)
+    # The launcher could not load a library (127): the package that owns
+    # it comes back (archr-lib-repair), with reports on or off.
+    if [ "$1" = launcher ] && [ "${2:-}" = 127 ]; then
+      systemctl --no-block start archr-lib-repair.service >/dev/null 2>&1
+    fi
     enabled || exit 0
     event=$1
     shift

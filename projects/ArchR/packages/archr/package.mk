@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="165"
+PKG_REV="166"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -333,6 +333,8 @@ EOF
   # the UI (archr-update-repair); it runs only while archr-update's record
   # of the install exists.
   cp ${PKG_DIR}/sources/systemd/archr-update-repair.service ${units}
+  # Started by archr-error-report when the launcher misses a library.
+  cp ${PKG_DIR}/sources/systemd/archr-lib-repair.service ${units}
   ln -sf ../archr-update-repair.service ${units}/multi-user.target.wants/archr-update-repair.service
   # The clock chip of the RK809/RK817 moves forward once when the kernel
   # stops counting a November 31st on it (archr-rtc-gregorian, #89).
