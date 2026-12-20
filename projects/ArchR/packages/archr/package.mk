@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="166"
+PKG_REV="167"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -281,6 +281,10 @@ EOF
     printf '[Service]\nOOMScoreAdjust=%s\n' "${unit#*:}" \
       >${INSTALL}/usr/lib/systemd/system/${unit%%:*}.service.d/10-oom.conf
   done
+  # A port that removed /run/seatd.sock left sway failing at every restart
+  # (see archr-seatd-check): seatd starts again first.
+  printf '[Service]\nExecStartPre=-/usr/bin/archr-seatd-check\n' \
+    >${INSTALL}/usr/lib/systemd/system/sway.service.d/20-seatd.conf
   # The rk817 outputs stay open (issue #80): an idle output closing powers
   # the codec down and the speaker pops; see udev.d/90-audio-pmdown.rules.
   mkdir -p ${INSTALL}/usr/share/wireplumber/wireplumber.conf.d

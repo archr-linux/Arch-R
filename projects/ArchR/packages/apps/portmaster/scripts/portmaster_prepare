@@ -112,6 +112,12 @@ rm -f gptokeyb
 cp /storage/.config/PortMaster/control.txt /storage/roms/ports/PortMaster/control.txt
 cp /storage/.config/PortMaster/mapper.txt /storage/roms/ports/PortMaster/mapper.txt
 [ -f /storage/.config/PortMaster/mod_ArchR.txt ] && cp /storage/.config/PortMaster/mod_ArchR.txt /storage/roms/ports/PortMaster/mod_ArchR.txt
+# The compatibility mode's mod: in there CFW_NAME is "Debian GNU/Linux"
+# (Debian's /etc/os-release), so ports look for "mod_Debian GNU/Linux.txt".
+if [ -f "/usr/config/PortMaster/mod_Debian GNU/Linux.txt" ]; then
+    mkdir -p "/storage/roms/ports/PortMaster/mod_Debian GNU"
+    cp "/usr/config/PortMaster/mod_Debian GNU/Linux.txt" "/storage/roms/ports/PortMaster/mod_Debian GNU/Linux.txt"
+fi
 # gl4es settings for ports that bundle it (see the file: panfrost).
 cp /usr/config/PortMaster/libgl_ArchR.txt /storage/roms/ports/PortMaster/libgl_ArchR.txt
 cp /storage/.config/PortMaster/gamecontrollerdb.txt /storage/roms/ports/PortMaster/gamecontrollerdb.txt

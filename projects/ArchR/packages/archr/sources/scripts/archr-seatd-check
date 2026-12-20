@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
+#
+# sway's ExecStartPre (sway.service.d/20-seatd.conf): seatd hands sway the
+# screen and the input devices through /run/seatd.sock. PortMaster's
+# westonwrap (weston_pkg), when it does not nest Weston in sway, starts a
+# seatd of its own and removes the socket when it ends (Braid in the
+# compatibility mode). seatd.service still runs without its socket, and
+# sway then failed at every restart: a black screen until a power cut.
+# When the socket is gone, seatd starts again.
+#
+# The wait first: at boot seatd may still be making its socket.
+# SEATD_SOCK and SEATD_WAIT (tenths of a second) are for the tests.
+
+sock=${SEATD_SOCK:-/run/seatd.sock}
+wait_sock() {
+  i=0
+  while [ ! -S "${sock}" ] && [ "${i}" -lt "$1" ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  [ -S "${sock}" ]
+}
+
+wait_sock "${SEATD_WAIT:-10}" && exit 0
+echo "archr-seatd-check: ${sock} is gone, starting seatd again" >&2
+systemctl restart seatd.service
+wait_sock "${SEATD_WAIT:-30}"
