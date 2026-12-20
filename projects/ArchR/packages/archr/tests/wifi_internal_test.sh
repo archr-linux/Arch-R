@@ -22,6 +22,12 @@ systemctl() { echo "systemctl $*" >>log; }
 modprobe() { if [ "$1" = -R ]; then echo wifi_test; return; fi; echo "modprobe $*" >>log; ln -sfn "$dev" sys/class/net/wlan0/device; }
 sleep() { :; }
 EOF
+# A board with the hardware mux (patch 0026): its onboard adapter sits
+# straight on the OTG port, so a direct device can be the internal one.
+mux=$t/sys/devices/platform/ff2c0000.syscon/ff2c0000.syscon:usb2phy@100
+mkdir -p "$mux" sys/bus/usb/devices
+echo 0 >"$mux/usb_switch_gpio"
+ln -s "$port" sys/bus/usb/devices/1-1
 echo 1 >wifi.enabled
 echo Lab >wifi.ssid
 device() {
@@ -105,4 +111,32 @@ ctl off
 [ "$(cat "$port/1-1.3/authorized")" = 0 ]
 [ "$(cat "$port/authorized")" = 1 ]
 [ "$(cat "$port/1-1.4/authorized")" = 1 ]
+# No mux (R36S and its clones): the device straight on the OTG port is the
+# user's dongle, never the onboard adapter. 3.3.0 let "internal Wi-Fi off"
+# save it and block it for good; boot gives it back.
+unlink sys/class/net/wlan0/device
+echo 00 >"$port/bDeviceClass"
+echo 0bda >"$port/idVendor"
+device "$port" wlan0
+echo 1 >wifi.internal.enabled
+: >wifi.internal.usb
+echo unsupported >"$mux/usb_switch_gpio"
+reject ctl status
+reject ctl off
+[ "$(cat "$port/authorized")" = 1 ]
+echo 0 >wifi.internal.enabled
+echo 1-1:0bda:0179 >wifi.internal.usb
+echo 0 >"$port/authorized"
+reject archr-wifi-internal blocked "$port"
+ctl boot || :
+[ "$(cat wifi.internal.enabled)" = 1 ]
+[ -z "$(cat wifi.internal.usb)" ]
+[ "$(cat "$port/authorized")" = 1 ]
+mv "$mux/usb_switch_gpio" "$t/gone"
+echo 0 >wifi.internal.enabled
+echo 1-1:0bda:0179 >wifi.internal.usb
+echo 0 >"$port/authorized"
+ctl boot || :
+[ "$(cat wifi.internal.enabled)" = 1 ] && [ "$(cat "$port/authorized")" = 1 ]
 echo 'ok - direct OTG, USB hub, ambiguity, wrong VID:PID, persistence and reconnect'
+echo 'ok - without a mux the OTG dongle is never the onboard adapter, and a 3.3.0 block is undone'
