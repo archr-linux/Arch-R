@@ -846,6 +846,15 @@ function port_compat_learn() {
 # without binding (Sword of Jade after another OHRRPGCE port) cannot write there.
 # Before a port: drop binds whose folder is gone. After it: drop the binds it made.
 MOUNTINFO=${MOUNTINFO:-/proc/self/mountinfo}
+# A port runs as root, and so does what it loads: archr-port-ro gives it
+# the system's /usr read-only (a TheoTown run had taken libjpeg.so.8 away
+# and the launcher no longer started). Settings key ports.protect_system=0
+# turns it off for a port that truly needs to write there.
+PORT_RO=${PORT_RO:-/usr/bin/archr-port-ro}
+function port_ro_prefix() {
+        [ "$(get_setting ports.protect_system)" = 0 ] && return
+        [ -x "${PORT_RO}" ] && printf '%s ' "${PORT_RO}"
+}
 function port_binds() {
         # mountinfo: field 4 is the folder mounted, 5 where; spaces come as \040.
         awk -v want="$1" '$5 !~ "^/storage/roms(/|$)" && $4 ~ "/ports/" &&
@@ -1284,10 +1293,11 @@ case ${EMULATOR} in
         export PATH="/usr/lib/archr/port-shims:${PATH}"
         port_binds dead | port_unbind
         PORT_BINDS_BEFORE=$(port_binds)
+        PORT_RO_RUN=$(port_ro_prefix)
         if [[ "${ROMNAME,,}" == *".appimage" ]]; then
-          RUNTHIS='${EMUPERF} "${ROMNAME}"'
+          RUNTHIS='${EMUPERF} ${PORT_RO_RUN}"${ROMNAME}"'
         else
-          RUNTHIS='${EMUPERF} ${RUN_SHELL} "${ROMNAME}"'
+          RUNTHIS='${EMUPERF} ${PORT_RO_RUN}${RUN_SHELL} "${ROMNAME}"'
         fi
         chmod +x "${ROMNAME}"
         port_exec_bits "${ROMNAME}"

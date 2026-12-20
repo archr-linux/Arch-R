@@ -1,0 +1,50 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
+#
+# archr-port-ro CMD [ARGS...]: runs a port with the system's /usr read-only.
+#
+# A port runs as root, and so does what it loads. PortMaster's westonwrap
+# links /tmp/lib to /usr/lib, and a script that copies or moves "its" libs
+# there changes the system's: after a TheoTown run, libjpeg.so.8 was gone
+# and the launcher no longer started (report b1773fb8f8bf, 19/12/2026).
+# Here the port gets its own mount namespace with /usr bound read-only,
+# with what is mounted inside it (gpudriver's libmali binds over the GL
+# libraries, /dev/null over libGL) kept and read-only too; its folders,
+# /storage, /tmp and /run stay as they are. Mounts it makes
+# (squashfs runtimes) stay in that namespace and go with it. The Debian
+# mode (archr-compat-debian) already sees the system read-only.
+#
+# If the namespace cannot be made, the port runs as before: a port that
+# runs beats one that does not.
+
+if [ $# -eq 0 ]; then
+  echo "usage: archr-port-ro CMD [ARGS...]" >&2
+  exit 2
+fi
+
+# Whether this kernel gives a mount namespace is asked once a boot.
+OK=${PORT_RO_OK:-/run/archr-port-ro.ok}
+if [ ! -e "${OK}" ]; then
+  if ! unshare --mount --propagation slave true 2>/dev/null; then
+    echo "archr-port-ro: no mount namespace, /usr stays writable" >&2
+    exec "$@"
+  fi
+  : >"${OK}" 2>/dev/null
+fi
+
+# rbind keeps the mounts inside /usr; each one is then made read-only
+# once (mountinfo field 5, a space as \040), /usr first. sh and one awk:
+# about 85 ms on the RG43V, against seconds for a port to start.
+# shellcheck disable=SC2016 # expanded by the inner shell
+exec unshare --mount --propagation slave -- /bin/sh -c '
+  if mount --rbind /usr /usr 2>/dev/null; then
+    for m in $(awk "(\$5 == \"/usr\" || index(\$5, \"/usr/\") == 1) && !seen[\$5]++ { print \$5 }" /proc/self/mountinfo); do
+      case "${m}" in *\\*) m=$(printf "%b" "${m}") ;; esac
+      mount -o remount,bind,ro "${m}" 2>/dev/null ||
+        echo "archr-port-ro: ${m} stays writable" >&2
+    done
+  else
+    echo "archr-port-ro: /usr stays writable" >&2
+  fi
+  exec "$@"' archr-port-ro "$@"

@@ -1,0 +1,89 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
+#
+# archr-lib-repair: a library the launcher or sway needs is missing or
+# broken; the package that owns it is installed again from the repository.
+#
+# Report b1773fb8f8bf (19/12/2026): after a port ran as root, libjpeg.so.8
+# was gone and the launcher exited with 127 every second, with no way back
+# from the console. archr-error-report starts this unit when the launcher
+# exits with 127 (reports on or off); the session's next try then finds the
+# library. Ports run with /usr read-only now (archr-port-ro); this is for
+# what got through before, or by another way.
+#
+# ldd says what is missing ("=> not found") or broken ("error while loading
+# shared libraries: <file>: ..."); pacman's local database says who owns it.
+# One try a minute at most: the session retries every second, and the first
+# tries of a boot may come before the network.
+
+PACMAN_DB=${PACMAN_DB:-/var/lib/pacman/local}
+STATE=${LIB_REPAIR_STATE:-/run/archr-lib-repair}
+LOG=${LIB_REPAIR_LOG:-/var/log/archr-lib-repair.log}
+BINS=${LIB_REPAIR_BINS:-/usr/bin/archr-launcher /usr/bin/sway}
+# The links from /usr/lib into /usr/lib/compat (libjpeg.so.62, which the
+# launcher uses on the RK3562) belong to no package: this puts them back.
+COMPAT_SYMLINKS=${COMPAT_SYMLINKS:-/usr/bin/archr-compat-symlinks}
+PAUSE=60
+
+log() {
+  echo "archr-lib-repair: $*" >&2
+  echo "$(date '+%F %T') $*" >>"${LOG}" 2>/dev/null
+}
+
+# The files ldd cannot load, one per line: a bare name or a path.
+wanted() {
+  # shellcheck disable=SC2086 # the list of binaries
+  LC_ALL=C ldd ${BINS} 2>&1 | sed -n \
+    -e 's/^[[:space:]]*\([^[:space:]]*\) => not found.*/\1/p' \
+    -e 's/.*error while loading shared libraries: \([^:]*\): .*/\1/p' | sort -u
+}
+
+# The package that owns FILE (a name is looked up in /usr/lib and /usr/lib32).
+owner() {
+  local f=$1 files
+  case "${f}" in
+    /*) set -- "${f#/}" ;;
+    *) set -- "usr/lib/${f}" "usr/lib32/${f}" "usr/lib/compat/${f}" ;;
+  esac
+  for f in "$@"; do
+    files=$(grep -lxF "${f}" "${PACMAN_DB}"/*/files 2>/dev/null | head -n 1)
+    [ -n "${files}" ] && { sed -n '/^%NAME%$/{n;p;q}' "${files%/files}/desc"; return 0; }
+  done
+  return 1
+}
+
+mkdir -p "${STATE}" 2>/dev/null
+now=$(date +%s)
+last=$(cat "${STATE}/last" 2>/dev/null || echo 0)
+[ $((now - last)) -ge "${PAUSE}" ] || exit 0
+
+mapfile -t files < <(wanted)
+[ "${#files[@]}" -gt 0 ] || exit 0
+if [ -x "${COMPAT_SYMLINKS}" ]; then
+  "${COMPAT_SYMLINKS}" >/dev/null 2>&1
+  mapfile -t files < <(wanted)
+  [ "${#files[@]}" -gt 0 ] || { log "compat links put back"; exit 0; }
+fi
+
+pkgs=()
+for f in "${files[@]}"; do
+  if p=$(owner "${f}") && [ -n "${p}" ]; then
+    log "${f##*/} -> ${p}"
+    [[ " ${pkgs[*]} " == *" ${p} "* ]] || pkgs+=("${p}")
+  else
+    log "${f}: no package owns it"
+  fi
+done
+[ "${#pkgs[@]}" -gt 0 ] || exit 1
+
+echo "${now}" >"${STATE}/last"
+# The versions the local database has from its last sync: no -y, so a
+# repair is never a partial upgrade. --overwrite: a file a port left in
+# the package's place.
+if pacman -S --noconfirm --overwrite '*' "${pkgs[@]}" >>"${LOG}" 2>&1; then
+  log "reinstalled ${pkgs[*]}"
+  exit 0
+fi
+log "could not reinstall ${pkgs[*]} (no network yet?); next try in ${PAUSE} s"
+exit 1
