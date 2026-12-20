@@ -1,0 +1,74 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
+#
+# Wipes a stale GPT header left under our msdos partition table.
+#
+# The image is msdos with sectors 1-33 zeroed, but a card written over an
+# old GPT system (dArkOS and others) can keep that system's GPT header in
+# sector 1 when the writer did not cover it. The card then reads as a
+# "hybrid MBR": Windows sees the GPT signature without the protective 0xEE
+# entry and refuses to mount ARCHR_ROMS or give it a letter.
+#
+# Only when sector 0 is an msdos table with the 55AA signature, no 0xEE
+# entry and every partition starting after sector 33: zeroes sectors 1-33
+# when sector 1 holds "EFI PART", and the backup header in the last sector
+# (Rockchip U-Boot restores sector 1 from it at boot). Sector 0, the
+# bootloader (sector 64 on Rockchip) and the partitions' data are not
+# touched.
+# Run by the 92-archr-mbr-clean pacman hook; quiet when there is nothing
+# to do. ARCHR_MBR_DISK overrides the disk (tests).
+
+disk=${ARCHR_MBR_DISK:-}
+if [ -z "${disk}" ]; then
+  part=$(awk '$2 == "/flash" { print $1; exit }' /proc/mounts 2>/dev/null)
+  case ${part} in
+    /dev/mmcblk*p[0-9]* | /dev/nvme*p[0-9]*) disk=${part%p[0-9]*} ;;
+    /dev/sd[a-z]*[0-9]) disk=${part%%[0-9]*} ;;
+    *) exit 0 ;;
+  esac
+fi
+[ -r "${disk}" ] && [ -w "${disk}" ] || exit 0
+
+# Sectors 0 and 1 as hex bytes, one per word.
+read -r -a b <<<"$(od -An -tx1 -v -N 1024 "${disk}" 2>/dev/null | tr -s ' \n' '  ')"
+[ "${#b[@]}" -eq 1024 ] || exit 0
+
+[ "${b[510]}${b[511]}" = 55aa ] || exit 0
+
+for e in 0 1 2 3; do
+  o=$((446 + e * 16))
+  type=${b[o + 4]}
+  [ "${type}" = ee ] && exit 0
+  [ "${type}" = 00 ] && continue
+  start=$((16#${b[o + 11]}${b[o + 10]}${b[o + 9]}${b[o + 8]}))
+  [ "${start}" -gt 33 ] || exit 0
+done
+
+# "EFI PART" in sector 1: the stale primary header and its entries.
+if [ "${b[*]:512:8}" = "45 46 49 20 50 41 52 54" ]; then
+  dd if=/dev/zero of="${disk}" bs=512 seek=1 count=33 conv=notrunc,fsync status=none || exit 1
+  echo "archr-mbr-clean: wiped a stale GPT header under the msdos table of ${disk} (sectors 1-33)"
+fi
+
+# The backup header in the last sector: the bootloader (Rockchip U-Boot)
+# restores sector 1 from it at the next boot. Only a real header goes:
+# "EFI PART" with MyLBA (offset 24) pointing at that very sector. The
+# entries before it are left alone (they sit in ARCHR_ROMS and mean
+# nothing without the header).
+if [ -b "${disk}" ]; then
+  sectors=$(cat "/sys/class/block/${disk##*/}/size" 2>/dev/null)
+else
+  sectors=$(($(stat -c %s "${disk}" 2>/dev/null || echo 0) / 512))
+fi
+[ "${sectors:-0}" -gt 64 ] || exit 0
+last=$((sectors - 1))
+# dd seeks to the sector; od -j would read the whole card on a block device.
+read -r -a t <<<"$(dd if="${disk}" bs=512 skip="${last}" count=1 status=none 2>/dev/null |
+  od -An -tx1 -v -N 32 | tr -s ' \n' '  ')"
+[ "${#t[@]}" -eq 32 ] || exit 0
+[ "${t[*]:0:8}" = "45 46 49 20 50 41 52 54" ] || exit 0
+mylba=$((16#${t[31]}${t[30]}${t[29]}${t[28]}${t[27]}${t[26]}${t[25]}${t[24]}))
+[ "${mylba}" = "${last}" ] || exit 0
+dd if=/dev/zero of="${disk}" bs=512 seek="${last}" count=1 conv=notrunc,fsync status=none || exit 1
+echo "archr-mbr-clean: wiped the stale backup GPT header of ${disk} (sector ${last})"

@@ -1,0 +1,14 @@
+# A card written over an old GPT system can keep that system's GPT header
+# in sector 1 under our msdos table; Windows then hides ARCHR_ROMS. Runs
+# on every archr update (the script ships in it) and wipes that header
+# only (see /usr/bin/archr-mbr-clean).
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/bin/archr-mbr-clean
+
+[Action]
+Description = Checking the card's partition table...
+When = PostTransaction
+Exec = /usr/bin/archr-mbr-clean
