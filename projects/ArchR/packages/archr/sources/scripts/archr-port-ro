@@ -10,7 +10,8 @@
 # and the launcher no longer started (report b1773fb8f8bf, 19/12/2026).
 # Here the port gets its own mount namespace with /usr bound read-only,
 # with what is mounted inside it (gpudriver's libmali binds over the GL
-# libraries, /dev/null over libGL) kept and read-only too; its folders,
+# libraries, /dev/null over libGL: files, which a read-only /usr keeps
+# from being removed) kept; its folders,
 # /storage, /tmp and /run stay as they are. Mounts it makes
 # (squashfs runtimes) stay in that namespace and go with it. The Debian
 # mode (archr-compat-debian) already sees the system read-only.
@@ -33,18 +34,11 @@ if [ ! -e "${OK}" ]; then
   : >"${OK}" 2>/dev/null
 fi
 
-# rbind keeps the mounts inside /usr; each one is then made read-only
-# once (mountinfo field 5, a space as \040), /usr first. sh and one awk:
-# about 85 ms on the RG43V, against seconds for a port to start.
+# rbind keeps the mounts inside /usr; only /usr is then made read-only.
+# One remount per bind as well cost 0.32 s a port on the R36S (13 binds);
+# this way about 0.08 s, against seconds for a port to start.
 # shellcheck disable=SC2016 # expanded by the inner shell
 exec unshare --mount --propagation slave -- /bin/sh -c '
-  if mount --rbind /usr /usr 2>/dev/null; then
-    for m in $(awk "(\$5 == \"/usr\" || index(\$5, \"/usr/\") == 1) && !seen[\$5]++ { print \$5 }" /proc/self/mountinfo); do
-      case "${m}" in *\\*) m=$(printf "%b" "${m}") ;; esac
-      mount -o remount,bind,ro "${m}" 2>/dev/null ||
-        echo "archr-port-ro: ${m} stays writable" >&2
-    done
-  else
+  mount --rbind /usr /usr 2>/dev/null && mount -o remount,bind,ro /usr 2>/dev/null ||
     echo "archr-port-ro: /usr stays writable" >&2
-  fi
   exec "$@"' archr-port-ro "$@"

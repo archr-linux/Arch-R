@@ -36,14 +36,17 @@ if unshare -r -m true 2>/dev/null; then
   mkdir -p "${T}/m"
   ns /bin/sh -c "mount -t tmpfs none '${T}/m' && touch '${T}/m/inside'"
   check "the port's mounts stay inside" "$(ls "${T}/m" | wc -l)" "0"
-  # What is mounted inside /usr stays (gpudriver binds libmali over the
-  # GL libraries and /dev/null over libGL), and read-only too.
-  mkdir -p "${T}/sub" && echo mali >"${T}/sub/lib"
-  out=$(LC_ALL=C unshare -r -m -- bash -c "mount --bind '${T}/sub' /usr/local &&
-    PORT_RO_OK='${T}/ok' bash '${RO}' /bin/sh -c 'cat /usr/local/lib; echo x >/usr/local/lib 2>/dev/null; echo rc=\$?'")
-  check "a mount inside /usr is kept" "$(echo "${out}" | head -1)" "mali"
-  check "a mount inside /usr is read-only too" "$(echo "${out}" | tail -1)" "rc=1"
-  check "the file under it is untouched" "$(cat "${T}/sub/lib")" "mali"
+  # What is mounted inside /usr stays (gpudriver binds libmali files over
+  # the GL libraries and /dev/null over libGL; files only, no folders), and
+  # it cannot be removed: /usr itself is read-only. Only /usr is remounted,
+  # one mount call: 0.08 s on the R36S, where one per bind cost 0.32 s.
+  echo mali >"${T}/lib"
+  out=$(LC_ALL=C unshare -r -m -- bash -c "mount --bind '${T}/lib' /usr/lib/os-release &&
+    PORT_RO_OK='${T}/ok' bash '${RO}' /bin/sh -c 'cat /usr/lib/os-release; rm -f /usr/lib/os-release 2>/dev/null; echo rc=\$?'")
+  check "a file mounted inside /usr is kept" "$(echo "${out}" | head -1)" "mali"
+  check "it cannot be removed" "$(echo "${out}" | sed -n 2p)" "rc=1"
+  check "the file under it is untouched" "$(cat "${T}/lib")" "mali"
+  check "/usr remounted once, nothing per bind" "$(grep -c '/proc/self/mountinfo' "${RO}")" "0"
 else
   echo "skip namespace checks (no user namespace here)"
 fi

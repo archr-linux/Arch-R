@@ -93,4 +93,17 @@ check "and only once" "$(unzips)" 1
 rm -f "${CFG}/release/PortMaster.zip"
 check "no bundled zip: the files decide" "$(ready)" kept
 
+# The compatibility mode's mod: CFW_NAME is "Debian GNU/Linux" in there,
+# so the file is "mod_Debian GNU/Linux.txt" (a folder and a file).
+mkdir -p "${CFG}/mod_Debian GNU"
+echo debian >"${CFG}/mod_Debian GNU/Linux.txt"
+check "the compatibility mod missing on the card is prepared" "$(ready)" prepared
+mkdir -p "${PM}/mod_Debian GNU"
+cp "${CFG}/mod_Debian GNU/Linux.txt" "${PM}/mod_Debian GNU/Linux.txt"
+check "the compatibility mod in place: nothing to do" "$(ready)" kept
+echo old >"${PM}/mod_Debian GNU/Linux.txt"
+check "an older compatibility mod is prepared" "$(ready)" prepared
+rm -rf "${CFG}/mod_Debian GNU" "${PM}/mod_Debian GNU"
+check "a PortMaster package without it does not prepare at every port" "$(ready)" kept
+
 exit "${FAILED}"

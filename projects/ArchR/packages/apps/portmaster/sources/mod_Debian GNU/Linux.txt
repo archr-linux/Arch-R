@@ -1,0 +1,26 @@
+#!/bin/bash
+#
+# SPDX-License-Identifier: MIT
+#
+
+## Modular - ArchR, in its compatibility mode
+#
+# Ports source mod_${CFW_NAME}.txt, and CFW_NAME comes from /etc/os-release.
+# In the compatibility mode (archr-compat-debian) that file is Debian's, so
+# CFW_NAME is "Debian GNU/Linux": they look for this file, and the slash
+# makes it a folder, "mod_Debian GNU", with Linux.txt in it.
+#
+# Only westonwrap's part of mod_ArchR.txt applies in here: the rest points
+# at Arch R's folders (/usr/lib/dri, /usr/lib32), which are Debian's here.
+# Without it westonwrap ran Weston on the DRM device, started a seatd of its
+# own and removed /run/seatd.sock (the system's /run is shared with the
+# layer), and sway did not come back (Braid). As in mod_ArchR.txt: say
+# ROCKNIX to westonwrap alone, so it nests Weston in sway.
+[ "${ARCHR_COMPAT:-}" = debian ] || return 0 2>/dev/null
+
+case "$0" in
+*/westonwrap*.sh)
+    export -n CFW_NAME
+    CFW_NAME=ROCKNIX
+    ;;
+esac

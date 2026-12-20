@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="153"
+PKG_REV="154"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -276,6 +276,10 @@ EOF
     printf '[Service]\nOOMScoreAdjust=%s\n' "${unit#*:}" \
       >${INSTALL}/usr/lib/systemd/system/${unit%%:*}.service.d/10-oom.conf
   done
+  # A port that removed /run/seatd.sock left sway failing at every restart
+  # (see archr-seatd-check): seatd starts again first.
+  printf '[Service]\nExecStartPre=-/usr/bin/archr-seatd-check\n' \
+    >${INSTALL}/usr/lib/systemd/system/sway.service.d/20-seatd.conf
   # pipewire-pulse talks to one pipewire: when that one goes, it goes too,
   # and its socket starts a new one for the next client.
   printf '[Unit]\nBindsTo=pipewire.service\nAfter=pipewire.service\n' \

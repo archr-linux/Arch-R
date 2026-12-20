@@ -278,6 +278,11 @@ host_gl() {
     [ -d /usr/lib/dri ] && COMPAT_DRI=/.host/usr/lib/dri
   fi
   [ "${ARCHR_COMPAT_HOST_SDL:-1}" = 1 ] && link /usr/lib/libSDL2-2.0.so.0
+  # PortMaster's Weston (weston_pkg) loads its backends against libjpeg.so.8,
+  # which Debian does not have (libjpeg62): without it every port on
+  # westonwrap stopped at "failed to create compositor backend". Arch R's
+  # needs only libc (GLIBC_2.17).
+  link /usr/lib/libjpeg.so.8
   unset -f link
 }
 

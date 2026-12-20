@@ -495,6 +495,8 @@ function portmaster_ready() {
            [ -x /storage/.config/PortMaster/mapper.txt ] &&
            cmp -s /usr/config/PortMaster/control.txt /storage/roms/ports/PortMaster/control.txt &&
            cmp -s /usr/config/PortMaster/mod_ArchR.txt /storage/roms/ports/PortMaster/mod_ArchR.txt &&
+           { [ ! -e "/usr/config/PortMaster/mod_Debian GNU/Linux.txt" ] ||
+             cmp -s "/usr/config/PortMaster/mod_Debian GNU/Linux.txt" "/storage/roms/ports/PortMaster/mod_Debian GNU/Linux.txt"; } &&
            cmp -s /usr/config/PortMaster/libgl_ArchR.txt /storage/roms/ports/PortMaster/libgl_ArchR.txt; then
                 return
         fi
