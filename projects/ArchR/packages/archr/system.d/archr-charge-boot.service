@@ -1,0 +1,18 @@
+[Unit]
+Description=Power off again when only the charger turned the console on
+# Early: the console should go back off before the screen and the
+# launcher come up. It needs the PMIC registers (debugfs) and /storage
+# for the counter that keeps a stuck register from blocking every boot.
+DefaultDependencies=no
+RequiresMountsFor=/storage
+After=sys-kernel-debug.mount
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathIsDirectory=/sys/kernel/debug/regmap
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/archr-charge-boot
+
+[Install]
+WantedBy=sysinit.target

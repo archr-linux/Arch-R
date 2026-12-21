@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+
+# Off and on the charger, the console turns itself on: plugging the cable
+# wakes the PMIC (RK817/RK809), and with no charging screen in the
+# bootloader the system boots all the way. Other systems stay off. The PMIC
+# keeps the cause of the last power-on in ON_SOURCE (0xf5): bit 6 is the
+# charger plugged in, bit 7 the power button. Plugged in and the button not
+# pressed: power off again, and the battery keeps charging, as it did
+# before the cable woke it up.
+#
+# A register that read "charger" at every power-on would leave the console
+# that can never boot: after 3 power-offs in a row this one boots anyway.
+
+COUNT=/storage/.cache/archr-charge-boot
+LOG=/storage/.cache/archr-charge-boot.log
+
+on=
+for d in /sys/kernel/debug/regmap/*-0020; do
+  [ -r "${d}/registers" ] || continue
+  grep -qs '^rk8' "${d}/name" || grep -qs '^rk8' "/sys/bus/i2c/devices/${d##*/}/name" || continue
+  on=$(sed -n 's/^f5: \([0-9a-f][0-9a-f]\)$/\1/p' "${d}/registers")
+  [ -n "${on}" ] && break
+done
+[ -n "${on}" ] || exit 0
+
+v=$((0x${on}))
+if [ $((v & 0x40)) -eq 0 ] || [ $((v & 0x80)) -ne 0 ]; then
+  rm -f "${COUNT}"
+  exit 0
+fi
+
+n=$(cat "${COUNT}" 2>/dev/null)
+case "${n}" in ''|*[!0-9]*) n=0 ;; esac
+mkdir -p "${COUNT%/*}"
+if [ "${n}" -ge 3 ]; then
+  rm -f "${COUNT}"
+  echo "$(date '+%F %T') on=0x${on}: booting, ${n} charger power-offs in a row" >>"${LOG}"
+  exit 0
+fi
+echo $((n + 1)) >"${COUNT}"
+echo "$(date '+%F %T') on=0x${on}: charger plugged in while off, powering off" >>"${LOG}"
+tail -n 50 "${LOG}" >"${LOG}.new" 2>/dev/null && mv -f "${LOG}.new" "${LOG}"
+sync
+systemctl --no-block poweroff
