@@ -5,7 +5,7 @@
 PKG_NAME="retroarch"
 PKG_VERSION="d270a68e5d865e5d13b192df90e860f55e06dbe4"
 PKG_SHA256="be31d5d799438d8069c9141fc0f2da043d207f1f6804e28bd7cf214e5130bbc5"
-PKG_REV="1"
+PKG_REV="2"
 PKG_SITE="https://github.com/libretro/RetroArch"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"
 PKG_LICENSE="GPLv3"
