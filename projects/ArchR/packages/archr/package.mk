@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="170"
+PKG_REV="171"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -296,6 +296,11 @@ monitor.alsa.rules = [
   }
 ]
 EOF
+  # RetroArch asks for 384 frames and the rk817 speaker then ran at a
+  # quantum of 256: it underran and crackled (issue #111). 512 is the floor.
+  mkdir -p ${INSTALL}/usr/share/pipewire/pipewire.conf.d
+  printf 'context.properties = {\n  default.clock.min-quantum = 512\n}\n' \
+    >${INSTALL}/usr/share/pipewire/pipewire.conf.d/52-archr-quantum.conf
   # pipewire-pulse talks to one pipewire: when that one goes, it goes too,
   # and its socket starts a new one for the next client.
   printf '[Unit]\nBindsTo=pipewire.service\nAfter=pipewire.service\n' \

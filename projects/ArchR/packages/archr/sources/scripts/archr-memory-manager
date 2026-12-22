@@ -83,8 +83,10 @@ if [[ "${HW_DEVICE,,}" =~ rk3588|sm8|s922x|g12b|rk3399 ]]; then
     IS_HIGH_PERF_SOC=true
 fi
 
-# Basic mount check
-if ! mountpoint -q /storage; then
+# Basic mount check. BusyBox mountpoint only compares st_dev with the
+# parent, so a /storage bound from the root partition looks unmounted:
+# mountinfo settles it (#112).
+if ! mountpoint -q /storage && ! awk '$5 == "/storage" {f=1} END {exit !f}' /proc/self/mountinfo; then
     if [[ "$*" != *"--help"* ]]; then
         logger -t memory-manager "Error: /storage is not mounted."
         exit 1
