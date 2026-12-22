@@ -3,6 +3,7 @@
 
 PKG_NAME="armsx2-arch"
 PKG_VERSION="ec011393b185471573a1a03c6c71fba5efcf0f63"
+PKG_REV="2"
 PKG_LICENSE="GPLv3"
 PKG_SITE="https://github.com/ARMSX2/ARMSX2"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"

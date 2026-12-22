@@ -40,7 +40,21 @@ for d in /storage/roms/bios /storage/roms/bios/ps2 /storage/roms/ps2/bios "${DAT
     break
   fi
 done
-[ -n "${BIOS_DIR}" ] || BIOS_DIR=/storage/roms/bios
+# No PS2 BIOS: ARMSX2 left in a second with code 1 and nothing on screen
+# (error reports from an RG43V PRO). Say what is missing and where it goes.
+if [ -z "${BIOS_DIR}" ]; then
+  case "$(get_setting system.language)" in
+    pt*) message="Falta a BIOS: coloque o .bin em roms/bios" ;;
+    es*) message="Falta la BIOS: copia el .bin en roms/bios" ;;
+    de*) message="BIOS fehlt: die .bin nach roms/bios" ;;
+    ru*) message="Нет BIOS: положите .bin в roms/bios" ;;
+    zh*) message="缺少 BIOS：请将 .bin 放入 roms/bios" ;;
+    *) message="BIOS missing: put the .bin in roms/bios" ;;
+  esac
+  archr-toast error errors "PlayStation 2" "${message}" || :
+  echo "start_armsx2: no PS2 BIOS (a .bin of 4 MB or more) in /storage/roms/bios" >&2
+  exit 1
+fi
 
 # ini_set SECTION KEY VALUE: replace the key inside its section, add it (and
 # the section) when missing.
