@@ -1,0 +1,85 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] ASoC: rk817: the external amp follows the playback mux
+
+SPKO hangs off the playback mux output whatever it selects, so on
+use_ext_amplifier boards (Soysauce) the speaker amp stayed on with the
+mux on HP: the speaker kept playing with headphones plugged in. The amp
+is now on only while the speaker path is powered and the mux points at
+SPK; a mux change while a stream plays updates it at once.
+---
+--- a/sound/soc/codecs/rk817_codec.c	2026-12-22 16:28:49.879178892 -0300
++++ b/sound/soc/codecs/rk817_codec.c	2026-12-22 16:28:49.894176243 -0300
+@@ -33,6 +33,13 @@
+ 	 */
+ 	bool use_ext_amplifier;
+ 	struct gpio_desc *spk_ctl_gpio;
++	/*
++	 * The amp is on only while the speaker path is powered AND the mux
++	 * points at SPK: SPKO hangs off the mux output whatever it selects,
++	 * so the path alone kept the speaker playing with headphones in.
++	 */
++	bool ext_amp_powered;
++	bool spk_selected;
+ };
+ 
+ /*
+@@ -116,13 +123,41 @@
+ 
+ static SOC_ENUM_SINGLE_VIRT_DECL(dac_enum, dac_mux_text);
+ 
++static void rk817_ext_amp_sync(struct rk817_codec_priv *rk817)
++{
++	if (rk817->spk_ctl_gpio)
++		gpiod_set_value_cansleep(rk817->spk_ctl_gpio,
++					 rk817->ext_amp_powered && rk817->spk_selected);
++}
++
++/*
++ * The mux is virtual: moving it while a stream plays leaves SPKO powered
++ * (it is fed by the mux in both positions), so the amp follows the
++ * selection here as well as in its power event.
++ */
++static int rk817_dac_mux_put(struct snd_kcontrol *kcontrol,
++			     struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_soc_dapm_kcontrol_component(kcontrol);
++	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
++	int ret = snd_soc_dapm_put_enum_double(kcontrol, ucontrol);
++
++	if (ret >= 0) {
++		rk817->spk_selected = ucontrol->value.enumerated.item[0] == 1;
++		rk817_ext_amp_sync(rk817);
++	}
++	return ret;
++}
++
+ static const struct snd_kcontrol_new dac_mux =
+-	SOC_DAPM_ENUM("Playback Mux", dac_enum);
++	SOC_DAPM_ENUM_EXT("Playback Mux", dac_enum,
++			  snd_soc_dapm_get_enum_double, rk817_dac_mux_put);
+ 
+ /*
+- * Drives the external speaker amplifier enable GPIO (spk-ctl-gpios) in sync
+- * with the speaker output path. Only used on use_ext_amplifier boards; on
+- * others spk_ctl_gpio is NULL and this is a no-op.
++ * Drives the external speaker amplifier enable GPIO (spk-ctl-gpios) with
++ * the speaker output path and the mux (rk817_ext_amp_sync). Only used on
++ * use_ext_amplifier boards; on others spk_ctl_gpio is NULL and this is a
++ * no-op.
+  */
+ static int rk817_ext_amp_event(struct snd_soc_dapm_widget *w,
+ 			       struct snd_kcontrol *kcontrol, int event)
+@@ -130,11 +165,8 @@
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
+ 
+-	if (!rk817->spk_ctl_gpio)
+-		return 0;
+-
+-	gpiod_set_value_cansleep(rk817->spk_ctl_gpio,
+-				 SND_SOC_DAPM_EVENT_ON(event) ? 1 : 0);
++	rk817->ext_amp_powered = SND_SOC_DAPM_EVENT_ON(event);
++	rk817_ext_amp_sync(rk817);
+ 	return 0;
+ }
+ 
