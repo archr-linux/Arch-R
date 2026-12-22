@@ -1,42 +1,115 @@
-diff --git a/cheevos/cheevos.c b/cheevos/cheevos.c
-index d8fc40c..aed6de4 100644
---- a/cheevos/cheevos.c
-+++ b/cheevos/cheevos.c
-@@ -470,6 +470,13 @@ static void rcheevos_award_achievement(const rc_client_achievement_t* cheevo)
-       }
-    }
- 
-+   const char* cheevos_cmd = settings->arrays.cheevos_cmd;
-+   if (cheevos_cmd[0]) {
-+     char cmdargs[256];
-+     snprintf(cmdargs, sizeof(cmdargs), "%s %u \"%s\" \"%s\" > /dev/null 2>/dev/null", cheevos_cmd, cheevo->id, cheevo->title, cheevo->description);
-+     system(cmdargs);
-+   }
-+
- #ifdef HAVE_AUDIOMIXER
-    /* Play the unlock sound */
-    if (settings->bools.cheevos_unlock_sound_enable)
-diff --git a/configuration.c b/configuration.c
-index 0458404..3119b97 100644
---- a/configuration.c
-+++ b/configuration.c
-@@ -1523,6 +1523,7 @@ static struct config_array_setting *populate_settings_array(
- 
- #ifdef HAVE_CHEEVOS
-    SETTING_ARRAY("cheevos_custom_host",          settings->arrays.cheevos_custom_host, false, NULL, true);
-+   SETTING_ARRAY("cheevos_cmd",                  settings->arrays.cheevos_cmd, false, NULL, true);
-    SETTING_ARRAY("cheevos_username",             settings->arrays.cheevos_username, false, NULL, true);
-    SETTING_ARRAY("cheevos_password",             settings->arrays.cheevos_password, false, NULL, true);
-    SETTING_ARRAY("cheevos_token",                settings->arrays.cheevos_token, false, NULL, true);
 diff --git a/configuration.h b/configuration.h
-index a7eae74..47a8376 100644
 --- a/configuration.h
 +++ b/configuration.h
-@@ -471,6 +471,7 @@ typedef struct settings
+@@ -1454,6 +1454,7 @@
+ #endif
+
        char cheevos_unlock_sound[128];
-       char cheevos_token[32];
-       char cheevos_leaderboards_enable[32];
 +      char cheevos_cmd[256];
-       char video_context_driver[32];
-       char audio_driver[32];
-       char audio_resampler[32];
+       char cheevos_password[NAME_MAX_LENGTH];
+ #ifdef HAVE_MICROPHONE
+       char microphone_device[NAME_MAX_LENGTH];
+diff --git a/configuration.c b/configuration.c
+--- a/configuration.c
++++ b/configuration.c
+@@ -141,9 +141,9 @@
+ #define SETTINGS_FLOAT_COUNT_MAX  128
+ #define SETTINGS_SIZE_COUNT_MAX     8
+ /* (three a user: the reserved device, and the keyboard and the mouse
+  * a port is pinned to) */
+-#define SETTINGS_ARRAY_COUNT_MAX  (97 + 3 * MAX_USERS)
++#define SETTINGS_ARRAY_COUNT_MAX  (98 + 3 * MAX_USERS)
+ #define SETTINGS_PATH_COUNT_MAX   128
+
+ enum video_driver_enum
+ {
+@@ -2205,8 +2205,9 @@
+    SETTING_ARRAY("cloud_sync_driver",            settings->arrays.cloud_sync_driver, false, NULL, true);
+
+ #ifdef HAVE_CHEEVOS
+    SETTING_ARRAY("cheevos_unlock_sound", settings->arrays.cheevos_unlock_sound, false, NULL, true);
++   SETTING_ARRAY("cheevos_cmd", settings->arrays.cheevos_cmd, false, NULL, true);
+    SETTING_ARRAY("cheevos_custom_host",                   settings->arrays.cheevos_custom_host, false, NULL, true);
+    SETTING_ARRAY_SENSITIVE("cheevos_username",            settings->arrays.cheevos_username, false, NULL, true);
+    SETTING_ARRAY_SENSITIVE("cheevos_password",            settings->arrays.cheevos_password, false, NULL, true);
+    SETTING_ARRAY_SENSITIVE("cheevos_token",               settings->arrays.cheevos_token, false, NULL, true);
+@@ -6616,8 +6617,9 @@
+ #ifdef HAVE_CHEEVOS
+    *settings->arrays.cheevos_username                 = '\0';
+    *settings->arrays.cheevos_password                 = '\0';
+    *settings->arrays.cheevos_unlock_sound = '\0';
++   *settings->arrays.cheevos_cmd = '\0';
+    *settings->arrays.cheevos_token                    = '\0';
+ #endif
+
+    /* The input's own state - the binds, the active remap, what a
+diff --git a/cheevos/cheevos.c b/cheevos/cheevos.c
+--- a/cheevos/cheevos.c
++++ b/cheevos/cheevos.c
+@@ -16,6 +16,10 @@
+
+ #include <string.h>
+ #include <ctype.h>
++#include <errno.h>
++#include <spawn.h>
++#include <sys/wait.h>
++extern char **environ;
+
+ #include <file/file_path.h>
+ #include <string/stdstring.h>
+@@ -412,6 +416,45 @@
+ }
+
+ #endif /* HAVE_GFX_WIDGETS */
++
++/* The hook runs independently of the video and badge tasks. */
++static void archr_reap_hook(retro_task_t *task)
++{
++   pid_t pid = (pid_t)(intptr_t)task->user_data;
++   pid_t rc  = waitpid(pid, NULL, WNOHANG);
++   if (!rc || (rc < 0 && errno == EINTR))
++      task->when = cpu_features_get_time_usec() + 100000;
++   else
++      task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
++}
++
++static void archr_award_hook(const char *path, const rc_client_achievement_t *achievement)
++{
++   char id[16];
++   char *args[5];
++   pid_t pid;
++   retro_task_t *task = task_init();
++   if (!task)
++      return;
++
++   /* Titles and descriptions are arguments, never shell syntax. */
++   snprintf(id, sizeof(id), "%u", (unsigned)achievement->id);
++   args[0] = (char*)path;
++   args[1] = id;
++   args[2] = (char*)achievement->title;
++   args[3] = (char*)achievement->description;
++   args[4] = NULL;
++   if (posix_spawn(&pid, path, NULL, NULL, args, environ))
++   {
++      free(task);
++      return;
++   }
++
++   task->handler   = archr_reap_hook;
++   task->user_data = (void*)(intptr_t)pid;
++   task->when      = cpu_features_get_time_usec() + 100000;
++   task_queue_push(task);
++}
+
+ static void rcheevos_award_achievement(const rc_client_achievement_t* cheevo)
+ {
+@@ -497,6 +540,9 @@
+             MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+       }
+    }
++
++   if (*settings->arrays.cheevos_cmd)
++      archr_award_hook(settings->arrays.cheevos_cmd, cheevo);
+
+ #ifdef HAVE_AUDIOMIXER
+    /* Play the unlock sound */

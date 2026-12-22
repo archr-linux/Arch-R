@@ -1,17 +1,16 @@
 diff --git a/frontend/drivers/platform_unix.c b/frontend/drivers/platform_unix.c
-index 1fcf97e507..17d1a10a40 100644
 --- a/frontend/drivers/platform_unix.c
 +++ b/frontend/drivers/platform_unix.c
-@@ -2018,7 +2018,7 @@ static void frontend_unix_get_env(int *argc,
-             "/usr/share/games/retroarch",
-             "assets", sizeof(g_defaults.dirs[DEFAULT_DIR_ASSETS]));
+@@ -3362,7 +3362,7 @@
+       ;
+ #endif
     else
 -      fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_ASSETS], base_path,
 +      fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_ASSETS], "/tmp/",
              "assets", sizeof(g_defaults.dirs[DEFAULT_DIR_ASSETS]));
- 
+
  #if defined(DINGUX)
-@@ -2091,7 +2091,7 @@ static void frontend_unix_get_env(int *argc,
+@@ -3435,7 +3435,7 @@
     fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_REMAP],
           g_defaults.dirs[DEFAULT_DIR_MENU_CONFIG],
           "remaps", sizeof(g_defaults.dirs[DEFAULT_DIR_REMAP]));
@@ -20,7 +19,7 @@ index 1fcf97e507..17d1a10a40 100644
           "playlists", sizeof(g_defaults.dirs[DEFAULT_DIR_PLAYLIST]));
     fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_RECORD_CONFIG], base_path,
           "records_config", sizeof(g_defaults.dirs[DEFAULT_DIR_RECORD_CONFIG]));
-@@ -2102,14 +2102,14 @@ static void frontend_unix_get_env(int *argc,
+@@ -3446,7 +3446,7 @@
  	       libretro_database_directory,
  	       sizeof(g_defaults.dirs[DEFAULT_DIR_DATABASE]));
     else
@@ -29,15 +28,16 @@ index 1fcf97e507..17d1a10a40 100644
               "database/rdb", sizeof(g_defaults.dirs[DEFAULT_DIR_DATABASE]));
     if (libretro_video_shader_directory && *libretro_video_shader_directory)
         strlcpy(g_defaults.dirs[DEFAULT_DIR_SHADER],
- 	       libretro_video_shader_directory,
- 	       sizeof(g_defaults.dirs[DEFAULT_DIR_SHADER]));
+@@ -3458,7 +3458,7 @@
+       ;
+ #endif
     else
 -       fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_SHADER], base_path,
 +       fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_SHADER], "/tmp/",
               "shaders", sizeof(g_defaults.dirs[DEFAULT_DIR_SHADER]));
     if (libretro_cheats_directory && *libretro_cheats_directory)
         strlcpy(g_defaults.dirs[DEFAULT_DIR_CHEATS],
-@@ -2118,9 +2118,9 @@ static void frontend_unix_get_env(int *argc,
+@@ -3467,9 +3467,9 @@
     else
         fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_CHEATS], base_path,
               "cheats", sizeof(g_defaults.dirs[DEFAULT_DIR_CHEATS]));

@@ -1,22 +1,21 @@
 diff --git a/menu/drivers/materialui.c b/menu/drivers/materialui.c
-index d3ae5ec997..5ff5405b2a 100644
 --- a/menu/drivers/materialui.c
 +++ b/menu/drivers/materialui.c
-@@ -3591,7 +3591,7 @@ static void materialui_render(void *data,
+@@ -8068,7 +8068,7 @@
     /* Check whether screen dimensions, menu scale
      * factor or layout optimisation settings have changed */
     scale_factor = gfx_display_get_dpi_scale(p_disp, settings,
--         width, height, false, false);
-+         width, height, false, false) * 2.000f;
- 
+-         dims, false, false);
++         dims, false, false) * 2.0f;
+
     if (   (scale_factor != mui->last_scale_factor)
-        || (width != mui->last_width)
-@@ -8133,7 +8133,7 @@ static void *materialui_init(void **userdata, bool video_is_threaded)
-    mui->last_height                       = height;
+        || (dims != mui->last_dims)
+@@ -15007,7 +15007,7 @@
+    mui->last_dims                         = out_dims;
     mui->last_scale_factor                 = gfx_display_get_dpi_scale(
-          p_disp, settings, width, height,
+          p_disp, settings, out_dims,
 -         false, false);
-+         false, false) * 2.000f;
++         false, false) * 2.0f;
     mui->dip_base_unit_size                = mui->last_scale_factor
        * MUI_DIP_BASE_UNIT_SIZE;
     mui->flags                             = 0;

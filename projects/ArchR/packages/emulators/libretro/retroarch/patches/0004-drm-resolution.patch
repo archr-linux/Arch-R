@@ -1,27 +1,34 @@
 diff --git a/gfx/common/drm_common.c b/gfx/common/drm_common.c
-index a1bede5..8bc674a 100644
 --- a/gfx/common/drm_common.c
 +++ b/gfx/common/drm_common.c
-@@ -156,6 +156,22 @@ bool drm_get_encoder(int fd)
-             g_drm_connector->modes[i].vrefresh);
+@@ -441,8 +441,30 @@
+             g_drm_connector->modes[i].vdisplay,
+             drm_calc_refresh_rate(&g_drm_connector->modes[i]));
     }
- 
-+   // batocera - set resolution
-+   FILE* fdDrmMode;
-+   int drmMode;
-+   if((fdDrmMode = fopen("/var/run/drmMode", "r")) != NULL) {
-+     if(fscanf(fdDrmMode, "%i", &drmMode) == 1) {
-+       if(drmMode>=0 && drmMode<g_drm_connector->count_modes) {
-+	 drmModeCrtc *pcrtc = drmModeGetCrtc(fd, g_drm_encoder->crtc_id);
-+	 if(pcrtc != NULL) {
-+	   drmModeSetCrtc(fd, pcrtc->crtc_id, pcrtc->buffer_id, 0, 0, &g_drm_connector->connector_id, 1, &g_drm_connector->modes[drmMode]);
-+	 }
-+       }
-+     }
-+     fclose(fdDrmMode);
+
++   /* ArcherOS selects the connector mode by index. */
++   {
++      FILE *file = fopen("/var/run/drmMode", "r");
++      if (file)
++      {
++         int index;
++         if (fscanf(file, "%i", &index) == 1 && index >= 0
++               && index < g_drm_connector->count_modes)
++         {
++            drmModeCrtc *crtc = drmModeGetCrtc(fd, g_drm_encoder_crtc);
++            if (crtc)
++            {
++               drmModeSetCrtc(fd, crtc->crtc_id, crtc->buffer_id, 0, 0,
++                     &g_drm_connector->connector_id, 1,
++                     &g_drm_connector->modes[index]);
++               drmModeFreeCrtc(crtc);
++            }
++         }
++         fclose(file);
++      }
 +   }
-+   //
 +
     return true;
  }
- 
+
+ drmModeModeInfo *drm_find_mode(drmModeConnector *conn,
