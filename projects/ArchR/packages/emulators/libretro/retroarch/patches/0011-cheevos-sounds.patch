@@ -1,22 +1,69 @@
+diff --git a/configuration.h b/configuration.h
+--- a/configuration.h
++++ b/configuration.h
+@@ -1453,6 +1453,7 @@
+       char timezone[TIMEZONE_LENGTH];
+ #endif
+
++      char cheevos_unlock_sound[128];
+       char cheevos_password[NAME_MAX_LENGTH];
+ #ifdef HAVE_MICROPHONE
+       char microphone_device[NAME_MAX_LENGTH];
+diff --git a/configuration.c b/configuration.c
+--- a/configuration.c
++++ b/configuration.c
+@@ -141,9 +141,9 @@
+ #define SETTINGS_FLOAT_COUNT_MAX  128
+ #define SETTINGS_SIZE_COUNT_MAX     8
+ /* (three a user: the reserved device, and the keyboard and the mouse
+  * a port is pinned to) */
+-#define SETTINGS_ARRAY_COUNT_MAX  (96 + 3 * MAX_USERS)
++#define SETTINGS_ARRAY_COUNT_MAX  (97 + 3 * MAX_USERS)
+ #define SETTINGS_PATH_COUNT_MAX   128
+
+ enum video_driver_enum
+ {
+@@ -2204,8 +2204,9 @@
+    SETTING_ARRAY("location_driver",              settings->arrays.location_driver, false, NULL, true);
+    SETTING_ARRAY("cloud_sync_driver",            settings->arrays.cloud_sync_driver, false, NULL, true);
+
+ #ifdef HAVE_CHEEVOS
++   SETTING_ARRAY("cheevos_unlock_sound", settings->arrays.cheevos_unlock_sound, false, NULL, true);
+    SETTING_ARRAY("cheevos_custom_host",                   settings->arrays.cheevos_custom_host, false, NULL, true);
+    SETTING_ARRAY_SENSITIVE("cheevos_username",            settings->arrays.cheevos_username, false, NULL, true);
+    SETTING_ARRAY_SENSITIVE("cheevos_password",            settings->arrays.cheevos_password, false, NULL, true);
+    SETTING_ARRAY_SENSITIVE("cheevos_token",               settings->arrays.cheevos_token, false, NULL, true);
+@@ -6614,8 +6615,9 @@
+
+ #ifdef HAVE_CHEEVOS
+    *settings->arrays.cheevos_username                 = '\0';
+    *settings->arrays.cheevos_password                 = '\0';
++   *settings->arrays.cheevos_unlock_sound = '\0';
+    *settings->arrays.cheevos_token                    = '\0';
+ #endif
+
+    /* The input's own state - the binds, the active remap, what a
 diff --git a/audio/audio_driver.c b/audio/audio_driver.c
-index d5cabac95b..caa992381c 100644
 --- a/audio/audio_driver.c
 +++ b/audio/audio_driver.c
-@@ -1569,8 +1569,8 @@ static void audio_driver_load_menu_bgm_c
+@@ -16212,10 +16212,10 @@
  void audio_driver_load_system_sounds(void)
  {
     char basename_noext[NAME_MAX_LENGTH];
 -   char sounds_path[PATH_MAX_LENGTH];
 -   char sounds_fallback_path[PATH_MAX_LENGTH];
-+   char* sounds_path = "/usr/share/libretro/sounds";
-+   char* sounds_fallback_path = "/storage/roms/music/retroachievements";
++   const char *sounds_path = "/usr/share/libretro/sounds";
++   const char *sounds_fallback_path = "/storage/roms/music/retroachievements";
     settings_t *settings                  = config_get_ptr();
-    const char *dir_assets                = settings->paths.directory_assets;
+-   const char *dir_assets                = settings->paths.directory_assets;
++   const char *unlock = settings->arrays.cheevos_unlock_sound;
     const bool audio_enable_menu          = settings->bools.audio_enable_menu;
-@@ -1597,19 +1597,6 @@ void audio_driver_load_system_sounds(voi
+    const bool audio_enable_menu_ok       = audio_enable_menu && settings->bools.audio_enable_menu_ok;
+    const bool audio_enable_menu_cancel   = audio_enable_menu && settings->bools.audio_enable_menu_cancel;
+@@ -16240,19 +16240,6 @@
     if (!audio_enable_menu && !audio_enable_cheevo_unlock)
-       goto end;
- 
+       return;
+
 -   sounds_path[0] = basename_noext[0] ='\0';
 -
 -   fill_pathname_join_special(
@@ -30,54 +77,16 @@ index d5cabac95b..caa992381c 100644
 -         sizeof(sounds_path),
 -         APPLICATION_SPECIAL_DIRECTORY_ASSETS_SOUNDS);
 -
-    list          = dir_list_new(sounds_path, MENU_SOUND_FORMATS, false, false, false, false);
-    list_fallback = dir_list_new(sounds_fallback_path, MENU_SOUND_FORMATS, false, false, false, false);
- 
-@@ -1660,8 +1647,13 @@ void audio_driver_load_system_sounds(voi
+    list = audio_sound_paths_new(sounds_path);
+    if (list)
+    {
+@@ -16295,7 +16282,8 @@
           else if (string_is_equal_noncase(basename_noext, "bgm"))
-             path_bgm = path;
+             slot = &path_bgm;
  #endif
 -         else if (string_is_equal_noncase(basename_noext, "unlock"))
--            path_cheevo_unlock = path;
-+         else if(string_is_empty(settings->arrays.cheevos_unlock_sound) == false) {
-+            if (string_is_equal_noncase(basename_noext, "unlock"))
-+               path_cheevo_unlock = path;
-+            else
-+               if (string_is_equal_noncase(basename_noext, settings->arrays.cheevos_unlock_sound))
-+                  path_cheevo_unlock = path;
-+            }
++         else if (*unlock && (string_is_equal_noncase(basename_noext, unlock)
++               || (!path_cheevo_unlock && string_is_equal_noncase(basename_noext, "unlock"))))
+             slot = &path_cheevo_unlock;
           else if (string_is_equal_noncase(basename_noext, "up"))
-             path_up = path;
-          else if (string_is_equal_noncase(basename_noext, "down"))
-diff --git a/configuration.c b/configuration.c
-index 6b202341b0..ef831dc1fb 100644
---- a/configuration.c
-+++ b/configuration.c
-@@ -1568,6 +1568,7 @@ static struct config_array_setting *populate_settings_array(
-    SETTING_ARRAY("cheevos_username",             settings->arrays.cheevos_username, false, NULL, true);
-    SETTING_ARRAY("cheevos_password",             settings->arrays.cheevos_password, false, NULL, true);
-    SETTING_ARRAY("cheevos_token",                settings->arrays.cheevos_token, false, NULL, true);
-+   SETTING_ARRAY("cheevos_unlock_sound",         settings->arrays.cheevos_unlock_sound, false, NULL, true);
-    SETTING_ARRAY("cheevos_leaderboards_enable",  settings->arrays.cheevos_leaderboards_enable, true, "", true); /* deprecated */
- #endif
- 
-@@ -2957,6 +2958,7 @@ void config_set_defaults(void *data)
- #ifdef HAVE_CHEEVOS
-    *settings->arrays.cheevos_username                 = '\0';
-    *settings->arrays.cheevos_password                 = '\0';
-+   *settings->arrays.cheevos_unlock_sound             = '\0';
-    *settings->arrays.cheevos_token                    = '\0';
- #endif
- 
-diff --git a/configuration.h b/configuration.h
-index 611678c510..e87f2f6318 100644
---- a/configuration.h
-+++ b/configuration.h
-@@ -467,6 +467,7 @@ typedef struct settings
-       char cloud_sync_driver[32];
-       char menu_driver[32];
-       char cheevos_username[32];
-+      char cheevos_unlock_sound[128];
-       char cheevos_token[32];
-       char cheevos_leaderboards_enable[32];
-       char video_context_driver[32];
+             slot = &path_up;
