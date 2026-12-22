@@ -1,0 +1,21 @@
+Subject: [ArcherOS] Wayland EGL: request fullscreen without a second configure wait
+
+The initial surface configure is already acknowledged before EGL setup.
+On Sway the second configure can arrive only after the first buffer.
+Use the existing asynchronous request and let the normal configure
+handler apply the compositor's dimensions.
+
+diff --git a/gfx/drivers_context/wayland_ctx.c b/gfx/drivers_context/wayland_ctx.c
+--- a/gfx/drivers_context/wayland_ctx.c
++++ b/gfx/drivers_context/wayland_ctx.c
+@@ -679,3 +679,9 @@
+
+-   if (!gfx_ctx_wl_set_video_mode_common_fullscreen(wl, fullscreen))
++#if defined(HAVE_EGL) && !defined(WEBOS)
++   if (fullscreen
++         ? !gfx_ctx_wl_request_fullscreen(wl, true)
++         : !gfx_ctx_wl_set_video_mode_common_fullscreen(wl, false))
++#else
++   if (!gfx_ctx_wl_set_video_mode_common_fullscreen(wl, fullscreen))
++#endif
+       goto error;
