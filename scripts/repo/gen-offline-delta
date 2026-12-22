@@ -99,7 +99,9 @@ base_reads_deltas() {
     local file
     file="$(awk '$1 == "archr" { print $3; exit }' "$2")"
     [ -n "${file}" ] && [ -f "$1/${file}" ] &&
-        tar --zstd -xOf "$1/${file}" usr/bin/archr-update 2>/dev/null | grep -q 'archr-delta\.txt'
+        # grep -c reads to the end: -q stops at the first match and tar's
+        # SIGPIPE fails the pipe under pipefail, skipping a good base.
+        [ "$(tar --zstd -xOf "$1/${file}" usr/bin/archr-update 2>/dev/null | grep -c 'archr-delta\.txt')" -gt 0 ]
 }
 
 # make_delta REPO_DIR BASE_REPO_DIR OUT
