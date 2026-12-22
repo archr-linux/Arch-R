@@ -1,0 +1,16 @@
+Subject: [ArcherOS] Wayland EGL: recreate the surface after a video reinit
+
+After teardown on libmali the previous xdg_surface can no longer take
+a buffer without a fresh configure. Reuse the normal full teardown
+path so the next EGL context starts with a newly configured surface.
+This only affects the Wayland GL context, not frame submission.
+
+diff --git a/gfx/drivers_context/wayland_ctx.c b/gfx/drivers_context/wayland_ctx.c
+--- a/gfx/drivers_context/wayland_ctx.c
++++ b/gfx/drivers_context/wayland_ctx.c
+@@ -606,3 +606,4 @@ static void gfx_ctx_wl_destroy(void *data)
+    gfx_ctx_wl_destroy_resources(wl);
+-   gfx_ctx_wl_free_common(wl, true);
++   /* Recreate the xdg_surface with the EGL window on libmali. */
++   gfx_ctx_wl_free_common(wl, false);
+ }
