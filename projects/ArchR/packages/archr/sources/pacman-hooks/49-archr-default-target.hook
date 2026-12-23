@@ -1,0 +1,14 @@
+# systemd's package ships default.target -> graphical.target; the console
+# boots archr.target (its autostart starts sway and the launcher). Put the
+# link back after any transaction that writes it (see
+# /usr/bin/archr-default-target).
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/systemd/system/default.target
+
+[Action]
+Description = Keeping the console's boot target...
+When = PostTransaction
+Exec = /usr/bin/archr-default-target
