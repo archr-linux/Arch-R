@@ -4,6 +4,7 @@
 
 PKG_NAME="zmusic"
 PKG_VERSION="1.1.14"
+PKG_REV="2"
 PKG_LICENSE="GPL"
 PKG_SITE="https://github.com/ZDoom/ZMusic"
 PKG_URL="https://github.com/ZDoom/ZMusic/archive/refs/tags/${PKG_VERSION}.tar.gz"
@@ -41,5 +42,6 @@ makeinstall_target() {
   cp -f ${PKG_BUILD}/include/zmusic.h ${SYSROOT_PREFIX}/usr/include
 
   mkdir -p ${INSTALL}/usr/lib
-  cp -f ${PKG_BUILD}/build/source/libzmusic* ${INSTALL}/usr/lib
+  # -P keeps the .so and .so.1 links as links, not 3.5 MB copies (#117).
+  cp -fP ${PKG_BUILD}/build/source/libzmusic* ${INSTALL}/usr/lib
 }

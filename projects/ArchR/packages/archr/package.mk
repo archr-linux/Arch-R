@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="172"
+PKG_REV="173"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -400,7 +400,9 @@ EOF
   # 8 MB at most. /usr/lib/systemd/journald.conf.d is archr-debug's link
   # to /storage, so this one lives in /etc; archr-debug's 50- wins over it.
   mkdir -p ${INSTALL}/etc/systemd/journald.conf.d
-  printf '[Journal]\nStorage=persistent\nSystemMaxUse=8M\nSystemMaxFileSize=2M\nSystemKeepFree=256M\nMaxLevelStore=info\n' \
+  # The base journald.conf is the RAM one (Compress=no); on the card the
+  # files are compressed: less wear, more history in 8 MB (#115).
+  printf '[Journal]\nStorage=persistent\nCompress=yes\nSystemMaxUse=8M\nSystemMaxFileSize=2M\nSystemKeepFree=256M\nMaxLevelStore=info\n' \
     >${INSTALL}/etc/systemd/journald.conf.d/40-archr-journal.conf
 }
 

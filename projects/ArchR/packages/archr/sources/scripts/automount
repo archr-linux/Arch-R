@@ -307,11 +307,12 @@ create_game_dirs() {
 mount_card() {
   local options
   case ${FSTYPE} in
-    ext4 | btrfs) options="-t ${FSTYPE}" ;;
+    # noatime as on the first card: no write for every read (#117).
+    ext4 | btrfs) options="-t ${FSTYPE} -o noatime" ;;
     # vfat's own UTF-8 switch: iocharset=utf8 would make names case-sensitive.
-    vfat) options="-t vfat -o uid=0,gid=0,fmask=0022,dmask=0022,utf8" ;;
-    exfat) options="-t exfat -o uid=0,gid=0,fmask=0022,dmask=0022,iocharset=utf8" ;;
-    ntfs) options="-t ntfs3 -o uid=0,gid=0,iocharset=utf8" ;;
+    vfat) options="-t vfat -o noatime,uid=0,gid=0,fmask=0022,dmask=0022,utf8" ;;
+    exfat) options="-t exfat -o noatime,uid=0,gid=0,fmask=0022,dmask=0022,iocharset=utf8" ;;
+    ntfs) options="-t ntfs3 -o noatime,uid=0,gid=0,iocharset=utf8" ;;
   esac
   mount ${options} "${1}" "${EXTERNAL}" >/dev/null 2>&1
 }
