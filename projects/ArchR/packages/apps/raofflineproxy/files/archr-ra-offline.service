@@ -14,7 +14,9 @@ RuntimeDirectory=archr-ra-offline
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
 UMask=0077
-TimeoutStartSec=10
+# The two ExecCondition checks count here too: python's start alone takes
+# 4 to 10 s while the console boots, and 10 s killed the check (report 23/12).
+TimeoutStartSec=60
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/storage/.local/share/raofflineproxy
