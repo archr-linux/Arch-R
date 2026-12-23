@@ -1,0 +1,5 @@
+# archr-wifi-mcu-guard watches the kernel log for an MT7601U whose MCU
+# stopped answering. It only matters while such an adapter is present, so
+# its network interface starts the guard instead of every boot (#116);
+# BindsTo in the unit stops it when the adapter goes.
+ACTION=="add", SUBSYSTEM=="net", DRIVERS=="mt7601u", TAG+="systemd", ENV{SYSTEMD_WANTS}+="archr-wifi-mcu-guard.service"

@@ -7,5 +7,3 @@ Type=simple
 ExecStart=/usr/bin/archr-wifi-mcu-guard
 Nice=10
 
-[Install]
-WantedBy=multi-user.target

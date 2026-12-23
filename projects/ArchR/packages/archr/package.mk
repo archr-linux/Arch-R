@@ -333,7 +333,7 @@ EOF
   # re-plugged, so the patched driver loads its firmware again
   # (archr-wifi-mcu-guard).
   cp ${PKG_DIR}/sources/systemd/archr-wifi-mcu-guard.service ${units}
-  ln -sf ../archr-wifi-mcu-guard.service ${units}/multi-user.target.wants/archr-wifi-mcu-guard.service
+  # Started by udev when an MT7601U shows up (udev.d/86-mt7601u-guard.rules, #116).
   # Boot tuning (archr-boot-tuning): its stop at a clean shutdown tells the
   # initramfs guard that the voltages held.
   cp ${PKG_DIR}/sources/systemd/archr-boot-tuning.service ${units}
