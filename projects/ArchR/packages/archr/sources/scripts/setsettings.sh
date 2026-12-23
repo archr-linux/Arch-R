@@ -385,6 +385,13 @@ function set_ra_menudriver() {
 # asked for on libmali it is ignored, so the game opens in GL instead of on
 # a black screen. The 32-bit RetroArch is built without Vulkan: its cores
 # stay on gl too. Nothing set: RetroArch keeps its own video_driver.
+# RetroArch d270a68e5d moved audio to a threaded pipeline by default: with
+# it on, the OSD lost 37-40 frames on the RG43V PRO against 4 before; the
+# measured and approved update runs with it off.
+function set_ra_audio_pipeline() {
+    add_setting "none" "audio_threaded_pipeline" "false"
+}
+
 # Azahar is Vulkan-only. runemu checks the GPU before starting a session.
 # Ignore old system, ROM and global GL overrides without changing them.
 function set_ra_videodriver() {
@@ -1448,6 +1455,7 @@ flush_settings
 
 set_ra_menudriver &
 set_ra_videodriver &
+set_ra_audio_pipeline &
 set_fps &
 set_cheevos &
 set_translation &
