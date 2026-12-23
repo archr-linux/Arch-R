@@ -1,0 +1,295 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] input: joypad: a stick at 0 mV is a reading, not an error
+
+joypad_adc_read() returned 0 for an IIO error, and the callers treated a
+reading of 0 as that error: a stick that reaches 0 mV at full deflection
+was dropped and logged 100 times a second (issue #118). The error value
+is INT_MIN now, and the message is rate limited.
+---
+diff --git a/drivers/input/joystick/odroidgo2-joypad.c b/drivers/input/joystick/odroidgo2-joypad.c
+index 1382d69..b8594ea 100644
+--- a/drivers/input/joystick/odroidgo2-joypad.c
++++ b/drivers/input/joystick/odroidgo2-joypad.c
+@@ -24,6 +24,7 @@
+ /*----------------------------------------------------------------------------*/
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/limits.h>
+ #include <linux/slab.h>
+ #include <linux/input.h>
+ #include <linux/input-polldev.h>
+@@ -180,7 +181,7 @@ static int joypad_adc_read(struct bt_adc *adc)
+ 	int value;
+ 
+ 	if (iio_read_channel_processed(adc->channel, &value))
+-		return 0;
++		return INT_MIN;
+ 
+ 	value *= adc->scale;
+ 
+@@ -334,8 +335,8 @@ static ssize_t joypad_store_adc_cal(struct device *dev,
+ 			struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 			adc->cal = joypad_adc_read(adc);
+-			if (!adc->cal) {
+-				dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++			if (adc->cal == INT_MIN) {
++				dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 					__func__, nbtn);
+ 				continue;
+ 			}
+@@ -421,8 +422,8 @@ static void joypad_adc_check(struct input_polled_dev *poll_dev)
+ 		struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 		value = joypad_adc_read(adc);
+-		if (!value) {
+-			dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++		if (value == INT_MIN) {
++			dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 				__func__, nbtn);
+ 			continue;
+ 		}
+@@ -483,8 +484,8 @@ static void joypad_open(struct input_polled_dev *poll_dev)
+ 		struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 		adc->old_value = joypad_adc_read(adc);
+-		if (!adc->old_value) {
+-			dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++		if (adc->old_value == INT_MIN) {
++			dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 				__func__, nbtn);
+ 			continue;
+ 		}
+diff --git a/drivers/input/joystick/odroidgo2-v11-joypad.c b/drivers/input/joystick/odroidgo2-v11-joypad.c
+index b5bd7cb..fa7d80a 100644
+--- a/drivers/input/joystick/odroidgo2-v11-joypad.c
++++ b/drivers/input/joystick/odroidgo2-v11-joypad.c
+@@ -24,6 +24,7 @@
+ /*----------------------------------------------------------------------------*/
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/limits.h>
+ #include <linux/slab.h>
+ #include <linux/input.h>
+ #include <linux/input-polldev.h>
+@@ -180,7 +181,7 @@ static int joypad_adc_read(struct bt_adc *adc)
+ 	int value;
+ 
+ 	if (iio_read_channel_processed(adc->channel, &value))
+-		return 0;
++		return INT_MIN;
+ 
+ 	value *= adc->scale;
+ 
+@@ -334,8 +335,8 @@ static ssize_t joypad_store_adc_cal(struct device *dev,
+ 			struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 			adc->cal = joypad_adc_read(adc);
+-			if (!adc->cal) {
+-				dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++			if (adc->cal == INT_MIN) {
++				dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 					__func__, nbtn);
+ 				continue;
+ 			}
+@@ -421,8 +422,8 @@ static void joypad_adc_check(struct input_polled_dev *poll_dev)
+ 		struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 		value = joypad_adc_read(adc);
+-		if (!value) {
+-			dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++		if (value == INT_MIN) {
++			dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 				__func__, nbtn);
+ 			continue;
+ 		}
+@@ -483,8 +484,8 @@ static void joypad_open(struct input_polled_dev *poll_dev)
+ 		struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 		adc->old_value = joypad_adc_read(adc);
+-		if (!adc->old_value) {
+-			dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++		if (adc->old_value == INT_MIN) {
++			dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 				__func__, nbtn);
+ 			continue;
+ 		}
+diff --git a/drivers/input/joystick/odroidgo3-joypad.c b/drivers/input/joystick/odroidgo3-joypad.c
+index 7186d90..f473c54 100644
+--- a/drivers/input/joystick/odroidgo3-joypad.c
++++ b/drivers/input/joystick/odroidgo3-joypad.c
+@@ -24,6 +24,7 @@
+ /*----------------------------------------------------------------------------*/
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/limits.h>
+ #include <linux/slab.h>
+ #include <linux/input.h>
+ #include <linux/input-polldev.h>
+@@ -240,10 +241,10 @@ static int joypad_adc_read(struct analog_mux *amux, struct bt_adc *adc)
+ 	int value;
+ 
+ 	if (joypad_amux_select(amux, adc->amux_ch))
+-		return 0;
++		return INT_MIN;
+ 
+ 	if (iio_read_channel_processed(amux->iio_ch, &value))
+-		return 0;
++		return INT_MIN;
+ 
+ 	value *= adc->scale;
+ 
+@@ -397,8 +398,8 @@ static ssize_t joypad_store_adc_cal(struct device *dev,
+ 			struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 			adc->value = joypad_adc_read(joypad->amux, adc);
+-			if (!adc->value) {
+-				dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++			if (adc->value == INT_MIN) {
++				dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 					__func__, nbtn);
+ 				continue;
+ 			}
+@@ -552,8 +553,8 @@ static void joypad_adc_check(struct input_polled_dev *poll_dev)
+ 		struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 		adc->value = joypad_adc_read(joypad->amux, adc);
+-		if (!adc->value) {
+-			dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++		if (adc->value == INT_MIN) {
++			dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 				__func__, nbtn);
+ 			continue;
+ 		}
+@@ -612,8 +613,8 @@ static void joypad_open(struct input_polled_dev *poll_dev)
+ 		struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 		adc->value = joypad_adc_read(joypad->amux, adc);
+-		if (!adc->value) {
+-			dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++		if (adc->value == INT_MIN) {
++			dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 				__func__, nbtn);
+ 			continue;
+ 		}
+diff --git a/drivers/input/joystick/rgb20s-joypad.c b/drivers/input/joystick/rgb20s-joypad.c
+index 7b4b340..30b1c6d 100644
+--- a/drivers/input/joystick/rgb20s-joypad.c
++++ b/drivers/input/joystick/rgb20s-joypad.c
+@@ -24,6 +24,7 @@
+ /*----------------------------------------------------------------------------*/
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/limits.h>
+ #include <linux/slab.h>
+ #include <linux/input.h>
+ #include <linux/input-polldev.h>
+@@ -280,10 +281,10 @@ static int joypad_adc_read(struct analog_mux *amux, struct bt_adc *adc)
+ 	int value;
+ 
+ 	if (joypad_amux_select(amux, adc->amux_ch))
+-		return 0;
++		return INT_MIN;
+ 
+ 	if (iio_read_channel_processed(amux->iio_ch, &value))
+-		return 0;
++		return INT_MIN;
+ 
+ 	value *= adc->scale;
+ 
+@@ -437,8 +438,8 @@ static ssize_t joypad_store_adc_cal(struct device *dev,
+ 			struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 			adc->value = joypad_adc_read(joypad->amux, adc);
+-			if (!adc->value) {
+-				dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++			if (adc->value == INT_MIN) {
++				dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 					__func__, nbtn);
+ 				continue;
+ 			}
+@@ -710,8 +711,8 @@ static void joypad_adc_check(struct input_polled_dev *poll_dev)
+ 		struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 		adc->value = joypad_adc_read(joypad->amux, adc);
+-		if (!adc->value) {
+-			dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++		if (adc->value == INT_MIN) {
++			dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 				__func__, nbtn);
+ 			continue;
+ 		}
+@@ -769,8 +770,8 @@ static void joypad_open(struct input_polled_dev *poll_dev)
+ 		struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 		adc->value = joypad_adc_read(joypad->amux, adc);
+-		if (!adc->value) {
+-			dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++		if (adc->value == INT_MIN) {
++			dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 				__func__, nbtn);
+ 			continue;
+ 		}
+diff --git a/drivers/input/joystick/xu10-joypad.c b/drivers/input/joystick/xu10-joypad.c
+index f7832a8..474c444 100644
+--- a/drivers/input/joystick/xu10-joypad.c
++++ b/drivers/input/joystick/xu10-joypad.c
+@@ -24,6 +24,7 @@
+ /*----------------------------------------------------------------------------*/
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/limits.h>
+ #include <linux/slab.h>
+ #include <linux/input.h>
+ #include <linux/input-polldev.h>
+@@ -219,7 +220,7 @@ static int joypad_adc_read(struct analog_mux *amux, struct bt_adc *adc)
+ 	int res;
+ 
+ 	if (joypad_amux_select(amux, adc->amux_ch))
+-		return 0;
++		return INT_MIN;
+ 
+ 	switch(adc->amux_ch) {
+ 		case 0:
+@@ -234,7 +235,7 @@ static int joypad_adc_read(struct analog_mux *amux, struct bt_adc *adc)
+ 	}
+ 
+ 	if (res)
+-		return 0;
++		return INT_MIN;
+ 
+ 	value *= adc->scale;
+ 
+@@ -388,8 +389,8 @@ static ssize_t joypad_store_adc_cal(struct device *dev,
+ 			struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 			adc->value = joypad_adc_read(joypad->amux, adc);
+-			if (!adc->value) {
+-				dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++			if (adc->value == INT_MIN) {
++				dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 					__func__, nbtn);
+ 				continue;
+ 			}
+@@ -556,8 +557,8 @@ static void joypad_adc_check(struct input_polled_dev *poll_dev)
+ 		struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 		adc->value = joypad_adc_read(joypad->amux, adc);
+-		if (!adc->value) {
+-			dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++		if (adc->value == INT_MIN) {
++			dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 				__func__, nbtn);
+ 			continue;
+ 		}
+@@ -615,8 +616,8 @@ static void joypad_open(struct input_polled_dev *poll_dev)
+ 		struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+ 		adc->value = joypad_adc_read(joypad->amux, adc);
+-		if (!adc->value) {
+-			dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++		if (adc->value == INT_MIN) {
++			dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 				__func__, nbtn);
+ 			continue;
+ 		}
