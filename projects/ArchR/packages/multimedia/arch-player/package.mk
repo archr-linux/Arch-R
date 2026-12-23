@@ -58,6 +58,10 @@ makeinstall_target() {
   # (archr-player --thumb), found on the PATH (/usr/bin).
   install -Dm755 "${rel}/archr-player" "${INSTALL}/usr/bin/archr-player"
   install -Dm755 "${PKG_DIR}/scripts/start_archplayer.sh" "${INSTALL}/usr/bin/start_archplayer.sh"
+  # Arquivos alone (the launcher's system app, archr-player --arquivos).
+  install -Dm755 "${PKG_DIR}/scripts/start_archfiles.sh" "${INSTALL}/usr/bin/start_archfiles.sh"
+  # run_request (Arquivos' "executar"), sourced by both start scripts.
+  install -Dm644 "${PKG_DIR}/scripts/run-request.sh" "${INSTALL}/usr/lib/archr/run-request.sh"
   install -Dm644 "${PKG_BUILD}/session/archr-playerd.service" \
     "${INSTALL}/usr/lib/systemd/system/archr-playerd.service"
   # Enabled here, not in post_install (that runs only for the image): the
