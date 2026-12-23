@@ -204,7 +204,7 @@ show_status() {
     
     # MGLRU
     if [ -f /sys/kernel/mm/lru_gen/enabled ]; then
-        printf "  MGLRU:          Enabled [0x%s]\n" "$(cat /sys/kernel/mm/lru_gen/enabled)"
+        printf "  MGLRU:          Enabled [%s]\n" "$(cat /sys/kernel/mm/lru_gen/enabled)"
     else
         printf "  MGLRU:          Absent\n"
     fi

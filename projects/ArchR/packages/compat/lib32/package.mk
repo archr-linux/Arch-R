@@ -24,6 +24,8 @@ makeinstall_target() {
   mkdir -p ${INSTALL}/usr/lib32
   rsync -al ${LIBROOT}/usr/lib/* ${INSTALL}/usr/lib32 >/dev/null 2>&1
   rsync -al ${LIBROOT}/usr/lib32/* ${INSTALL}/usr/lib32 >/dev/null 2>&1
+  # A libtool leftover of the arm gcc install (libasan.so.8.0.0T, #117).
+  rm -f ${INSTALL}/usr/lib32/*.so.*T
   mkdir -p ${INSTALL}/usr/lib
   ln -s /usr/lib32/${LDSO} ${INSTALL}/usr/lib/${LDSO}
 
