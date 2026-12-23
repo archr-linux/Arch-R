@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# archr-default-target: points default.target at archr.target again.
+# systemd's package owns default.target (-> graphical.target) and only the
+# image build points it at archr.target, so an update that carried systemd
+# booted the console with no UI (the autostart that starts sway and the
+# launcher hangs off archr.target). Run by the pacman hook
+# 49-archr-default-target.hook after any transaction that writes the link.
+# ARCHR_ROOT replaces / (tests).
+
+d="${ARCHR_ROOT:-}/usr/lib/systemd/system"
+# Never leave a link to a target that is not there.
+[ -e "${d}/archr.target" ] || exit 0
+[ "$(readlink "${d}/default.target" 2>/dev/null)" = archr.target ] && exit 0
+ln -sfn archr.target "${d}/default.target"
