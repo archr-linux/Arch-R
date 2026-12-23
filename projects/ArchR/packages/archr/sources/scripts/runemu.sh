@@ -1056,6 +1056,38 @@ function azahar_driver_notice() {
 
 # Enumeration alone cannot guarantee that the frontend can create its
 # Vulkan context. If startup fails on PanVK, suggest the tested driver.
+# A versioned MAME core takes only its own MAME romset: a set from another
+# version gave a black screen and back to the menu, with no word (report of
+# 23/12: shinobi.zip and shdancer.zip from MAME 0.189 on MAME 2003-Plus).
+# After a failed run, this run's part of the log says why; the toast names
+# the set version the core takes and where to pick another core.
+function mame_romset_version() {
+  case "$1" in
+    mame2003_plus) echo "MAME 2003-Plus|0.78" ;;
+    mame2010) echo "MAME 2010|0.139" ;;
+    mame2015) echo "MAME 2015|0.160" ;;
+  esac
+}
+function mame_romset_check() { # EXIT_STATUS
+  local v core set game
+  [ "$1" != 0 ] || return 0
+  v=$(mame_romset_version "${CORE}")
+  [ -n "${v}" ] || return 0
+  tail -c "+$((${RUN_OFFSET:-0} + 1))" "${OUTPUT_LOG}" 2>/dev/null |
+    grep -q -e "Required files are missing" -e "Game driver not found" || return 0
+  core=${v%|*} set=${v#*|}
+  game=${ROMNAME##*/}
+  game=${game%.*}
+  case "$(get_setting system.language)" in
+    pt*) archr-toast error errors "${game}: ROM de outra versão do MAME" "O ${core} usa ROMs da versão ${set}. Nas opções do jogo, troque o núcleo para FBNeo ou MAME." ;;
+    es*) archr-toast error errors "${game}: ROM de otra versión de MAME" "${core} usa ROMs de la versión ${set}. En las opciones del juego, cambia el núcleo a FBNeo o MAME." ;;
+    ru*) archr-toast error errors "${game}: ROM другой версии MAME" "${core} работает с ROM версии ${set}. В настройках игры выберите ядро FBNeo или MAME." ;;
+    de*) archr-toast error errors "${game}: ROM einer anderen MAME-Version" "${core} nutzt ROMs der Version ${set}. In den Spieloptionen den Kern auf FBNeo oder MAME stellen." ;;
+    zh*) archr-toast error errors "${game}：ROM 来自其他 MAME 版本" "${core} 使用 ${set} 版本的 ROM。请在游戏选项中把核心改为 FBNeo 或 MAME。" ;;
+    *) archr-toast error errors "${game}: ROM from another MAME version" "${core} takes ROMs from version ${set}. In the game's options, switch the core to FBNeo or MAME." ;;
+  esac
+}
+
 function azahar_check_exit() { # EXIT_STATUS ELAPSED_SECONDS
   if [ "${CORE}" = azahar ] && [ "$1" != 0 ] && [ "$2" -lt 30 ] &&
      [ -d "${AZAHAR_PANFROST:-/sys/module/panfrost}" ]; then
@@ -1526,6 +1558,7 @@ if gpsp_retry "$ret_error" "${EMU_SECONDS:-15}"; then
   RETRY_MGBA=1
 fi
 azahar_check_exit "${ret_error}" "$((SECONDS - RUN_START))"
+mame_romset_check "${ret_error}"
 rm -f "${EXIT_SHORTCUT}"
 [ -n "${NPU_SPEC}" ] && npu-upscale down
 # After the pause (a game that ends at once), and in the background: Wi-Fi
