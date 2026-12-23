@@ -17,7 +17,7 @@ PKG_DEPENDS_TARGET="toolchain SDL2 SDL2_image SDL2_ttf mpv pulseaudio p7zip carg
 # libmpv (mpv built with -Dlibmpv=true), and archr-levels / archr-osd from
 # the base system and the launcher; 7z (p7zip) for the file manager's archives.
 PKG_PACMAN_DEPENDS="mpv p7zip"
-PKG_LONGDESC="Archer Player: music, video, radio and IPTV player (app and playback daemon)"
+PKG_LONGDESC="Archer Player: music, video, radio and IPTV player (app and playback daemon), and Arquivos"
 PKG_TOOLCHAIN="manual"
 
 # Same source mechanism as archr-launcher: a local checkout instead of the
