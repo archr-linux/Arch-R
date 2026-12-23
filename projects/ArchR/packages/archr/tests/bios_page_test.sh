@@ -57,6 +57,27 @@ check "present first, md5 shown" \
   "$(json | python3 -c "import json,sys; f=json.load(sys.stdin)['systems'][0]['files'][0]; print(f['file'], f['state'], f['md5'])")" \
   "scph1001.bin bad dc2b9bf8da62ec93e868cfd29f0d067d"
 
+# neogeo.zip is a romset: any MAME/FBNeo build of it works, so its state
+# comes from the files inside, not from one md5 of the whole zip.
+N="${TMP}/ng"
+mkdir -p "${N}/usr/share/archr" "${N}/storage/roms/bios" "${N}/storage/roms/neogeo"
+cat >"${N}/usr/share/archr/systems.cfg" <<'XML'
+<systemList>
+  <system><name>neogeo</name><fullname>Neo Geo</fullname><path>/storage/roms/neogeo</path></system>
+</systemList>
+XML
+touch "${N}/storage/roms/neogeo/mslug.zip"
+ngzip() { (cd "${TMP}" && rm -f ng.zip && for f in "$@"; do echo x >"${f}"; done && python3 -c "import sys,zipfile; z=zipfile.ZipFile('ng.zip','w'); [z.write(f) for f in sys.argv[1:]]" "$@" && mv ng.zip "${N}/storage/roms/bios/neogeo.zip"); }
+ngstate() { ARCHR_SYSTEMS_ROOT="${N}" python3 "${SYSTEMS}" --json | python3 -c "import json,sys; s=json.load(sys.stdin)['systems'][0]; print(s['verdict'], s['files'][0]['state'])"; }
+ngzip 000-lo.lo sfix.sfix sm1.sm1 sp-s2.sp1 uni-bios_4_0.rom
+check "neogeo.zip of another build (MAME 0.189 with UniBIOS 4)" "$(ngstate)" "ok ok"
+ngzip 000-lo.lo sm1.sm1 sp-s2.sp1
+check "neogeo.zip without sfix.sfix" "$(ngstate)" "bad bad"
+ngzip 000-lo.lo sfix.sfix sm1.sm1
+check "neogeo.zip without any system BIOS" "$(ngstate)" "bad bad"
+echo "not a zip" >"${N}/storage/roms/bios/neogeo.zip"
+check "neogeo.zip that is not a zip" "$(ngstate)" "bad bad"
+
 # The free BIOS: the package is installed through pacman when missing.
 SRC="${R}/usr/share/archr/bios-livres"
 {

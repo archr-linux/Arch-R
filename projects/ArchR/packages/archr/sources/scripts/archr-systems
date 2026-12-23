@@ -1013,9 +1013,33 @@ def hasGames(path):
         return False
     return any(not n.startswith(".") and n not in MEDIA_DIRS for n in names)
 
+# Romset zips: every MAME/FBNeo build packs them differently, so one md5 of
+# the whole zip turned a working set into "bad" (MAME 0.189 with UniBIOS 4,
+# report of 23/12). They count as ok when they hold what the core loads: all
+# of "all" and at least one system BIOS from "any" (names, case ignored).
+ZIP_SETS = {
+    "neogeo.zip": {
+        "all": ["000-lo.lo", "sfix.sfix", "sm1.sm1"],
+        "any": lambda n: n.endswith(".sp1") or n.startswith("uni-bios") or n in ("vs-bios.rom", "asia-s3.rom"),
+    },
+}
+
+def zipSetState(path, rule):
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = {n.rsplit("/", 1)[-1].casefold() for n in archive.namelist()}
+    except Exception:
+        return "bad"
+    if all(n in names for n in rule["all"]) and any(rule["any"](n) for n in names):
+        return "ok"
+    return "bad"
+
 def fileState(path, md5):
     if not isfile(path):
         return "missing", None
+    rule = ZIP_SETS.get(os.path.basename(path).casefold())
+    if rule:
+        return zipSetState(path, rule), None
     found = md5sum(path)
     if FREE_MD5.get(found):
         return "free", found
