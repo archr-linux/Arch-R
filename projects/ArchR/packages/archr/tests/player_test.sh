@@ -25,6 +25,7 @@ echo 'set_kill() { :; }; systemctl() { :; }' >"$tmp/profile"
 printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$@"' > "$tmp/app"
 chmod +x "$tmp/app"
 export ARCHR_PROFILE=$tmp/profile ARCHR_PLAYER_BIN=$tmp/app XDG_RUNTIME_DIR=$tmp
+export ARCHR_RUN_REQUEST_LIB=multimedia/arch-player/scripts/run-request.sh
 for file in "My music.flac" "My video.mp4"; do
     touch "$tmp/$file"
     diff -u <(printf '%s\n' --open "$tmp/$file") <(bash "$wrapper" "$tmp/$file")
