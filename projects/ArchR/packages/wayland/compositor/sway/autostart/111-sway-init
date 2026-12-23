@@ -31,7 +31,10 @@ else
     # Only unmask when a desktop session left it masked. An unconditional
     # unmask reloads systemd on every boot: 1.2s idle, ~4s under the
     # parallel autostart load, and the UI waits for this script.
-    if [ -L /etc/systemd/system/archr-launcher-session.service ]; then
+    # systemctl mask writes to the first unit path, /storage/.config/system.d
+    # here (#119); /etc/systemd/system is checked too for older images.
+    if [ -L /storage/.config/system.d/archr-launcher-session.service ] ||
+       [ -L /etc/systemd/system/archr-launcher-session.service ]; then
         systemctl unmask archr-launcher-session.service
     fi
 fi
