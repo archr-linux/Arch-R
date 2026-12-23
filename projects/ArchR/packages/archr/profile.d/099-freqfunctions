@@ -58,6 +58,16 @@ set_cpu_gov() {
       fi
     fi
   done
+  # ondemand's default 6.67 ms sampling switched the CPU 60 times a second
+  # on an idle menu, each switch an RK817 I2C transfer for vdd_arm: about
+  # 1100 I2C interrupts a second (#113). 20 ms: 7 switches, 154 interrupts
+  # (measured on an R36S). Games run on performance, not touched by this.
+  if [ "$1" = ondemand ] && [ -w /sys/devices/system/cpu/cpufreq/ondemand/sampling_rate ]; then
+    local rate
+    rate=$(cat /sys/devices/system/cpu/cpufreq/ondemand/sampling_rate 2>/dev/null)
+    [[ "${rate}" =~ ^[0-9]+$ ]] && [ "${rate}" -lt 20000 ] &&
+      echo 20000 >/sys/devices/system/cpu/cpufreq/ondemand/sampling_rate 2>/dev/null
+  fi
   [ ${applied} = 1 ] && [ ${failed} = 0 ]
 }
 
@@ -330,8 +340,10 @@ gpu_performance_level() {
       set_gpu_gov ondemand
       ;;
     performance)
+      # The devfreq performance governor already runs at max_freq. Raising
+      # min_freq too left it there after the game: auto cannot lower it,
+      # and lowering it at game exit is what rebooted V22 boards (#114).
       set_gpu_gov performance
-      set_gpu_min_freq highest
       ;;
     *)
       set_gpu_gov ${1}
