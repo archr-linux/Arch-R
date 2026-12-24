@@ -31,6 +31,7 @@ FAKE_SUSPEND_FLAG="${TMP}/suspended.flag"
 HOTKEYS_PAUSED_FLAG="${TMP}/paused.flag"
 IDLE_UNIT=1
 REPORT_HOLD=1
+POWEROFF_HOLD=1
 RUNEMU="${TMP}/runemu.sh"
 PATH="${TMP}/bin:\${PATH}"
 PROFILE
@@ -202,6 +203,30 @@ check "another pad gone does not cancel the chord" "$(report 3)" "--osd"
 check "the report's unit is capped" \
   "$(grep -o 'RuntimeMaxSec=120 -p MemoryMax=128M -p CPUQuota=50%' "${TMP}/units" | sort -u)" \
   "RuntimeMaxSec=120 -p MemoryMax=128M -p CPUQuota=50%"
+
+# FN + Power held POWEROFF_HOLD (here 1 s): the clean power off, in its own
+# unit, and that press does not suspend. FN may be on the pad, Power on the
+# keys device. Either let go earlier: nothing, and no suspend either.
+off() { run "$@" | tr ' ' '\n' | grep -x -e /usr/bin/archr-safe-poweroff -e power | tr '\n' ' ' | sed 's/ $//'; }
+POWER_UP="${POWER%1}0"
+events "0.3 ${POWER}" "1.3 ${POWER_UP}"
+events2 "0.1 $(key BTN_MODE 1)" "1.8 $(key BTN_MODE 0)"
+check "FN + Power held: the clean power off" "$(off 3)" "/usr/bin/archr-safe-poweroff"
+events "0.3 ${POWER}" "0.4 ${POWER_UP}"
+events2 "0.1 $(key BTN_MODE 1)" "1.8 $(key BTN_MODE 0)"
+check "Power let go before the hold: nothing" "$(off 3)" ""
+events "0.3 ${POWER}" "1.6 ${POWER_UP}"
+events2 "0.1 $(key BTN_MODE 1)" "0.5 $(key BTN_MODE 0)"
+check "FN let go before the hold: nothing" "$(off 3)" ""
+events "0.3 $(key BTN_MODE 1)" "0.1 ${POWER}" "1.3 ${POWER_UP}" "0.1 $(key BTN_MODE 0)"
+check "FN and Power on the same device" "$(off 3)" "/usr/bin/archr-safe-poweroff"
+events "0.3 ${POWER}" "1.3 ${POWER_UP}"
+events2 "0.1 $(key BTN_MODE 1)" "1.8 $(key BTN_MODE 0)"
+check "the power off can be turned off: the press suspends" "$(off 3 "hotkey.poweroff.enabled=0")" "power"
+events "0.3 $(key BTN_MODE 1)" "0.1 $(key BTN_MODE 0)" "0.3 ${POWER}" "1.3 ${POWER_UP}"
+check "FN let go before Power: the press suspends" "$(off 3)" "power"
+events "0.3 $(key BTN_MODE 1)" "0.1 ${POWER}" "0.1 ${POWER_UP}" "0.1 $(key BTN_MODE 0)"
+check "FN + Power is never a switcher tap" "$(switcher 2)" ""
 
 # The launcher's controller tester pauses the shortcuts while it lives;
 # a flag left by a launcher that died pauses nothing; power still works.

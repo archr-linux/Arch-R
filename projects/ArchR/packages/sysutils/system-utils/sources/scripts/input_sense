@@ -55,6 +55,16 @@ set -o pipefail
 #                                       hotkeys all hold Select, and FN is
 #                                       in no pad mapping
 #
+#   hotkey.poweroff.enabled=1           FN (BTN_MODE, on any pad) held, then
+#                                       Power held with it 3 s: a clean
+#                                       power off (archr-safe-poweroff:
+#                                       the game saved and closed, the
+#                                       card synced and unmounted), from
+#                                       the menu or a game that hangs.
+#                                       That press does not suspend; let
+#                                       either go earlier and nothing
+#                                       happens
+#
 #   idle.timeout=0                      minutes without any key event, then
 #   idle.timeout.game=0                 the power button's fake suspend; the
 #                                       second applies while a game runs.
@@ -251,6 +261,14 @@ REPORT_DEV=""
 LINE_DEV=""
 : "${REPORT_HOLD:=3}"
 
+# FN + Power: the timer that powers off once both are held POWEROFF_HOLD
+# seconds. FN may be on another device than the power key (the pad and
+# the rk817 pwrkey), so it counts held on any of them.
+HOTKEY_POWEROFF_ENABLED=$(hotkey_enabled hotkey.poweroff)
+POWEROFF_TIMER=""
+: "${POWEROFF_HOLD:=3}"
+: "${SAFE_POWEROFF:=/usr/bin/archr-safe-poweroff}"
+
 FUNCTION_HOTKEY_DPAD_UP_EVENT=$(press_event "${HOTKEY_VOLUME_UP}")
 FUNCTION_HOTKEY_DPAD_DOWN_EVENT=$(press_event "${HOTKEY_VOLUME_DOWN}")
 FUNCTION_HOTKEY_DPAD_RIGHT_EVENT=$(press_event "${HOTKEY_BRIGHTNESS_UP}")
@@ -429,6 +447,33 @@ report_key() {
     ) &
     REPORT_TIMER=$!
   fi
+}
+
+### FN + Power held: the clean power off, in its own unit (it outlives
+### this service, which the power off stops). Once it fires, nothing more
+### until both are let go.
+fn_held() {
+  local KEY
+  for KEY in "${!REPORT_DOWN[@]}"; do
+    [ "${KEY##* }" = BTN_MODE ] && return 0
+  done
+  return 1
+}
+poweroff_stop() {
+  [ -n "${POWEROFF_TIMER}" ] || return 0
+  kill "${POWEROFF_TIMER}" 2>/dev/null
+  wait "${POWEROFF_TIMER}" 2>/dev/null
+  POWEROFF_TIMER=""
+}
+poweroff_start() {
+  [ -z "${POWEROFF_TIMER}" ] || return 0
+  (
+    sleep "${POWEROFF_HOLD}"
+    ${DEBUG} && log "$0" "FN + Power: clean power off"
+    exec systemd-run --no-block --collect --quiet --unit=archr-safe-poweroff \
+      "${SAFE_POWEROFF}" >/dev/null 2>&1
+  ) &
+  POWEROFF_TIMER=$!
 }
 
 ### Simple functions to execute button actions, including global kill.
@@ -729,6 +774,10 @@ watch_inputs | grep --line-buffered "EV_KEY\|EV_SW\|error reading" | while next_
     case ${line} in
       (*"(BTN_MODE), value "[01]|*"(BTN_TL), value "[01]|*"(BTN_TR), value "[01]) report_key ;;
     esac
+    # FN let go cancels the power off that FN + Power started.
+    case ${line} in
+      (*"(BTN_MODE), value 0") fn_held || poweroff_stop ;;
+    esac
     case ${line} in
       (${FUNCTION_HOTKEY_SWITCHER_EVENT})
         if [[ "${line}" =~ ${PRESS} ]]; then
@@ -815,7 +864,14 @@ watch_inputs | grep --line-buffered "EV_KEY\|EV_SW\|error reading" | while next_
       ;;
       (${FUNCTION_POWER_PRESSED_EVENT})
         ${DEBUG} && log $0 "${FUNCTION_POWER_PRESSED_EVENT}: Pressed"
-        ${FAKE_SUSPEND} power &
+        if ${HOTKEY_POWEROFF_ENABLED} && fn_held; then
+          poweroff_start
+        else
+          ${FAKE_SUSPEND} power &
+        fi
+      ;;
+      (${FUNCTION_POWER_RELEASED_EVENT})
+        poweroff_stop
       ;;
       (${FUNCTION_LID_CLOSE_EVENT})
         ${DEBUG} && log $0 "${FUNCTION_LID_CLOSE_EVENT}: Close"
