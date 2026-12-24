@@ -1,0 +1,54 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# The clean power off of FN + Power held 3 s (input_sense starts it in its
+# own unit, archr-safe-poweroff): from the menu, or from a game that no
+# longer answers. A running game is saved where its emulator can and always
+# closed (archr-game-save-exit suspend, bounded), then systemd powers off:
+# the launcher saves its data as it stops, and the card is synced and
+# unmounted. Holding the power button alone, instead, cuts the power in the
+# PMIC with nothing written.
+#
+# While archr-update installs (it holds /run/archr-update.lock) the power
+# off waits for it: cutting pacman short is what leaves a broken system.
+#
+# ARCHR_SAFE_POWEROFF_TEST=1 (tests): print the steps instead of running them.
+
+: "${UPDATE_LOCK:=/run/archr-update.lock}"
+: "${SAVE_EXIT:=/usr/bin/archr-game-save-exit}"
+: "${RUNEMU:=/usr/bin/runemu.sh}"
+: "${UPDATE_WAIT:=600}"
+
+run() {
+  if [ "${ARCHR_SAFE_POWEROFF_TEST:-}" = 1 ]; then
+    echo "$*"
+  else
+    "$@"
+  fi
+}
+
+update_running() {
+  [ -e "${UPDATE_LOCK}" ] && ! flock -n "${UPDATE_LOCK}" true 2>/dev/null
+}
+
+echo "archr-safe-poweroff: FN + Power held, powering off"
+
+# An update in progress finishes first (at most UPDATE_WAIT seconds).
+waited=0
+while update_running && [ "${waited}" -lt "${UPDATE_WAIT}" ]; do
+  [ "${waited}" = 0 ] && echo "archr-safe-poweroff: an update is installing, waiting for it"
+  sleep 1
+  waited=$((waited + 1))
+done
+if update_running; then
+  echo "archr-safe-poweroff: the update is still installing, not powering off"
+  exit 1
+fi
+
+if pgrep -f "${RUNEMU}" >/dev/null 2>&1; then
+  run "${SAVE_EXIT}" suspend || :
+fi
+
+run sync
+run systemctl poweroff
