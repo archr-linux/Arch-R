@@ -1,0 +1,23 @@
+ZT9101: rate-limit the bad rx frame error
+
+A stream of malformed rx aggregates (seen on an R36S clone, 2026-12-24)
+printed this error once per frame from the rx tasklet, in softirq on
+CPU0, until the soft lockup watchdog panicked the kernel after 45 s
+("soft lockup - CPU#0 stuck for 45s! [irq/26-dwc2_hso]", pc in
+vprintk_store). The frame is still dropped as before; the message now
+goes through net_ratelimit().
+
+--- a/ZT9101_android_V1.2.1800.20241115/os/linux/hif/hif_queue.c	2026-12-24 10:11:58.758840835 -0300
++++ b/ZT9101_android_V1.2.1800.20241115/os/linux/hif/hif_queue.c	2026-12-24 10:11:58.772855436 -0300
+@@ -527,8 +527,9 @@
+                   &notice);
+         if (valid != zt_true)
+         {
+-            LOG_E("zt_rx_get_pkt_len_and_check_valid error! agg index:%d, tot_len:%d, remain_len:%d, pkt_len: %d",
+-                  usb_agg_index, skb->len, remain_len, pkt_len);
++            if (net_ratelimit())
++                LOG_E("zt_rx_get_pkt_len_and_check_valid error! agg index:%d, tot_len:%d, remain_len:%d, pkt_len: %d",
++                      usb_agg_index, skb->len, remain_len, pkt_len);
+             //  {
+             //     zt_s32 i;
+             //     for(i = 0; i < skb->len;)

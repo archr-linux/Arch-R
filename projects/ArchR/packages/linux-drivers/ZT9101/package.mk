@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 PKG_NAME="ZT9101"
-PKG_REV="1"
+PKG_REV="2"
 PKG_VERSION="ffcda8d3aa5680038c8c9840784a6db8da9fc2ba"
 PKG_SHA256="caae1055a57b3a075d1d01c43f3cb84ede5cba884ac2f9e12e19687ac102f298"
 # The driver declares GPL. nic/utility/zt_pt.h restricts use to ZTop chips
