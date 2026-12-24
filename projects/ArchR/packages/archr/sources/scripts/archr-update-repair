@@ -107,8 +107,14 @@ done <"${PENDING}"
 if [ "${#files[@]}" -gt 0 ]; then
     # -dd: the record is the transaction pacman had already resolved; a
     # package left for the next update must not stop the rest.
+    # The stock processor ceiling while pacman installs (see
+    # archr-install-cpu-cap): a weak chip that reset during the update
+    # would reset again here, boot after boot.
+    : "${INSTALL_CPU_CAP:=/usr/bin/archr-install-cpu-cap}"
+    [ -x "${INSTALL_CPU_CAP}" ] && "${INSTALL_CPU_CAP}" on
     out="$(LC_ALL=C pacman -U --noconfirm --noprogressbar --color never --overwrite '*' -dd "${files[@]}" 2>&1)"
     rc=$?
+    [ -x "${INSTALL_CPU_CAP}" ] && "${INSTALL_CPU_CAP}" off
     printf '%s\n' "${out}" >>"${UPDATE_LOG}" 2>/dev/null
     sync
     if [ "${rc}" -ne 0 ]; then

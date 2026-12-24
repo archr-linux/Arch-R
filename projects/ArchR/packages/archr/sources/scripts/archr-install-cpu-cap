@@ -1,0 +1,59 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# archr-install-cpu-cap on|off: the processor ceiling while pacman installs
+# (archr-update, archr-update-repair).
+#
+# A weak RK3326 chip runs games at 1416 MHz but can fall over under the
+# install's long, all-core load (unpacking and writing hundreds of MB): the
+# SoC resets mid-install (an R36S clone, 2026-12-24, at 70 C, a lib32 of
+# 232 MB) and leaves packages half written, which the repair at the next
+# boot then has to install under the same load. The stock DTBs of these
+# consoles stop at 1296 MHz, so the install runs no faster than that.
+#
+#   on   every policy above CAP_KHZ goes down to the highest of its own
+#        frequencies at or below it; the ceilings it had are kept in STATE
+#   off  puts the kept ceilings back and removes STATE
+#
+# Best effort: a missing cpufreq or a failed write never fails the caller.
+# CPUFREQ, STATE and CAP_KHZ are for the host test.
+
+: "${CPUFREQ:=/sys/devices/system/cpu/cpufreq}"
+: "${STATE:=/run/archr-install-cpu-cap}"
+: "${CAP_KHZ:=1296000}"
+
+on() {
+    local policy max target
+    [ -e "${STATE}" ] && return 0
+    : >"${STATE}" 2>/dev/null || return 0
+    for policy in "${CPUFREQ}"/policy[0-9]*; do
+        [ -w "${policy}/scaling_max_freq" ] || continue
+        max=$(cat "${policy}/scaling_max_freq" 2>/dev/null)
+        [[ "${max}" =~ ^[0-9]+$ ]] || continue
+        [ "${max}" -gt "${CAP_KHZ}" ] || continue
+        target=$(tr ' ' '\n' <"${policy}/scaling_available_frequencies" 2>/dev/null |
+            grep -E '^[0-9]+$' | awk -v cap="${CAP_KHZ}" '$1 <= cap' | sort -n | tail -n 1)
+        [ -n "${target}" ] || continue
+        echo "${policy##*/} ${max}" >>"${STATE}"
+        echo "${target}" >"${policy}/scaling_max_freq" 2>/dev/null || :
+    done
+    return 0
+}
+
+off() {
+    local name max
+    [ -f "${STATE}" ] || return 0
+    while read -r name max; do
+        [ -n "${name}" ] && [[ "${max}" =~ ^[0-9]+$ ]] || continue
+        echo "${max}" >"${CPUFREQ}/${name}/scaling_max_freq" 2>/dev/null || :
+    done <"${STATE}"
+    rm -f "${STATE}"
+    return 0
+}
+
+case "${1:-}" in
+    on) on ;;
+    off) off ;;
+    *) echo "usage: ${0##*/} on|off" >&2; exit 2 ;;
+esac

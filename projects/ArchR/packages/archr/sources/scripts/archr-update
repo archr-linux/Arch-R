@@ -870,6 +870,10 @@ run_install() {
     # Whether this transaction (the kernel's may have run before) changed
     # anything: pacman's file conflicts stop it before it does.
     TX_CHANGED=false
+    # A weak chip falls over under the install's load at full speed: the
+    # stock ceiling (1296 MHz) while pacman runs, the user's after it.
+    : "${INSTALL_CPU_CAP:=/usr/bin/archr-install-cpu-cap}"
+    [ -x "${INSTALL_CPU_CAP}" ] && "${INSTALL_CPU_CAP}" on
     (trap '' TERM HUP INT; LC_ALL=C exec pacman "${INSTALL_ARGS[@]}" --noconfirm --noprogressbar --color never "${PACMAN_ARGS[@]}" "${OVERWRITE[@]}") \
         >"${WORK}/install" 2>&1 </dev/null &
     PID=$!
@@ -892,6 +896,7 @@ run_install() {
     rc=$?
     # What pacman wrote reaches the card before anything else happens.
     sync
+    [ -x "${INSTALL_CPU_CAP}" ] && "${INSTALL_CPU_CAP}" off
     [ -n "${holder}" ] && kill "${holder}" 2>/dev/null
     install_lines
     cat "${WORK}/install" >>"${UPDATE_LOG}" 2>/dev/null
@@ -1526,7 +1531,7 @@ if [ "${MODE}" != plain ]; then
     trap '' PIPE
     mkdir -p "${UPDATE_LOG%/*}" 2>/dev/null
     WORK="$(mktemp -d)" || exit 1
-    trap 'rm -rf "${WORK}"; if [ -n "${OFFLINE}" ] && [ -n "${OFFLINE_WORK}" ]; then rm -rf "${OFFLINE_WORK}"; fi; if [ -n "${FOLLOWED}" ]; then rm -f "${UPDATE_CANCEL}"; fi' EXIT
+    trap '/usr/bin/archr-install-cpu-cap off 2>/dev/null; rm -rf "${WORK}"; if [ -n "${OFFLINE}" ] && [ -n "${OFFLINE_WORK}" ]; then rm -rf "${OFFLINE_WORK}"; fi; if [ -n "${FOLLOWED}" ]; then rm -f "${UPDATE_CANCEL}"; fi' EXIT
     logf "archr-update ${ARGV} (channel ${BRANCH})"
     if [ "${MODE}" = json ]; then
         cmd_check_json
