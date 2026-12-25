@@ -79,9 +79,28 @@ system_disk() {
   disk_of "$(mounted_at "${STORAGE}")"
 }
 
-# The second card's ROM folder.
+# System folders (named as on SD1) with something in them, under $1.
+systems_in() {
+  local dir n=0
+  for dir in "${1}"/*/; do
+    dir=${dir%/}
+    [ -d "${MS_PATH}/${dir##*/}" ] || continue
+    [ -n "$(ls -A "${dir}" 2>/dev/null)" ] && n=$((n + 1))
+  done
+  echo "${n}"
+}
+
+# The second card's ROM folder: <card>/roms, or the card root (dArkOS
+# layout). A card can carry both, a roms/ left by another system next to
+# the systems at its root: the folder that holds more of them wins, roms/
+# on a tie (a 120 GB card with its games at the root was listed empty).
 card_roms() {
-  if [ -d "${EXTERNAL}/roms" ]; then echo "${EXTERNAL}/roms"; else echo "${EXTERNAL}"; fi
+  if [ -d "${EXTERNAL}/roms" ] &&
+    [ "$(systems_in "${EXTERNAL}/roms")" -ge "$(systems_in "${EXTERNAL}")" ]; then
+    echo "${EXTERNAL}/roms"
+  else
+    echo "${EXTERNAL}"
+  fi
 }
 
 publish() {
