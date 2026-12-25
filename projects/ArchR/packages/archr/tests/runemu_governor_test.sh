@@ -37,7 +37,7 @@ check "--governor= is parsed" 'grep -q "^    --governor=\*) GOVERNOR_OVERRIDE=\"
 check "before the catch-all" '[ "$(grep -n -- "--governor=\*)" <<<"${parse}" | cut -d: -f1)" -lt "$(grep -n -- "--\*|" <<<"${parse}" | cut -d: -f1)" ]'
 check "the override starts empty" 'grep -qx "GOVERNOR_OVERRIDE=\"\"" "${RUNEMU}"'
 check "the setting goes through pick_governor" \
-  'grep -A1 "^CPU_GOVERNOR=\$(get_setting \"cpugovernor\"" "${RUNEMU}" | grep -q pick_governor || grep -q "^CPU_GOVERNOR=\$(pick_governor \"\${GOVERNOR_OVERRIDE}\" \"\${CPU_GOVERNOR}\")" "${RUNEMU}"'
+  'grep -q "^CPU_GOVERNOR=\$(pick_governor \"\${GOVERNOR_OVERRIDE}\" \"\${CPU_GOVERNOR}\")" "${RUNEMU}"'
 
 # The parse loop itself, run on a launcher command line.
 run_parse() {
@@ -49,6 +49,27 @@ run_parse() {
 check "the launcher's line" '[ "$(run_parse /roms/n64/m.z64 -Pn64 --core=x --emulator=y --controllers=z --governor=performance)" = performance ]'
 check "no override without it" '[ -z "$(run_parse /roms/n64/m.z64 -Pn64 --core=x)" ]'
 check "a ROM path that looks like one is not" '[ -z "$(run_parse "/roms/n64/--governor=powersave.z64" -Pn64)" ]'
+
+# Issue #124: a game runs on performance; system.cpugovernor is the menu's
+# governor only. A system's or ROM's own cpugovernor still applies, and an
+# unknown value falls back to performance.
+TMPC=$(mktemp)
+eval "$(sed -n '/^function config_value() {/,/^}/p' "${PKG}/profile.d/001-functions")"
+block=$(sed -n '/^CPU_GOVERNOR=\$(config_value/,/^esac$/p' "${RUNEMU}")
+game_gov() {
+  printf '%s\n' "$@" >"${TMPC}"
+  J_CONF="${TMPC}" PLATFORM=snes ROMNAME="/roms/snes/Mario (U).sfc" bash -c "
+    $(declare -f config_value)
+    ${block}
+    echo \"\${CPU_GOVERNOR}\""
+}
+check "the menu's ondemand does not reach the game" '[ "$(game_gov system.cpugovernor=ondemand)" = performance ]'
+check "nothing set: performance" '[ "$(game_gov)" = performance ]'
+check "the system's own governor" '[ "$(game_gov system.cpugovernor=ondemand snes.cpugovernor=schedutil)" = schedutil ]'
+check "the ROM's own governor wins" '[ "$(game_gov snes.cpugovernor=schedutil "snes[\"Mario (U).sfc\"].cpugovernor=powersave")" = powersave ]'
+check "another ROM's governor does not apply" '[ "$(game_gov "snes[\"Zelda.sfc\"].cpugovernor=powersave")" = performance ]'
+check "an unknown value: performance" '[ "$(game_gov "snes.cpugovernor=reboot")" = performance ]'
+rm -f "${TMPC}"
 
 bash -n "${RUNEMU}" && echo "ok   runemu.sh parses" || { echo "FAIL runemu.sh syntax"; FAILED=1; }
 exit ${FAILED}
