@@ -1471,7 +1471,16 @@ then
 fi
 
 ### Set the governor mode for emulation
-CPU_GOVERNOR=$(get_setting "cpugovernor" "${PLATFORM}" "${ROMNAME##*/}")
+# system.cpugovernor is the menu's governor (Settings: "how the CPU changes
+# speed outside games"); a game runs on performance unless its own system
+# or ROM names one (issue #124: get_setting fell back to system.cpugovernor,
+# so every game ran on the menu's ondemand).
+CPU_GOVERNOR=$(config_value "${PLATFORM}[\"${ROMNAME##*/}\"].cpugovernor")
+[ -n "${CPU_GOVERNOR}" ] || CPU_GOVERNOR=$(config_value "${PLATFORM}.cpugovernor")
+case "${CPU_GOVERNOR}" in
+  performance|ondemand|schedutil|powersave) ;;
+  *) CPU_GOVERNOR=performance ;;
+esac
 # A launcher module may pick the governor of this launch only.
 CPU_GOVERNOR=$(pick_governor "${GOVERNOR_OVERRIDE}" "${CPU_GOVERNOR}")
 ${VERBOSE} && log $0 "Set emulation performance mode to (${CPU_GOVERNOR})"

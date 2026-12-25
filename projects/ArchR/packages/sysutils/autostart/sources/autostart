@@ -265,6 +265,8 @@ if [ -d "/storage/.config/autostart" ]
 then
   for script in /storage/.config/autostart/*
   do
+    # An empty folder leaves the pattern itself (issue #125).
+    [ -f "${script}" ] || continue
     log "Run ${script}"
     trace_step "custom:${script}"
    ${script} 2>&1 >>${BOOTLOG}
@@ -324,6 +326,9 @@ if [ "${FAST_BOOT}" = 1 ]; then
     renice 10 -p ${BASHPID} >/dev/null 2>&1
     run_quirks
     fast_done
+    # The main boot cleared its marker before these quirks ran; clear the
+    # one they left (issue #125: a false "previous boot hung" every boot).
+    trace_done
     log "Fast boot: quirks done" ) &
   disown $!
 fi
