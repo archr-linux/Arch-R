@@ -24,13 +24,13 @@ CONF='LABEL ArchR
   ## FDT: don'"'"'t forget the leading slash
   # FDT /dtbs/your-custom-devicetree.dtb
   FDTOVERLAYS /overlays/mipi-panel.dtbo
-  APPEND boot=x root=y'
+  APPEND boot=x root=y printk.time=1'
 WANT='LABEL ArchR
   LINUX /KERNEL
   FDTDIR /dtbs/
   FDT /dtbs/rk3326-gameconsole-eeclone.dtb
   FDTOVERLAYS /overlays/mipi-panel.dtbo
-  APPEND boot=x root=y'
+  APPEND boot=x root=y printk.time=1'
 
 # layout <root> <dtb>...: a rootfs carrying every DTB and a FAT with the
 # given ones.

@@ -4,8 +4,9 @@
 #
 # archr-flash-sync against a scratch root: the kernel command line of every
 # extlinux.conf* on the boot partition loses "nowatchdog" (it kept the
-# lockup detectors off until the sysctl turned them on), and nothing else
-# on any line changes; a second run is a no-op.
+# lockup detectors off until the sysctl turned them on) and gains
+# "printk.time=1" (kernel messages, the pstore log of a panic included, carry
+# their time), and nothing else on any line changes; a second run is a no-op.
 #   bash tests/flash_sync_cmdline_test.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -37,21 +38,25 @@ cp "${E}/extlinux.conf.other" "${TMP}/other"
 
 ARCHR_FLASH_SYNC_ROOT=${R} sh "${TOOL}" >"${TMP}/log" 2>&1
 
-expect "active file" "$(conf "${A} ${B}")" "$(cat "${E}/extlinux.conf")"
-expect "eeclone file" "$(conf "${A} ${B}")" "$(cat "${E}/extlinux.conf.eeclone")"
-expect "first word" "$(conf "${A}")" "$(cat "${E}/extlinux.conf.r33s")"
-expect "last word" "$(conf "${A}")" "$(cat "${E}/extlinux.conf.soysauce")"
-expect "twice" "$(conf "${A}  ${B}")" "$(cat "${E}/extlinux.conf.bak")"
-expect "CRLF kept" "$(printf 'LABEL ArchR\r\n  APPEND %s %s\r\n' "${A}" "${B}" | od -c)" \
+P=' printk.time=1'
+expect "active file" "$(conf "${A} ${B}${P}")" "$(cat "${E}/extlinux.conf")"
+expect "eeclone file" "$(conf "${A} ${B}${P}")" "$(cat "${E}/extlinux.conf.eeclone")"
+expect "first word" "$(conf "${A}${P}")" "$(cat "${E}/extlinux.conf.r33s")"
+expect "last word" "$(conf "${A}${P}")" "$(cat "${E}/extlinux.conf.soysauce")"
+expect "twice" "$(conf "${A}  ${B}${P}")" "$(cat "${E}/extlinux.conf.bak")"
+expect "CRLF kept" "$(printf 'LABEL ArchR\r\n  APPEND %s %s%s\r\n' "${A}" "${B}" "${P}" | od -c)" \
   "$(od -c <"${E}/extlinux.conf.crlf")"
-expect "other words untouched" "" "$(cmp "${TMP}/other" "${E}/extlinux.conf.other" 2>&1)"
+expect "other words untouched" "$(sed '/APPEND/s/$/ printk.time=1/' "${TMP}/other")" "$(cat "${E}/extlinux.conf.other")"
 expect "readme untouched" "nowatchdog in the readme" "$(cat "${E}/README.txt")"
 expect "no temp file" "" "$(find "${R}/flash" -name '*.new')"
 grep -q "nowatchdog off in ${E}/extlinux.conf$" "${TMP}/log" || fail "log names the file: $(cat "${TMP}/log")"
+grep -q "printk.time=1 on in ${E}/extlinux.conf$" "${TMP}/log" || fail "log names printk: $(cat "${TMP}/log")"
+conf "${A} printk.time=0 ${B}" >"${E}/extlinux.conf.user"
 
 cp -a "${R}/flash" "${TMP}/before"
 ARCHR_FLASH_SYNC_ROOT=${R} sh "${TOOL}" >"${TMP}/log2" 2>&1
 expect "second run is a no-op" "" "$(diff -r "${TMP}/before" "${R}/flash")"
 grep -q "already up to date" "${TMP}/log2" || fail "second run log: $(cat "${TMP}/log2")"
+expect "a user printk.time stays" "$(conf "${A} printk.time=0 ${B}")" "$(cat "${E}/extlinux.conf.user")"
 
 if [ "${FAILED}" = "0" ]; then echo "flash_sync_cmdline_test: ok"; else exit 1; fi

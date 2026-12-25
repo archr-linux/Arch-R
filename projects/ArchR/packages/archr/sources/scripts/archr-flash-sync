@@ -185,6 +185,32 @@ for conf in "${BOOT}/extlinux/extlinux.conf"*; do
   fi
 done
 
+# Kernel command line: "printk.time=1" stamps every kernel message with its
+# time since boot, the kernel log the error report keeps from pstore after
+# a panic included (December 2026: dozens of panics in the timer broadcast
+# path, a third early in boot, and without times nothing said what ran just
+# before). Added to the APPEND line of every extlinux.conf* that lacks it;
+# nothing else on any line changes.
+for conf in "${BOOT}/extlinux/extlinux.conf"*; do
+  [ -f "${conf}" ] || continue
+  case "${conf}" in *.new) continue ;; esac
+  grep -Eq '^[[:space:]]*APPEND[[:space:]]' "${conf}" || continue
+  ! grep -Eq '^[[:space:]]*APPEND([[:space:]].*)?[[:space:]]printk\.time=' "${conf}" || continue
+  if sed -E '/^[[:space:]]*APPEND[[:space:]]/s/([^[:space:]])([[:space:]]*)$/\1 printk.time=1\2/' "${conf}" >"${conf}.new" 2>/dev/null &&
+     [ "$(wc -l <"${conf}.new")" = "$(wc -l <"${conf}")" ] &&
+     grep -Eq '^[[:space:]]*APPEND([[:space:]].*)?[[:space:]]printk\.time=1([[:space:]]|$)' "${conf}.new"; then
+    sync
+    mv -f "${conf}.new" "${conf}"
+    sync
+    log "printk.time=1 on in ${conf}"
+    CHANGED=1
+  else
+    rm -f "${conf}.new" 2>/dev/null
+    log "ERROR: rewriting ${conf} failed, kept as it was"
+    FAILED=1
+  fi
+done
+
 # The voltage tuning overlay (archr-boot-tuning) was made against the old
 # tables: back to the neutral one, so a step the new DTB lacks cannot break
 # its CPU table at the next boot. It leaves /flash read-only; nothing is
