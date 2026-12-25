@@ -5,7 +5,7 @@
 PKG_NAME="retroarch"
 PKG_VERSION="d270a68e5d865e5d13b192df90e860f55e06dbe4"
 PKG_SHA256="be31d5d799438d8069c9141fc0f2da043d207f1f6804e28bd7cf214e5130bbc5"
-PKG_REV="3"
+PKG_REV="4"
 PKG_SITE="https://github.com/libretro/RetroArch"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"
 PKG_LICENSE="GPLv3"
@@ -112,10 +112,9 @@ pre_configure_target() {
   # Ensure pkg-config finds wayland-protocols in share/pkgconfig and wayland-scanner in toolchain
   export PKG_CONFIG_PATH="${SYSROOT_PREFIX}/usr/lib/pkgconfig:${SYSROOT_PREFIX}/usr/share/pkgconfig:${TOOLCHAIN}/lib/pkgconfig:${TOOLCHAIN}/share/pkgconfig"
 
-  # Disable pipewire for arm 32-bit compat (headers not in arm sysroot)
-  if [ "${TARGET_ARCH}" = "arm" ]; then
-    PKG_CONFIGURE_OPTS_TARGET+=" --disable-pipewire"
-  fi
+  # The arm (retroarch32) build has PipeWire too: its sysroot carries the
+  # 32-bit libpipewire the image ships in /usr/lib32 (issue #126; it used
+  # to be disabled when those headers were missing there).
 
   cd ${PKG_BUILD}
 }
