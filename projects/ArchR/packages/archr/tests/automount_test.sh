@@ -118,16 +118,27 @@ check "no second card: no roms/ made in games-external" '! [ -e "${EXT}/roms" ]'
 setup exfat 62000000 "snes/Mario (Ü).sfc" "gb/Tetris.gb"
 run
 check "exfat: mounted on games-external only" 'mounted "${EXT}" && ! mounted "${STORAGE}/roms"'
-check "exfat: uid/gid and utf8 options" 'called "mount -t exfat -o uid=0,gid=0,fmask=0022,dmask=0022,iocharset=utf8 ${SD2} ${EXT}"'
+check "exfat: uid/gid and utf8 options" 'called "mount -t exfat -o noatime,uid=0,gid=0,fmask=0022,dmask=0022,iocharset=utf8 ${SD2} ${EXT}"'
 check "exfat: never bound over /storage/roms" '! called -- "--bind"'
 check "exfat: ROMs at the card root are published" '[ "$(readlink "${LINK}")" = "${EXT}" ]'
 check "exfat: no empty roms/ created on the card" '! [ -e "${EXT}/roms" ]'
 check "exfat: SD1 still visible" '[ -f "${STORAGE}/roms/snes/Internal.sfc" ]'
 
+# Systems at the root next to a roms/ another system left (Telegram
+# 25/12, 120 GB exFAT): the root holds the games, so the root is listed.
+setup exfat 120000000 "snes/Mario.sfc" "gb/Tetris.gb" "roms/readme.txt"
+run
+check "root systems beside a stray roms/: the root is published" '[ "$(readlink "${LINK}")" = "${EXT}" ]'
+# Both hold systems: roms/ with more of them wins.
+setup exfat 62000000 "snes/A.sfc" "roms/snes/B.sfc" "roms/gb/C.gb"
+mkdir -p "${STORAGE}/roms/gb"
+run
+check "systems in both: the folder with more wins (roms/)" '[ "$(readlink "${LINK}")" = "${EXT}/roms" ]'
+
 # A card with roms/, FAT32, 4 GiB (under the old 8 GiB floor).
 setup vfat 3900000 "roms/snes/Zelda.sfc"
 run
-check "vfat 4 GiB: mounted with utf8" 'called "mount -t vfat -o uid=0,gid=0,fmask=0022,dmask=0022,utf8 ${SD2} ${EXT}"'
+check "vfat 4 GiB: mounted with utf8" 'called "mount -t vfat -o noatime,uid=0,gid=0,fmask=0022,dmask=0022,utf8 ${SD2} ${EXT}"'
 check "vfat: roms/ is published" '[ "$(readlink "${LINK}")" = "${EXT}/roms" ]'
 
 # Restarted (another add event) while the card is mounted: nothing moves.
