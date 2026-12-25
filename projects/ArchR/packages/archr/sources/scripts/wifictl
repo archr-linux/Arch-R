@@ -64,6 +64,40 @@ fi
 # MUX_FOUND=1 só quando a placa tem o mux de verdade: o atributo existe
 # em toda porta OTG e lê "unsupported" sem o gpio.
 # A second argument "gpio" switches the lines only, leaving the supply.
+# A value as iwd's settings parser (ell) reads it back byte for byte: a
+# backslash is an escape there ("\\" for itself, "\s" for a leading space),
+# so a password with one, or starting with a space, was stored as another
+# password or none (the 4-way handshake then fails, reason 15).
+iwd_escape() {
+  local in=$1 out='' c lead=1 i
+  for ((i = 0; i < ${#in}; i++)); do
+    c=${in:i:1}
+    case "$c" in
+      ' ') if [ "$lead" = 1 ]; then out+='\s'; else out+=' '; fi ;;
+      $'\t') if [ "$lead" = 1 ]; then out+='\t'; else out+=$'\t'; fi ;;
+      '\') out+='\\'; lead=0 ;;
+      *) out+=$c; lead=0 ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+iwd_unescape() {
+  local in=$1 out='' c i
+  for ((i = 0; i < ${#in}; i++)); do
+    c=${in:i:1}
+    if [ "$c" = '\' ]; then
+      i=$((i + 1))
+      case "${in:i:1}" in
+        s) out+=' ' ;; t) out+=$'\t' ;; n) out+=$'\n' ;; r) out+=$'\r' ;; '\') out+='\' ;;
+        *) return 1 ;;
+      esac
+    else
+      out+=$c
+    fi
+  done
+  printf '%s' "$out"
+}
+
 set_usb_wifi_mux() {
   [ "$internal_off" != 0 ] || return 0
   local val="$1" f
@@ -296,8 +330,8 @@ connect_wifi() {
       # rádio fazia ele ler o arquivo pela metade ("Error loading") e
       # desistir da rede. Quando grava, grava ao lado e renomeia: o iwd
       # nunca vê o perfil incompleto.
-      grep -qxF "Passphrase=${PSK}" "${IWD_DIR}/${IWD_NAME}.psk" 2>/dev/null && return 0
-      ( umask 077; printf '[Security]\nPassphrase=%s\n' "${PSK}" > "${IWD_DIR}/.${IWD_NAME}.psk.tmp" ) &&
+      grep -qxF "Passphrase=$(iwd_escape "${PSK}")" "${IWD_DIR}/${IWD_NAME}.psk" 2>/dev/null && return 0
+      ( umask 077; printf '[Security]\nPassphrase=%s\n' "$(iwd_escape "${PSK}")" > "${IWD_DIR}/.${IWD_NAME}.psk.tmp" ) &&
         mv -f "${IWD_DIR}/.${IWD_NAME}.psk.tmp" "${IWD_DIR}/${IWD_NAME}.psk"
     else
       [ -f "${IWD_DIR}/${IWD_NAME}.open" ] && return 0
@@ -502,7 +536,7 @@ create_adhoc() {
   ( umask 077
     {
       printf '[General]\nChannel=%s\nDisableHT=true\n\n' "${ADHOC_CHAN}"
-      printf '[Security]\nPassphrase=%s\n\n' "${PSK}"
+      printf '[Security]\nPassphrase=%s\n\n' "$(iwd_escape "${PSK}")"
       printf '[IPv4]\nAddress=%s.%s\nNetmask=255.255.255.0\nGateway=%s.%s\n' \
         "${NETWORK_ADDRESS}" "${ADHOC_CLIENT_ID}" \
         "${NETWORK_ADDRESS}" "${ADHOC_CLIENT_ID}"
@@ -622,6 +656,7 @@ case "${1}" in
     PROFILE="/var/lib/iwd/$(encode_iwd_name "${SSID}").psk"
     [ -r "${PROFILE}" ] || exit 1
     KEY=$(sed -n 's/^Passphrase=//p' "${PROFILE}" | head -n 1)
+    [ -z "${KEY}" ] || KEY=$(iwd_unescape "${KEY}") || KEY=""
     [ -n "${KEY}" ] || KEY=$(sed -n 's/^PreSharedKey=\([0-9A-Fa-f]\{64\}\)$/\1/p' "${PROFILE}" | head -n 1)
     [ -n "${KEY}" ] || exit 1
     printf '%s\n' "${KEY}"
