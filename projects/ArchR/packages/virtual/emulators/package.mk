@@ -3,7 +3,7 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="13"
+PKG_REV="14"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
@@ -15,6 +15,7 @@ PKG_TOOLCHAIN="manual"
 case "${DEVICE}" in
   RK3326|RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid" ;;
 esac
+[ "${DEVICE}" = "RK3326" ] && PKG_PACMAN_DEPENDS+=" archerfly"
 
 PKG_EMUS="amiberry flycast-sa gzdoom-arch hatarisa hypseus-singe moonlight mupen64plus-arch openbor pico-8 ppsspp-arch touchhle-sa vice-sa wine"
 EMUS_32BIT=""
