@@ -724,20 +724,37 @@ unit() {
 }
 
 # A record the kernel could not decompress at mount keeps the name
-# "*.enc.z" and holds raw deflate; one cut short by the reset does not
-# decompress at all. Either way the report gets text, never the binary.
+# "*.enc.z" and holds raw deflate; one cut short by the reset fails part
+# way. Its start still decompresses: it is fed in small blocks and what
+# came out before the damage is kept (the first lines of a panic, which
+# the console record has already lost). The report gets text, never the
+# binary.
 pstore_text() {
   case "$1" in
     *.enc.z)
       python3 -c '
 import sys, zlib
 d = open(sys.argv[1], "rb").read()
-try:
-    o = zlib.decompressobj(-15).decompress(d)
-except zlib.error:
-    o = b""
+z = zlib.decompressobj(-15)
+o = b""
+cut = False
+for i in range(0, len(d), 64):
+    try:
+        o += z.decompress(d[i:i + 64])
+    except zlib.error:
+        cut = True
+        break
+if not cut:
+    try:
+        o += z.flush()
+    except zlib.error:
+        cut = True
+    # A stream that just stops (no end marker) is cut short too.
+    cut = cut or not z.eof
 if o:
     sys.stdout.write(o.decode("utf-8", "replace"))
+    if cut:
+        print("\n(record cut short here: %d of %d compressed bytes read)" % (min(i, len(d)), len(d)))
 else:
     print("(compressed record that does not decompress, %d bytes: left out)" % len(d))
 ' "$1" 2>/dev/null || echo "(compressed record: left out)"

@@ -829,4 +829,29 @@ report port 139 5 "${OFF}" /storage/roms/ports/Spot.sh --
 check "spotify: no file of its folder in a port report" "$(cat "${Q}"/*.txt 2>/dev/null | grep -c 'marker-7d1e')" "0"
 rm -rf "${SP:?}" "${R:?}/storage/roms/ports/spot" "${R:?}/storage/roms/ports/Spot.sh"
 
+# pstore records the kernel left compressed (*.enc.z, raw deflate): a whole
+# one comes out as text; one the reset cut short keeps the part before the
+# cut; one that is noise from the start is left out with a note.
+eval "$(sed -n '/^pstore_text() {/,/^}/p' "${SCRIPT}")"
+PS=$(mktemp -d)
+python3 - "${PS}" <<'PY'
+import sys, zlib
+d = sys.argv[1]
+text = "".join("[%6d.000000] Unable to handle kernel NULL pointer line %d\n" % (n, n) for n in range(400)).encode()
+c = zlib.compressobj(6, zlib.DEFLATED, -15)
+z = c.compress(text) + c.flush()
+open(d + "/whole.enc.z", "wb").write(z)
+cut = bytearray(z)
+for i in range(len(cut) // 2, len(cut)):
+    cut[i] = 0xff
+open(d + "/cut.enc.z", "wb").write(bytes(cut))
+open(d + "/noise.enc.z", "wb").write(b"\xff" * 512)
+PY
+check "pstore: whole record decompressed" "$(pstore_text "${PS}/whole.enc.z" | grep -c 'Unable to handle')" "400"
+got=$(pstore_text "${PS}/cut.enc.z")
+check "pstore: cut record keeps its first line" "$(grep -c 'NULL pointer line 0$' <<<"${got}")" "1"
+check "pstore: cut record says where it stops" "$(grep -c 'record cut short here' <<<"${got}")" "1"
+check "pstore: noise left out with a note" "$(pstore_text "${PS}/noise.enc.z" | grep -c 'does not decompress')" "1"
+rm -rf "${PS:?}"
+
 exit ${FAILED}
