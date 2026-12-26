@@ -1,8 +1,19 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 21:18:47 -0300
+Subject: [PATCH] archeros: config in /storage/.config/flycast, data in
+ /storage/roms/bios/dc
+
+ArcherOS package patch 000-conf-dir (flycast-sa), carried as a commit.
+---
+ core/linux-dist/main.cpp | 24 +++++++++++++++++++-----
+ 1 file changed, 19 insertions(+), 5 deletions(-)
+
 diff --git a/core/linux-dist/main.cpp b/core/linux-dist/main.cpp
-index 83a18bc7..1c3ac548 100644
+index cace4bc94..9f3a2e05e 100644
 --- a/core/linux-dist/main.cpp
 +++ b/core/linux-dist/main.cpp
-@@ -42,6 +42,10 @@ void common_linux_setup();
+@@ -44,6 +44,10 @@ void common_linux_setup();
  // $HOME/.config/flycast on linux
  static std::string find_user_config_dir()
  {
@@ -13,7 +24,7 @@ index 83a18bc7..1c3ac548 100644
  	std::string xdg_home;
  	if (nowide::getenv("XDG_CONFIG_HOME") != nullptr)
  		// If XDG_CONFIG_HOME is set explicitly, we'll use that instead of $HOME/.config
-@@ -65,12 +69,17 @@ static std::string find_user_config_dir()
+@@ -67,12 +71,17 @@ static std::string find_user_config_dir()
  	}
  	// Unable to detect config dir, use the current folder
  	return ".";
@@ -31,7 +42,7 @@ index 83a18bc7..1c3ac548 100644
  	std::string xdg_home;
  	if (nowide::getenv("XDG_DATA_HOME") != nullptr)
  		// If XDG_DATA_HOME is set explicitly, we'll use that instead of $HOME/.local/share
-@@ -94,6 +103,7 @@ static std::string find_user_data_dir()
+@@ -96,6 +105,7 @@ static std::string find_user_data_dir()
  	}
  	// Unable to detect data dir, use the current folder
  	return ".";
@@ -39,7 +50,7 @@ index 83a18bc7..1c3ac548 100644
  }
  
  static void addDirectoriesFromPath(std::vector<std::string>& dirs, const std::string& path, const std::string& suffix)
-@@ -123,8 +133,10 @@ static void addDirectoriesFromPath(std::vector<std::string>& dirs, const std::st
+@@ -125,8 +135,10 @@ static void addDirectoriesFromPath(std::vector<std::string>& dirs, const std::st
  // .
  static std::vector<std::string> find_system_config_dirs()
  {
@@ -52,7 +63,7 @@ index 83a18bc7..1c3ac548 100644
  	std::string xdg_home;
  	if (nowide::getenv("XDG_CONFIG_HOME") != nullptr)
  		// If XDG_CONFIG_HOME is set explicitly, we'll use that instead of $HOME/.config
-@@ -150,7 +162,7 @@ static std::vector<std::string> find_system_config_dirs()
+@@ -152,7 +164,7 @@ static std::vector<std::string> find_system_config_dirs()
  		dirs.push_back("/etc/xdg/flycast/");
  	}
  	dirs.push_back("./");
@@ -61,7 +72,7 @@ index 83a18bc7..1c3ac548 100644
  	return dirs;
  }
  
-@@ -168,7 +180,9 @@ static std::vector<std::string> find_system_config_dirs()
+@@ -170,7 +182,9 @@ static std::vector<std::string> find_system_config_dirs()
  static std::vector<std::string> find_system_data_dirs()
  {
  	std::vector<std::string> dirs;
@@ -72,7 +83,7 @@ index 83a18bc7..1c3ac548 100644
  	std::string xdg_home;
  	if (nowide::getenv("XDG_DATA_HOME") != nullptr)
  		// If XDG_DATA_HOME is set explicitly, we'll use that instead of $HOME/.local/share
-@@ -200,7 +214,7 @@ static std::vector<std::string> find_system_data_dirs()
+@@ -202,7 +216,7 @@ static std::vector<std::string> find_system_data_dirs()
  	}
  	dirs.push_back("./");
  	dirs.push_back("data/");

@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 22:01:24 -0300
+Subject: [PATCH] bench: scripted controller input by vblank range
+ (FLYCAST_BENCH_INPUT)
+
+Lets a benchmark reach the same scene with the same input on every run.
+Inactive unless FLYCAST_BENCH_OUT and FLYCAST_BENCH_INPUT are set.
+---
+ core/bench.cpp             | 85 ++++++++++++++++++++++++++++++++++++++
+ core/bench.h               |  4 ++
+ core/hw/maple/maple_if.cpp |  2 +
+ 3 files changed, 91 insertions(+)
+
+diff --git a/core/bench.cpp b/core/bench.cpp
+index 3748662c2..ff26a9322 100644
+--- a/core/bench.cpp
++++ b/core/bench.cpp
+@@ -22,6 +22,8 @@
+ #include "hw/pvr/pvr_mem.h"
+ #include "hw/aica/aica_if.h"
+ #include "cfg/option.h"
++#include "hw/maple/maple_cfg.h"
++#include "input/gamepad.h"
+ #include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -52,6 +54,60 @@ static std::vector<HashRec> hashes;
+ static std::atomic<u64> vblankCount;
+ static std::atomic<bool> exitFlag;
+ static size_t shotIdx;
++struct InputRec { u64 from, to; u32 buttons; bool lt, rt; int lx, ly; };
++static std::vector<InputRec> inputs;
++
++// "from-to:BTN+BTN,..." vblank ranges (inclusive) with the buttons held on port A
++static void parseInputs(const char *s)
++{
++	static const struct { const char *name; u32 bit; } names[] = {
++		{ "A", DC_BTN_A }, { "B", DC_BTN_B }, { "X", DC_BTN_X }, { "Y", DC_BTN_Y },
++		{ "START", DC_BTN_START }, { "UP", DC_DPAD_UP }, { "DOWN", DC_DPAD_DOWN },
++		{ "LEFT", DC_DPAD_LEFT }, { "RIGHT", DC_DPAD_RIGHT },
++	};
++	std::string str(s);
++	size_t pos = 0;
++	while (pos < str.size())
++	{
++		size_t end = str.find(',', pos);
++		if (end == std::string::npos)
++			end = str.size();
++		std::string item = str.substr(pos, end - pos);
++		pos = end + 1;
++		size_t colon = item.find(':');
++		if (colon == std::string::npos)
++			continue;
++		InputRec r{};
++		char *e;
++		r.from = std::strtoull(item.c_str(), &e, 10);
++		r.to = *e == '-' ? std::strtoull(e + 1, nullptr, 10) : r.from;
++		std::string btns = item.substr(colon + 1) + "+";
++		size_t b = 0;
++		while (b < btns.size())
++		{
++			size_t pe = btns.find('+', b);
++			std::string n = btns.substr(b, pe - b);
++			b = pe + 1;
++			if (n == "LT")
++				r.lt = true;
++			else if (n == "RT")
++				r.rt = true;
++			else if (n == "SL")
++				r.lx = -32768;
++			else if (n == "SR")
++				r.lx = 32767;
++			else if (n == "SU")
++				r.ly = -32768;
++			else if (n == "SD")
++				r.ly = 32767;
++			else
++				for (const auto& nm : names)
++					if (n == nm.name)
++						r.buttons |= nm.bit;
++		}
++		inputs.push_back(r);
++	}
++}
+ 
+ static u64 nowNs()
+ {
+@@ -83,6 +139,9 @@ void init()
+ 	fastForward = s != nullptr && s[0] == '1';
+ 	s = std::getenv("FLYCAST_BENCH_HASH");
+ 	hashEvery = s != nullptr ? std::strtoul(s, nullptr, 10) : 0;
++	s = std::getenv("FLYCAST_BENCH_INPUT");
++	if (s != nullptr)
++		parseInputs(s);
+ 	s = std::getenv("FLYCAST_BENCH_SHOT");
+ 	while (s != nullptr && *s != '\0')
+ 	{
+@@ -171,6 +230,32 @@ void present()
+ 	}
+ }
+ 
++void input(MapleInputState *state)
++{
++	if (!enabled || inputs.empty())
++		return;
++	u64 v = vblankCount.load(std::memory_order_relaxed);
++	MapleInputState& st = state[0];
++	st.kcode = ~0u;
++	st.halfAxes[PJTI_L] = 0;
++	st.halfAxes[PJTI_R] = 0;
++	st.fullAxes[PJAI_X1] = 0;
++	st.fullAxes[PJAI_Y1] = 0;
++	for (const InputRec& r : inputs)
++		if (v >= r.from && v <= r.to)
++		{
++			st.kcode &= ~r.buttons;
++			if (r.lt)
++				st.halfAxes[PJTI_L] = 0xffff;
++			if (r.rt)
++				st.halfAxes[PJTI_R] = 0xffff;
++			if (r.lx != 0)
++				st.fullAxes[PJAI_X1] = r.lx;
++			if (r.ly != 0)
++				st.fullAxes[PJAI_Y1] = r.ly;
++		}
++}
++
+ bool exitRequested()
+ {
+ 	return enabled && exitFlag;
+diff --git a/core/bench.h b/core/bench.h
+index a2fbf4410..725c3cffa 100644
+--- a/core/bench.h
++++ b/core/bench.h
+@@ -22,9 +22,12 @@
+ // FLYCAST_BENCH_FRAMES=<n>     exit after n emulated vblanks
+ // FLYCAST_BENCH_FF=1           run unthrottled (fast-forward) to measure capacity
+ // FLYCAST_BENCH_HASH=<k>       hash main RAM, audio RAM and VRAM every k vblanks
++// FLYCAST_BENCH_INPUT=<a-b:BTN+BTN,...> scripted port A input by vblank range (replaces the pad)
++//                              buttons A B X Y START UP DOWN LEFT RIGHT LT RT, stick SL SR SU SD
+ // FLYCAST_BENCH_SHOT=<a,b,..>  OpenGL only: save the frame presented after vblank a, b... as PPM
+ #pragma once
+ #include "types.h"
++struct MapleInputState;
+ 
+ namespace bench
+ {
+@@ -33,6 +36,7 @@ void init();
+ void vblank();		// emulation thread, once per emulated vblank
+ void present();		// render thread, after a game frame was presented
+ void beforePresent();	// render thread, game frame drawn but not yet swapped
++void input(MapleInputState *state);	// emulation thread, maple DMA
+ bool exitRequested();
+ void term();
+ }
+diff --git a/core/hw/maple/maple_if.cpp b/core/hw/maple/maple_if.cpp
+index 0cade329c..b5dd1c39b 100644
+--- a/core/hw/maple/maple_if.cpp
++++ b/core/hw/maple/maple_if.cpp
+@@ -1,4 +1,5 @@
+ #include "maple_if.h"
++#include "bench.h"
+ #include "maple_cfg.h"
+ #include "maple_helper.h"
+ #include "hw/holly/holly_intc.h"
+@@ -151,6 +152,7 @@ static void maple_DoDma()
+ #endif
+ 
+ 	ggpo::getInput(mapleInputState);
++	bench::input(mapleInputState);
+ 	// TODO put this elsewhere and let the card readers handle being called multiple times
+ 	if (settings.platform.isNaomi())
+ 	{

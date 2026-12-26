@@ -66,6 +66,8 @@ gpu_vulkan() {
   [ -d /sys/module/mali_kbase ] && [ -s /usr/share/vulkan/icd.d/mali.json ] && \
     [ -s /usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration.json ]
 }
+# Vulkan unless the system or game picks a renderer.
+[ -z "${GRENDERER}" ] && GRENDERER="vulkan"
 [ "${GRENDERER}" = "vulkan" ] && ! gpu_vulkan && GRENDERER="opengl"
 VSYNC=$(get_setting vsync "${PLATFORM}" "${GAME}")
 
