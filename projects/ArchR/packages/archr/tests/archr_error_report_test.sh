@@ -387,7 +387,13 @@ printf '<gameList><game><name>asteroludi</name></game></gameList>\n' >"${P}/aste
 : >"${P}/PortMaster/libs/mono-6.12.squashfs"
 { printf '\177ELF'; head -c 2000 /dev/zero; } >"${P}/asteroludi/arcajs.aarch64"
 echo "Error: game log line" >"${P}/asteroludi/log.txt"
-fake ldd 'echo "	libcurl.so.4 => /usr/lib/libcurl.so.4"; echo "	libSDL2_gfx-1.0.so.0 => not found"'
+# A library the port ships in a folder of its own (NextOS ports keep theirs
+# in runtime/lib): ldd finds it through LD_LIBRARY_PATH.
+mkdir -p "${P}/asteroludi/runtime/lib"
+: >"${P}/asteroludi/runtime/lib/libnxrun.so.2"
+fake ldd 'echo "	libcurl.so.4 => /usr/lib/libcurl.so.4"; echo "	libSDL2_gfx-1.0.so.0 => not found"
+found=""; IFS=: read -ra d <<<"${LD_LIBRARY_PATH}"; for x in "${d[@]}"; do [ -e "$x/libnxrun.so.2" ] && found="$x/libnxrun.so.2"; done
+echo "	libnxrun.so.2 => ${found:-not found}"'
 fake gpudriver 'echo panfrost'
 : >"${TMP}/dmesg"
 # What the real Asteroludi prints on a good run (R36S, 2026-11-10).
@@ -454,6 +460,7 @@ for want in "porter: eludi" "runtime: frt_3.5.2, mono-6.12" "runtime frt_3.5.2: 
   if grep -qF -- "${want}" "${F}"; then echo "ok   has ${want}"; else echo "FAIL lacks ${want}"; FAILED=1; fi
 done
 check "libraries found are left out" "$(grep -c 'libcurl.so.4 =>' "${F}")" "0"
+check "a library in the port's own folder is not missing" "$(grep -c 'libnxrun.so.2 => not found' "${F}")" "0"
 # The same failure on another console (other paths and numbers): counted.
 port 0 1 "/storage/roms/ports/Asteroludi.sh: line 2: /storage/roms/ports/PortMaster/control.txt: No such file or directory"
 check "signature ignores paths and numbers" "$(count "${Q}")" "1"
