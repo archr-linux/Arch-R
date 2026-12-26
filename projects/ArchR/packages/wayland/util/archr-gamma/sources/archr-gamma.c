@@ -227,16 +227,30 @@ int main(int argc, char **argv) {
 	write_bcsh("display.contrast", "contrast");
 	write_bcsh("display.hue", "hue");
 
-	display = connect_compositor(60);
-	if (!display) {
-		fprintf(stderr, "archr-gamma: no compositor\n");
-		return 1;
-	}
-	wl_registry_add_listener(wl_display_get_registry(display), &registry_listener, NULL);
-	wl_display_roundtrip(display);
-	if (!manager || noutputs == 0) {
-		fprintf(stderr, "archr-gamma: the compositor has no gamma control\n");
-		return 1;
+	// Right after sway restarts, the socket can still answer for the old
+	// compositor or for a new one that has no output yet: the registry
+	// then lacks the gamma manager or the outputs. Ask again for a while
+	// before giving up (it failed three times in a row and hit systemd's
+	// start limit, and the curve stayed off until the next boot).
+	for (int attempt = 0;; attempt++) {
+		struct timespec pause = {0, 500 * 1000 * 1000};
+		display = connect_compositor(60);
+		if (!display) {
+			fprintf(stderr, "archr-gamma: no compositor\n");
+			return 1;
+		}
+		wl_registry_add_listener(wl_display_get_registry(display), &registry_listener, NULL);
+		wl_display_roundtrip(display);
+		if (manager && noutputs > 0)
+			break;
+		if (attempt >= 40) {
+			fprintf(stderr, "archr-gamma: the compositor has no gamma control\n");
+			return 1;
+		}
+		wl_display_disconnect(display);
+		manager = NULL;
+		noutputs = 0;
+		nanosleep(&pause, NULL);
 	}
 	for (;;) {
 		struct pollfd pfd = {.fd = wl_display_get_fd(display), .events = POLLIN};
