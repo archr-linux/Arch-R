@@ -1,0 +1,381 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 12:36:53 -0300
+Subject: [PATCH 27/36] aica: make threaded sound deterministic
+
+The SH4 read the sound RAM through the fast memory map and wrote it
+through the area 0 handler without waiting for the ARM7 batch in
+flight, so the result depended on host thread scheduling (two equal
+runs diverged).
+
+While the sound thread exists, the SH4 fast memory view of the sound
+RAM is made inaccessible: every SH4 access faults once, is rewritten
+to the memory handler, and the handler waits for the batch to end.
+Each batch of samples then behaves as if it ran entirely at the
+emulated time it is started, and the SPU interrupts it raises reach
+the SH4 at the next register access, DMA or scheduler event. The
+outcome only depends on emulated time; a bench mode runs the same
+batches inline without a thread (FLYCAST_BENCH_AICA_SERIAL=1) and
+gives identical state.
+
+Measured on three games (RK3326): two threaded runs and the inline
+reference give the same RAM, sound RAM and VRAM hashes at every check
+point and the same output samples.
+---
+ core/hw/aica/aica.cpp        |  5 +--
+ core/hw/aica/aica_thread.cpp | 68 +++++++++++++++++++++++++++++++-----
+ core/hw/aica/aica_thread.h   | 11 ++++++
+ core/hw/holly/sb_mem.cpp     |  3 ++
+ core/hw/mem/addrspace.cpp    | 15 ++++++++
+ core/hw/mem/addrspace.h      |  3 ++
+ core/linux/posix_vmem.cpp    |  8 +++++
+ core/oslib/virtmem.h         |  2 ++
+ core/windows/win_vmem.cpp    | 10 ++++++
+ shell/switch/libnx_vmem.cpp  | 17 +++++++++
+ 10 files changed, 132 insertions(+), 10 deletions(-)
+
+diff --git a/core/hw/aica/aica.cpp b/core/hw/aica/aica.cpp
+index cff25699d..5aed320df 100644
+--- a/core/hw/aica/aica.cpp
++++ b/core/hw/aica/aica.cpp
+@@ -104,8 +104,9 @@ static int AicaUpdate(int tag, int cycles, int jitter, void *arg)
+ 	if (config::ThreadedSound)
+ 	{
+ 		thread::prefetchCdda();
+-		thread::kick(thread::BatchSize);
+-		return AICA_TICK * thread::BatchSize;
++		const u32 batch = thread::getBatchSize();
++		thread::kick(batch);
++		return AICA_TICK * batch;
+ 	}
+ #endif
+ 	arm::run(1);
+diff --git a/core/hw/aica/aica_thread.cpp b/core/hw/aica/aica_thread.cpp
+index f920f5dea..8da447590 100644
+--- a/core/hw/aica/aica_thread.cpp
++++ b/core/hw/aica/aica_thread.cpp
+@@ -18,13 +18,24 @@
+ #include "aica_thread.h"
+ #include "hw/arm7/arm7.h"
+ #include "hw/gdrom/gdrom_if.h"
++#include "hw/mem/addrspace.h"
+ #include "oslib/oslib.h"
+ #include <atomic>
++#include <chrono>
+ #include <condition_variable>
++#include <cstdlib>
+ #include <cstring>
+ #include <mutex>
+ #include <thread>
+ 
++// Deterministic model: a batch of N samples (ARM7 + sample generation) starts at a fixed SH4 time
++// (the AICA scheduler event) and is complete, as seen from the SH4, before any of these:
++// the next scheduler event, an SH4 access to the AICA registers, to the sound RAM or an AICA DMA.
++// The sound RAM view of the SH4 fast memory is made inaccessible while the thread exists so that every
++// SH4 access goes through the memory handlers (which wait for the batch).
++// SPU interrupts raised during a batch are applied on the SH4 side at the next register access,
++// DMA or scheduler event. The result only depends on emulated time, not on host scheduling:
++// it is the same as running each batch inline at the scheduler event (FLYCAST_BENCH_AICA_SERIAL=1).
+ namespace aica::thread
+ {
+ static constexpr int CDDA_SIZE = 2352 / 2;
+@@ -34,7 +45,7 @@ static std::mutex mutex;
+ static std::condition_variable startCond;
+ static std::condition_variable doneCond;
+ static u32 pendingSamples;
+-static bool busy;
++static std::atomic<bool> busy { false };
+ static bool quit;
+ static std::atomic<bool> running { false };
+ static std::atomic<bool> sh4IntUpdate { false };
+@@ -43,13 +54,30 @@ static thread_local bool isAicaThread;
+ static s16 cddaNext[CDDA_SIZE];
+ static bool cddaNextReady;
+ 
++static int serialMode = -1;	// bench: run the batches inline on the SH4 thread
++static u32 batchSize;
++
++Stats stats;
++
+ bool onAicaThread() {
+ 	return isAicaThread;
+ }
+ 
++u32 getBatchSize()
++{
++	if (batchSize == 0)
++	{
++		const char *s = std::getenv("FLYCAST_BENCH_AICA_BATCH");
++		batchSize = s != nullptr && std::getenv("FLYCAST_BENCH_OUT") != nullptr ? (u32)std::strtoul(s, nullptr, 10) : 0;
++		if (batchSize == 0 || batchSize > 4096)
++			batchSize = BatchSize;
++	}
++	return batchSize;
++}
++
+ static void workerLoop()
+ {
+-	ThreadName _("DavCast-aica");
++	ThreadName _("Flycast-aica");
+ 	isAicaThread = true;
+ 	std::unique_lock<std::mutex> lock(mutex);
+ 	while (true)
+@@ -64,25 +92,46 @@ static void workerLoop()
+ 
+ 		lock.lock();
+ 		pendingSamples = 0;
+-		busy = false;
++		busy.store(false, std::memory_order_release);
+ 		doneCond.notify_all();
+ 	}
+ }
+ 
+-void sync()
++void waitIdle()
+ {
+-	if (isAicaThread || !running)
++	if (isAicaThread || !busy.load(std::memory_order_acquire))
+ 		return;
++	const auto t0 = std::chrono::steady_clock::now();
+ 	{
+ 		std::unique_lock<std::mutex> lock(mutex);
+-		doneCond.wait(lock, [] { return !busy; });
++		doneCond.wait(lock, [] { return !busy.load(std::memory_order_relaxed); });
+ 	}
+-	if (sh4IntUpdate.exchange(false))
++	stats.waits++;
++	stats.waitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
++}
++
++void sync()
++{
++	if (isAicaThread)
++		return;
++	waitIdle();
++	if (sh4IntUpdate.load(std::memory_order_relaxed) && sh4IntUpdate.exchange(false))
+ 		applyDeferredSh4Ints();
+ }
+ 
+ void kick(u32 samples)
+ {
++	if (serialMode < 0)
++		serialMode = std::getenv("FLYCAST_BENCH_AICA_SERIAL") != nullptr && std::getenv("FLYCAST_BENCH_OUT") != nullptr;
++	stats.batches++;
++	if (serialMode)
++	{
++		// Same semantics, no thread
++		isAicaThread = true;
++		arm::run(samples);
++		isAicaThread = false;
++		return;
++	}
+ 	if (!running)
+ 	{
+ 		quit = false;
+@@ -91,9 +140,11 @@ void kick(u32 samples)
+ 		worker = std::thread(workerLoop);
+ 		running = true;
+ 	}
++	// SH4 accesses to the sound RAM must go through the handlers
++	addrspace::protectAram(true);
+ 	std::lock_guard<std::mutex> lock(mutex);
+ 	pendingSamples = samples;
+-	busy = true;
++	busy.store(true, std::memory_order_relaxed);
+ 	startCond.notify_one();
+ }
+ 
+@@ -110,6 +161,7 @@ void stop()
+ 	worker.join();
+ 	running = false;
+ 	cddaNextReady = false;
++	addrspace::protectAram(false);
+ }
+ 
+ void requestSh4IntUpdate() {
+diff --git a/core/hw/aica/aica_thread.h b/core/hw/aica/aica_thread.h
+index 48a22ba25..ae0aa7ee4 100644
+--- a/core/hw/aica/aica_thread.h
++++ b/core/hw/aica/aica_thread.h
+@@ -30,11 +30,21 @@ namespace thread
+ #ifndef LIBRETRO
+ // Number of samples per batch
+ constexpr u32 BatchSize = 128;
++// Batch size in use (BatchSize unless overridden by the bench probe)
++u32 getBatchSize();
++struct Stats {
++	u64 batches;
++	u64 waits;		// SH4 waits for a running batch
++	u64 waitNs;
++};
++extern Stats stats;
+ // True when called from the AICA thread
+ bool onAicaThread();
+ // Waits until the AICA thread is idle, then applies deferred SPU interrupt changes.
+ // No-op on the AICA thread.
+ void sync();
++// Waits until the AICA thread is idle (SH4 access to the sound RAM). No-op on the AICA thread.
++void waitIdle();
+ // Starts a batch of samples on the AICA thread. Must be called after sync().
+ void kick(u32 samples);
+ // Waits for the AICA thread and terminates it
+@@ -48,6 +58,7 @@ bool takeCdda(s16 *sector);
+ #else
+ inline bool onAicaThread() { return false; }
+ inline void sync() {}
++inline void waitIdle() {}
+ inline void stop() {}
+ inline void requestSh4IntUpdate() {}
+ #endif
+diff --git a/core/hw/holly/sb_mem.cpp b/core/hw/holly/sb_mem.cpp
+index d2ff61f42..66806985f 100644
+--- a/core/hw/holly/sb_mem.cpp
++++ b/core/hw/holly/sb_mem.cpp
+@@ -7,6 +7,7 @@
+ #include "sb_mem.h"
+ #include "sb.h"
+ #include "hw/aica/aica_if.h"
++#include "hw/aica/aica_thread.h"
+ #include "hw/flashrom/nvmem.h"
+ #include "hw/gdrom/gdrom_if.h"
+ #include "hw/modem/modem.h"
+@@ -124,6 +125,7 @@ T DYNACALL ReadMem_area0(u32 paddr)
+ 	case 6:
+ 	case 7:
+ 		// AICA ram
++		aica::thread::waitIdle();
+ 		return ReadMemArr<T>(&aica::aica_ram[0], addr & ARAM_MASK);
+ 
+ 	default:
+@@ -242,6 +244,7 @@ void DYNACALL WriteMem_area0(u32 paddr, T data)
+ 	case 6:
+ 	case 7:
+ 		// AICA ram
++		aica::thread::waitIdle();
+ 		WriteMemArr(&aica::aica_ram[0], addr & ARAM_MASK, data);
+ 		return;
+ 
+diff --git a/core/hw/mem/addrspace.cpp b/core/hw/mem/addrspace.cpp
+index c08cb8ef6..94e7feeec 100644
+--- a/core/hw/mem/addrspace.cpp
++++ b/core/hw/mem/addrspace.cpp
+@@ -401,9 +401,24 @@ static void termMappings()
+ 	}
+ }
+ 
++static bool aramProtected;
++
++void protectAram(bool protect)
++{
++	if (ram_base == nullptr || protect == aramProtected)
++		return;
++	// Area 0 sound RAM and its mirrors (mapped read-only, writes already use the handlers)
++	if (protect)
++		virtmem::region_noaccess(&ram_base[0x00800000], 0x00800000);
++	else
++		virtmem::region_lock(&ram_base[0x00800000], 0x00800000);
++	aramProtected = protect;
++}
++
+ void initMappings()
+ {
+ 	termMappings();
++	aramProtected = false;
+ 	// Fallback to statically allocated buffers, this results in slow-ops being generated.
+ 	if (ram_base == nullptr)
+ 	{
+diff --git a/core/hw/mem/addrspace.h b/core/hw/mem/addrspace.h
+index e51e6625b..0c7a0befc 100644
+--- a/core/hw/mem/addrspace.h
++++ b/core/hw/mem/addrspace.h
+@@ -23,6 +23,9 @@ typedef u32 handler;
+ void init();
+ void term();
+ void initMappings();
++// Threaded sound: makes the SH4 fast memory view of the sound RAM inaccessible (protect=true)
++// so that all SH4 accesses go through the memory handlers, or restores it
++void protectAram(bool protect);
+ 
+ //functions to register and map handlers/memory
+ handler registerHandler(ReadMem8FP *read8, ReadMem16FP *read16, ReadMem32FP *read32, WriteMem8FP *write8, WriteMem16FP *write16, WriteMem32FP *write32);
+diff --git a/core/linux/posix_vmem.cpp b/core/linux/posix_vmem.cpp
+index 2d4241090..4f35eedbd 100644
+--- a/core/linux/posix_vmem.cpp
++++ b/core/linux/posix_vmem.cpp
+@@ -71,6 +71,14 @@ bool region_unlock(void *start, size_t len)
+ 	return true;
+ }
+ 
++bool region_noaccess(void *start, size_t len)
++{
++	size_t inpage = (uintptr_t)start & PAGE_MASK;
++	if (mprotect((u8*)start - inpage, len + inpage, PROT_NONE))
++		die("mprotect failed...");
++	return true;
++}
++
+ bool region_set_exec(void *start, size_t len)
+ {
+ 	size_t inpage = (uintptr_t)start & PAGE_MASK;
+diff --git a/core/oslib/virtmem.h b/core/oslib/virtmem.h
+index 1a62db5c3..26c62108c 100644
+--- a/core/oslib/virtmem.h
++++ b/core/oslib/virtmem.h
+@@ -50,6 +50,8 @@ void release_jit_block(void *code_area1, void *code_area2, size_t size);
+ 
+ bool region_lock(void *start, std::size_t len);
+ bool region_unlock(void *start, std::size_t len);
++// No access at all (accesses fault)
++bool region_noaccess(void *start, std::size_t len);
+ bool region_set_exec(void *start, std::size_t len);
+ 
+ } // namespace vmem
+diff --git a/core/windows/win_vmem.cpp b/core/windows/win_vmem.cpp
+index e7dc32739..6bab5a4c8 100644
+--- a/core/windows/win_vmem.cpp
++++ b/core/windows/win_vmem.cpp
+@@ -23,6 +23,16 @@ bool region_lock(void *start, size_t len)
+ 	return true;
+ }
+ 
++bool region_noaccess(void *start, size_t len)
++{
++	DWORD old;
++	if (!VirtualProtect(start, len, PAGE_NOACCESS, &old)) {
++		ERROR_LOG(VMEM, "VirtualProtect(%p, %x, NA) failed: %d", start, (u32)len, GetLastError());
++		die("VirtualProtect(na) failed");
++	}
++	return true;
++}
++
+ bool region_unlock(void *start, size_t len)
+ {
+ 	DWORD old;
+diff --git a/shell/switch/libnx_vmem.cpp b/shell/switch/libnx_vmem.cpp
+index 3c5320429..5722fd26b 100644
+--- a/shell/switch/libnx_vmem.cpp
++++ b/shell/switch/libnx_vmem.cpp
+@@ -61,6 +61,23 @@ bool region_unlock(void *start, size_t len)
+ 	return true;
+ }
+ 
++bool region_noaccess(void *start, size_t len)
++{
++	const size_t inpage = (uintptr_t)start & PAGE_MASK;
++	len = (len + inpage + PAGE_SIZE - 1) & ~PAGE_MASK;
++
++	Result rc;
++	uintptr_t start_addr = (uintptr_t)start - inpage;
++	for (uintptr_t addr = start_addr; addr < (start_addr + len); addr += PAGE_SIZE)
++	{
++		rc = svcSetMemoryPermission((void *)addr, PAGE_SIZE, Perm_None);
++		if (R_FAILED(rc))
++			ERROR_LOG(VMEM, "Failed to SetPerm Perm_None on %p len 0x%x rc 0x%x", (void*)addr, PAGE_SIZE, rc);
++	}
++
++	return true;
++}
++
+ // Implement vmem initialization for RAM, ARAM, VRAM and SH4 context, fpcb etc.
+ 
+ // vmem_base_addr points to an address space of 512MB that can be used for fast memory ops.

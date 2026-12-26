@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 22:23:15 -0300
+Subject: [PATCH 18/36] arm64 rec: map the on-chip RAM into the fast memory
+ area
+
+The 8 KB on-chip RAM (area 7, CCR.ORA) becomes a memfd. Without the
+MMU, a faulting fast memory access to 1C000000-1EFFFFFF maps that 4 KB
+page onto the right half of the on-chip RAM (OIX 0 or 1) and retries,
+instead of turning the access into a slow handler call for good. The
+pages are unmapped when CCR.ORA or CCR.OIX change, on reset and when a
+savestate is loaded.
+
+From Davcast 8053553e1 (on-chip RAM part), GPL-2.0-or-later.
+---
+ core/hw/sh4/modules/ccn.cpp  |  3 ++
+ core/hw/sh4/sh4_mmr.cpp      | 70 ++++++++++++++++++++++++++++++++++--
+ core/hw/sh4/sh4_mmr.h        |  5 +++
+ core/rec-ARM64/rec_arm64.cpp | 11 ++++++
+ 4 files changed, 87 insertions(+), 2 deletions(-)
+
+diff --git a/core/hw/sh4/modules/ccn.cpp b/core/hw/sh4/modules/ccn.cpp
+index ae5003b5a..2988e1811 100644
+--- a/core/hw/sh4/modules/ccn.cpp
++++ b/core/hw/sh4/modules/ccn.cpp
+@@ -78,6 +78,9 @@ static void CCN_CCR_write(u32 addr, u32 value)
+ 		temp.OCI = 0;
+ 	}
+ 
++	// DavCast: the on-chip RAM pages mapped into the dynarec fast memory area depend on ORA and OIX
++	if (temp.ORA != CCN_CCR.ORA || temp.OIX != CCN_CCR.OIX)
++		ocrUnmapPages();
+ 	CCN_CCR=temp;
+ }
+ 
+diff --git a/core/hw/sh4/sh4_mmr.cpp b/core/hw/sh4/sh4_mmr.cpp
+index 69c7b0065..68f8aa919 100644
+--- a/core/hw/sh4/sh4_mmr.cpp
++++ b/core/hw/sh4/sh4_mmr.cpp
+@@ -15,8 +15,34 @@
+ 
+ #include <array>
+ #include <map>
+-
+-static std::array<u8, 0x2000> OnChipRAM;	// 8 KB
++#ifdef __linux__
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
++// DavCast: the on-chip RAM is a shared memory file, so that the arm64 dynarec can also map its pages
++// into the fast memory area (see ocrMapPage)
++static int ocrFd = -1;
++static std::array<u8, 0x2000>& ocrStorage()
++{
++	static std::array<u8, 0x2000> fallback;
++#ifdef __linux__
++	ocrFd = memfd_create("davcast_ocr", MFD_CLOEXEC);
++	if (ocrFd >= 0)
++	{
++		if (ftruncate(ocrFd, 0x2000) == 0)
++		{
++			void *p = mmap(nullptr, 0x2000, PROT_READ | PROT_WRITE, MAP_SHARED, ocrFd, 0);
++			if (p != MAP_FAILED)
++				return *(std::array<u8, 0x2000> *)p;
++		}
++		close(ocrFd);
++		ocrFd = -1;
++	}
++#endif
++	return fallback;
++}
++static std::array<u8, 0x2000>& OnChipRAM = ocrStorage();	// 8 KB
+ 
+ //All registers are 4 byte aligned
+ 
+@@ -561,6 +587,44 @@ inline static u32 onChipRamOffset(u32 addr) {
+ 	return ((addr >> (CCN_CCR.OIX == 1 ? 13 : 1)) & 0x1000) | (addr & 0xfff);
+ }
+ 
++// DavCast: on-chip RAM pages mapped into the arm64 dynarec fast memory area
++static constexpr size_t OcrMaxPages = 256;
++static u8 *ocrPages[OcrMaxPages];
++static u32 ocrPageCount;
++
++bool ocrMapPage(u8 *hostPage, u32 addr29)
++{
++#ifdef __linux__
++	if (ocrFd < 0 || CCN_CCR.ORA != 1)
++		return false;
++	// 1F000000 and up is also P4 through the 29-bit mask: those keep faulting
++	if (addr29 < 0x1C000000 || addr29 >= 0x1F000000)
++		return false;
++	if (ocrPageCount >= OcrMaxPages)
++		return false;
++	// The 4 KB half is selected by address bit 13 (OIX = 0) or bit 25 (OIX = 1), see onChipRamOffset.
++	// Address bit 12 is ignored, so every 4 KB page maps entirely onto one half.
++	const u32 half = CCN_CCR.OIX ? (addr29 >> 25) & 1 : (addr29 >> 13) & 1;
++	void *p = mmap(hostPage, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, ocrFd, (off_t)half * 0x1000);
++	if (p == MAP_FAILED)
++		return false;
++	ocrPages[ocrPageCount++] = hostPage;
++	return true;
++#else
++	return false;
++#endif
++}
++
++void ocrUnmapPages()
++{
++#ifdef __linux__
++	for (u32 i = 0; i < ocrPageCount; i++)
++		// back to the reserved, inaccessible state of the unmapped parts of the fast memory area
++		mmap(ocrPages[i], 0x1000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
++	ocrPageCount = 0;
++#endif
++}
++
+ template <class T>
+ T DYNACALL ReadMem_area7_OCR(u32 addr)
+ {
+@@ -600,6 +664,7 @@ void sh4_mmr_init()
+ 
+ void sh4_mmr_reset(bool hard)
+ {
++	ocrUnmapPages();
+ 	OnChipRAM = {};
+ 	//Reset register values
+ 	bsc.reset();
+@@ -692,6 +757,7 @@ void serialize(Serializer& ser)
+ void deserialize(Deserializer& deser)
+ {
+ 	deser >> OnChipRAM;
++	ocrUnmapPages();	// DavCast: CCR may change below; the pages are mapped again on the next access
+ 
+ 	deser >> CCN;
+ 	deser >> UBC;
+diff --git a/core/hw/sh4/sh4_mmr.h b/core/hw/sh4/sh4_mmr.h
+index 6b6e554c7..e07702265 100644
+--- a/core/hw/sh4/sh4_mmr.h
++++ b/core/hw/sh4/sh4_mmr.h
+@@ -7,6 +7,11 @@
+ 
+ //For mem mapping
+ void map_area7();
++// DavCast: map one 4 KB page of the dynarec fast memory area (host address hostPage, 29-bit sh4 address addr29)
++// onto the on-chip RAM. Only with CCR.ORA set. Returns false if not mapped.
++bool ocrMapPage(u8 *hostPage, u32 addr29);
++// DavCast: unmap all of them (CCR.ORA or CCR.OIX changed, reset, savestate load)
++void ocrUnmapPages();
+ void map_p4();
+ 
+ void sh4_mmr_init();
+diff --git a/core/rec-ARM64/rec_arm64.cpp b/core/rec-ARM64/rec_arm64.cpp
+index ab1f51454..9cb558215 100644
+--- a/core/rec-ARM64/rec_arm64.cpp
++++ b/core/rec-ARM64/rec_arm64.cpp
+@@ -2906,6 +2906,17 @@ public:
+ 		{
+ 			const int addrIdx = directRegIndex((prev_op >> 5) & 0x1F, 0);
+ 			verify(addrIdx >= 0);
++			// DavCast: without mmu the faulting host address is x27 + (sh4 address & 0x1fffffff), x27 being the
++			// memory base just after the context. 1C000000-1EFFFFFF: on-chip RAM (area 7): map the page onto it and
++			// retry the access
++			const uintptr_t ramBase = reinterpret_cast<uintptr_t>(sh4ctx) + sizeof(Sh4Context);
++			const uintptr_t hostAddr = reinterpret_cast<uintptr_t>(faultAddress);
++			if (!mmu_enabled() && hostAddr >= ramBase + 0x1C000000 && hostAddr < ramBase + 0x20000000
++					&& ocrMapPage((u8 *)(hostAddr & ~(uintptr_t)0xfff), (u32)(hostAddr - ramBase)))
++			{
++				jitWriteProtect(*codeBuffer, true);
++				return true;
++			}
+ 			DynaCode *stub;
+ 			if (is_read)
+ 			{

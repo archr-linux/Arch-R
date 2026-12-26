@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 14:47:23 -0300
+Subject: [PATCH 30/36] audio: report the output queue fill level (SDL2 and
+ PulseAudio)
+
+AudioBackend::getQueueFill() returns how full the output queue is, in
+1/1000 (-1 when the backend can't tell); used by the frame pacing.
+For the bench probe, the time spent in the push and the SDL2 underruns
+are counted.
+---
+ core/audio/audiobackend_pulseaudio.cpp | 14 ++++++++++++++
+ core/audio/audiobackend_sdl2.cpp       | 11 +++++++++++
+ core/audio/audiostream.cpp             | 12 ++++++++++++
+ core/audio/audiostream.h               |  4 ++++
+ 4 files changed, 41 insertions(+)
+
+diff --git a/core/audio/audiobackend_pulseaudio.cpp b/core/audio/audiobackend_pulseaudio.cpp
+index c428fe691..40cad75d7 100644
+--- a/core/audio/audiobackend_pulseaudio.cpp
++++ b/core/audio/audiobackend_pulseaudio.cpp
+@@ -153,6 +153,20 @@ public:
+ 		return 0;
+ 	}
+ 
++	int getQueueFill() override
++	{
++		if (mainloop == nullptr || stream == nullptr)
++			return -1;
++		pa_threaded_mainloop_lock(mainloop);
++		const pa_buffer_attr *attr = pa_stream_get_buffer_attr(stream);
++		const size_t writable = pa_stream_writable_size(stream);
++		int fill = -1;
++		if (attr != nullptr && attr->tlength != 0 && attr->tlength != (uint32_t)-1 && writable != (size_t)-1)
++			fill = (int)(1000 - std::min<size_t>(writable, attr->tlength) * 1000 / attr->tlength);
++		pa_threaded_mainloop_unlock(mainloop);
++		return fill;
++	}
++
+ 	void term() override
+ 	{
+ 		if (mainloop)
+diff --git a/core/audio/audiobackend_sdl2.cpp b/core/audio/audiobackend_sdl2.cpp
+index 7396f59e7..877ceb201 100644
+--- a/core/audio/audiobackend_sdl2.cpp
++++ b/core/audio/audiobackend_sdl2.cpp
+@@ -4,6 +4,7 @@
+ #include "audiostream.h"
+ #include "cfg/option.h"
+ #include "stdclass.h"
++#include "bench.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -38,6 +39,8 @@ class SDLAudioBackend : AudioBackend
+ 		{
+ 			// No data, just output a bit of silence for the underrun
+ 			memset(stream, 0, len);
++			if (bench::enabled)
++				bench::audioUnderruns++;
+ 			backend->stream_mutex.unlock();
+ 			backend->read_wait.Set();
+ 			return;
+@@ -149,6 +152,14 @@ public:
+ 		return 1;
+ 	}
+ 
++	int getQueueFill() override
++	{
++		if (audiodev == 0 || sample_buffer_size == 0)
++			return -1;
++		std::lock_guard<std::mutex> _(stream_mutex);
++		return (int)(sample_count * 1000 / sample_buffer_size);
++	}
++
+ 	void term() override
+ 	{
+ 		if (audiodev)
+diff --git a/core/audio/audiostream.cpp b/core/audio/audiostream.cpp
+index 08c7f6aa9..aba488d23 100644
+--- a/core/audio/audiostream.cpp
++++ b/core/audio/audiostream.cpp
+@@ -60,11 +60,23 @@ void WriteSample(s16 r, s16 l)
+ 	if (++writePtr == SAMPLE_COUNT)
+ 	{
+ 		if (currentBackend != nullptr)
++		{
++			const u64 t0 = bench::enabled ? bench::nowNs() : 0;
+ 			currentBackend->push(Buffer, SAMPLE_COUNT, config::LimitFPS);
++			if (bench::enabled)
++				bench::audioPushNs += bench::nowNs() - t0;
++		}
+ 		writePtr = 0;
+ 	}
+ }
+ 
++int GetAudioQueueFill()
++{
++	if (currentBackend == nullptr)
++		return -1;
++	return currentBackend->getQueueFill();
++}
++
+ void InitAudio()
+ {
+ 	registerForEvents();
+diff --git a/core/audio/audiostream.h b/core/audio/audiostream.h
+index 786583e4e..9c1d1f8f6 100644
+--- a/core/audio/audiostream.h
++++ b/core/audio/audiostream.h
+@@ -15,6 +15,8 @@ public:
+ 	virtual bool init() = 0;
+ 	virtual u32 push(const void *data, u32 frames, bool wait) = 0;
+ 	virtual void term() {}
++	// Fill level of the output queue in 1/1000 of its size, -1 if unknown
++	virtual int getQueueFill() { return -1; }
+ 
+ 	struct Option {
+ 		std::string name;
+@@ -63,6 +65,8 @@ private:
+ void InitAudio();
+ void TermAudio();
+ void WriteSample(s16 right, s16 left);
++// Fill level of the audio output queue in 1/1000, -1 if the backend can't tell
++int GetAudioQueueFill();
+ 
+ void StartAudioRecording(bool eight_khz);
+ u32 RecordAudio(void *buffer, u32 samples);

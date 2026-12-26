@@ -3,12 +3,12 @@
 # Copyright (C) 2022-present JELOS (https://github.com/JustEnoughLinuxOS)
 
 PKG_NAME="flycast-sa"
-PKG_VERSION="5aa091fde632fb332c8d8c34e280d62dc951954c" # v2.7 + ArcherOS patches (flycast-archr)
-PKG_REV="5"
+PKG_VERSION="392a429e8b040b3e5bf6696cb4f984274fc44123" #v2.6
+PKG_REV="4"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://github.com/flyinghead/flycast"
 PKG_URL="${PKG_SITE}.git"
-PKG_DEPENDS_TARGET="toolchain alsa SDL2 libzip zip curl miniupnpc lua54 libao libpng"
+PKG_DEPENDS_TARGET="toolchain alsa SDL2 libzip zip curl miniupnpc lua54 libao"
 PKG_LONGDESC="Flycast is a multiplatform Sega Dreamcast, Naomi and Atomiswave emulator"
 PKG_TOOLCHAIN="cmake"
 PKG_PATCH_DIRS+="${DEVICE}"
@@ -25,9 +25,8 @@ fi
 if [ "${VULKAN_SUPPORT}" = "yes" ]; then
   PKG_DEPENDS_TARGET+=" ${VULKAN}"
   PKG_CMAKE_OPTS_TARGET+=" -DUSE_VULKAN=ON"
-  # Vulkan is the default renderer (start_flycast.sh), with GL when the
-  # GPU has no Vulkan driver: measured on the RK3326 (libmali g29p1), the
-  # same emulated speed as GLES and a fifth of the frame stalls.
+  # Vulkan is built in but stays opt-in (graphics_backend per system):
+  # it only exists with panfrost, and libmali is the default driver.
   GRENDERER="0"
 else
   PKG_CMAKE_OPTS_TARGET+=" -DUSE_VULKAN=OFF"
@@ -37,6 +36,10 @@ fi
 pre_configure_target() {
   export CXXFLAGS="${CXXFLAGS} -Wno-error=array-bounds"
   PKG_CMAKE_OPTS_TARGET+=" -DUSE_OPENMP=ON"
+  # -Ofast is intentional for Flycast: SH4 FPU emulation doesn't require
+  # strict IEEE 754, and Dreamcast hardware itself flushes denormals.
+  # Validated by JELOS/AmberELEC/ROCKNIX upstream for years.
+  sed -i 's/\-O[23]/-Ofast/' ${PKG_BUILD}/CMakeLists.txt
 }
 
 makeinstall_target() {

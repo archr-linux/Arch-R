@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 22:18:22 -0300
+Subject: [PATCH 08/36] arm64 rec: out-of-line slow path for fast memory
+ accesses
+
+Fast memory loads and stores no longer reserve nop padding for the
+slow path. When an access faults, only the faulting ldr/str is
+rewritten into a call to a shared stub that branches to the memory
+handler. Without the MMU, x27 holds the guest memory base so the add
+before each access goes away. Smaller blocks, same behaviour.
+
+From Davcast 3c98988b9 (djparentx), GPL-2.0-or-later.
+---
+ core/rec-ARM64/rec_arm64.cpp | 93 +++++++++++++++++++++++++-----------
+ 1 file changed, 65 insertions(+), 28 deletions(-)
+
+diff --git a/core/rec-ARM64/rec_arm64.cpp b/core/rec-ARM64/rec_arm64.cpp
+index f447339b1..f5d119f43 100644
+--- a/core/rec-ARM64/rec_arm64.cpp
++++ b/core/rec-ARM64/rec_arm64.cpp
+@@ -74,6 +74,8 @@ static DynaCode *linkBlockBranchStub;
+ static DynaCode *linkBlockNextStub;
+ static DynaCode *writeStoreQueue32;
+ static DynaCode *writeStoreQueue64;
++static DynaCode *readMemorySlowStub[4];	// DavCast: 1, 2, 4, 8 bytes
++static DynaCode *writeMemorySlowStub[4];
+ 
+ static void jitWriteProtect(Sh4CodeBuffer &codeBuffer, bool enable)
+ {
+@@ -1483,6 +1485,8 @@ public:
+ 		{
+ 			// Use x28 as sh4 context pointer
+ 			Mov(x28, x0);
++			// DavCast: x27 is the base of the sh4 memory space for fast memory accesses
++			Add(x27, x28, sizeof(Sh4Context));
+ 		}
+ 		Label do_interrupts;
+ 
+@@ -1641,6 +1645,30 @@ public:
+ 		Str(x1, MemOperand(x28, x0));
+ 		Ret();
+ 
++		// DavCast: out-of-line slow path stubs for faulting fast memory accesses (see rewrite())
++		// Called with bl from the block: w0 is the sh4 address, w1/x1 the value to write.
++		// Tail branch so the handler returns directly to the block.
++		Label readMemorySlowLabel[4];
++		Label writeMemorySlowLabel[4];
++		Bind(&readMemorySlowLabel[0]);
++		GenBranchRuntime(addrspace::read8SX32);
++		Bind(&readMemorySlowLabel[1]);
++		GenBranchRuntime(addrspace::read16SX32);
++		Bind(&readMemorySlowLabel[2]);
++		GenBranchRuntime(addrspace::read32);
++		Bind(&readMemorySlowLabel[3]);
++		GenBranchRuntime(addrspace::read64);
++		Bind(&writeMemorySlowLabel[0]);
++		Uxtb(w1, w1);
++		GenBranchRuntime(addrspace::write8);
++		Bind(&writeMemorySlowLabel[1]);
++		Uxth(w1, w1);
++		GenBranchRuntime(addrspace::write16);
++		Bind(&writeMemorySlowLabel[2]);
++		GenBranchRuntime(addrspace::write32);
++		Bind(&writeMemorySlowLabel[3]);
++		GenBranchRuntime(addrspace::write64);
++
+ 		FinalizeCode();
+ 		codeBuffer.advance(GetBuffer()->GetSizeInBytes());
+ 
+@@ -1652,22 +1680,32 @@ public:
+ 		blockCheckFail = GetLabelAddress<DynaCode *>(&blockCheckFailLabel);
+ 		writeStoreQueue32 = GetLabelAddress<DynaCode *>(&writeStoreQueue32Label);
+ 		writeStoreQueue64 = GetLabelAddress<DynaCode *>(&writeStoreQueue64Label);
+-
++		for (int i = 0; i < 4; i++)
++		{
++			readMemorySlowStub[i] = GetLabelAddress<DynaCode *>(&readMemorySlowLabel[i]);
++			writeMemorySlowStub[i] = GetLabelAddress<DynaCode *>(&writeMemorySlowLabel[i]);
++		}
++		
+ 		// Flush and invalidate caches
+ 		virtmem::flush_cache(
+ 			CC_RW2RX(GetBuffer()->GetStartAddress<void*>()), CC_RW2RX(GetBuffer()->GetEndAddress<void*>()),
+ 			GetBuffer()->GetStartAddress<void*>(), GetBuffer()->GetEndAddress<void*>());
+ 	}
+ 
++	// Only used by rewrite(): replaces the faulting str with a single call
+ 	void GenWriteStoreQueue(u32 size)
+ 	{
+-		Instruction *start_instruction = GetCursorAddress<Instruction *>();
+-
+ 		if (size == 4)
+ 			GenCall(writeStoreQueue32);
+ 		else
+ 			GenCall(writeStoreQueue64);
+-		EnsureCodeSize(start_instruction, write_memory_rewrite_size);
++	}
++
++	// Only used by rewrite(): replaces the faulting ldr/str with a single call to the slow path stub
++	void GenMemorySlowStubCall(bool read, u32 size)
++	{
++		const int index = size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3;
++		GenCall(read ? readMemorySlowStub[index] : writeMemorySlowStub[index]);
+ 	}
+ 
+ private:
+@@ -1922,32 +1960,31 @@ private:
+ 		if (!addrspace::virtmemEnabled())
+ 			return false;
+ 
+-		Instruction *start_instruction = GetCursorAddress<Instruction *>();
+-
+-		// WARNING: the rewrite code relies on having 2 ops before the memory access
+-		// Update rewrite (and perhaps read_memory_rewrite_size) if adding or removing code
++		// DavCast: no nop padding. On fault, rewrite() replaces the ldr with a call to a slow path stub.
++		// Without mmu, x27 holds the memory base (x28 + sizeof(Sh4Context)) so the add isn't needed.
++		const Register base = mmu_enabled() ? x28 : x27;
+ 		Ubfx(x1, x0, 0, 29);
+-		Add(x1, x1, sizeof(Sh4Context), LeaveFlags);
++		if (mmu_enabled())
++			Add(x1, x1, sizeof(Sh4Context), LeaveFlags);
+ 
+ 		switch (op.size)
+ 		{
+ 		case 1:
+-			Ldrsb(w0, MemOperand(x28, x1));
++			Ldrsb(w0, MemOperand(base, x1));
+ 			break;
+ 
+ 		case 2:
+-			Ldrsh(w0, MemOperand(x28, x1));
++			Ldrsh(w0, MemOperand(base, x1));
+ 			break;
+ 
+ 		case 4:
+-			Ldr(w0, MemOperand(x28, x1));
++			Ldr(w0, MemOperand(base, x1));
+ 			break;
+ 
+ 		case 8:
+-			Ldr(x0, MemOperand(x28, x1));
++			Ldr(x0, MemOperand(base, x1));
+ 			break;
+ 		}
+-		EnsureCodeSize(start_instruction, read_memory_rewrite_size);
+ 
+ 		return true;
+ 	}
+@@ -2064,32 +2101,31 @@ private:
+ 		if (!addrspace::virtmemEnabled())
+ 			return false;
+ 
+-		Instruction *start_instruction = GetCursorAddress<Instruction *>();
+-
+-		// WARNING: the rewrite code relies on having 2 ops before the memory access
+-		// Update rewrite (and perhaps write_memory_rewrite_size) if adding or removing code
++		// DavCast: no nop padding. On fault, rewrite() replaces the str with a call to a slow path stub.
++		// Without mmu, x27 holds the memory base (x28 + sizeof(Sh4Context)) so the add isn't needed.
++		const Register base = mmu_enabled() ? x28 : x27;
+ 		Ubfx(x7, x0, 0, 29);
+-		Add(x7, x7, sizeof(Sh4Context), LeaveFlags);
++		if (mmu_enabled())
++			Add(x7, x7, sizeof(Sh4Context), LeaveFlags);
+ 
+ 		switch(op.size)
+ 		{
+ 		case 1:
+-			Strb(w1, MemOperand(x28, x7));
++			Strb(w1, MemOperand(base, x7));
+ 			break;
+ 
+ 		case 2:
+-			Strh(w1, MemOperand(x28, x7));
++			Strh(w1, MemOperand(base, x7));
+ 			break;
+ 
+ 		case 4:
+-			Str(w1, MemOperand(x28, x7));
++			Str(w1, MemOperand(base, x7));
+ 			break;
+ 
+ 		case 8:
+-			Str(x1, MemOperand(x28, x7));
++			Str(x1, MemOperand(base, x7));
+ 			break;
+ 		}
+-		EnsureCodeSize(start_instruction, write_memory_rewrite_size);
+ 
+ 		return true;
+ 	}
+@@ -2421,15 +2457,16 @@ public:
+ 		}
+ 		verify(found);
+ 
+-		// Skip the preceding ops (add, ubfx)
+-		u32 *code_rewrite = code_ptr - 2;
++		// DavCast: only the faulting ldr/str is replaced, by a call to an out-of-line slow path stub.
++		// w0 still holds the sh4 address (and w1/x1 the value to write), the preceding ubfx/add only wrote x1/x7.
++		u32 *code_rewrite = code_ptr;
+ 		Arm64Assembler *assembler = new Arm64Assembler(*sh4ctx, *codeBuffer, code_rewrite);
+ 		if (is_read)
+-			assembler->GenReadMemorySlow(size);
++			assembler->GenMemorySlowStubCall(true, size);
+ 		else if (!is_read && size >= 4 && (context.x0 >> 26) == 0x38)
+ 			assembler->GenWriteStoreQueue(size);
+ 		else
+-			assembler->GenWriteMemorySlow(size);
++			assembler->GenMemorySlowStubCall(false, size);
+ 		assembler->Finalize(true);
+ 		delete assembler;
+ 		context.pc = (uintptr_t)CC_RW2RX(code_rewrite);

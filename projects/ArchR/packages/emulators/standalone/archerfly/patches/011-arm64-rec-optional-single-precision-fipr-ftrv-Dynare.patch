@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 22:20:00 -0300
+Subject: [PATCH 11/36] arm64 rec: optional single precision fipr/ftrv
+ (Dynarec.FastMatrix, off)
+
+Single precision NEON for fipr and ftrv. Faster, but the result is no
+longer bit-identical to the canonical double precision implementation,
+so it is off by default (Advanced settings).
+
+From Davcast 7d1bbcafe and 86e62b4cc (djparentx), GPL-2.0-or-later.
+---
+ core/cfg/option.cpp          |  1 +
+ core/cfg/option.h            |  1 +
+ core/rec-ARM64/rec_arm64.cpp | 35 +++++++++++++++++++++++++++++++++++
+ core/ui/settings.cpp         |  2 ++
+ shell/libretro/option.cpp    |  1 +
+ 5 files changed, 40 insertions(+)
+
+diff --git a/core/cfg/option.cpp b/core/cfg/option.cpp
+index 71006758d..28a60e5cc 100644
+--- a/core/cfg/option.cpp
++++ b/core/cfg/option.cpp
+@@ -26,6 +26,7 @@ namespace config {
+ 
+ Option<bool> DynarecEnabled("Dynarec.Enabled", true);
+ Option<bool> DynarecIdleSkip("Dynarec.IdleSkip", true);
++Option<bool> DynarecFastMatrix("Dynarec.FastMatrix", false);
+ Option<int> Sh4Clock("Sh4Clock", 200);
+ 
+ // General
+diff --git a/core/cfg/option.h b/core/cfg/option.h
+index 6d4c5e67a..fb0837f2c 100644
+--- a/core/cfg/option.h
++++ b/core/cfg/option.h
+@@ -351,6 +351,7 @@ using OptionString = Option<std::string>;
+ 
+ extern Option<bool> DynarecEnabled;
+ extern Option<bool> DynarecIdleSkip;
++extern Option<bool> DynarecFastMatrix;
+ #ifndef LIBRETRO
+ extern Option<int> Sh4Clock;
+ #endif
+diff --git a/core/rec-ARM64/rec_arm64.cpp b/core/rec-ARM64/rec_arm64.cpp
+index 77807f05d..feb04d6bf 100644
+--- a/core/rec-ARM64/rec_arm64.cpp
++++ b/core/rec-ARM64/rec_arm64.cpp
+@@ -45,6 +45,7 @@ using namespace vixl::aarch64;
+ #include "oslib/virtmem.h"
+ #include "emulator.h"
+ #include "idleskip.h"
++#include "cfg/option.h"
+ 
+ struct DynaRBI : RuntimeBlockInfo
+ {
+@@ -944,7 +945,27 @@ public:
+ 				break;
+ 
+ 			// Double precision NEON, bit-identical to the canonical innerProduct() implementations
++			// DavCast: single precision when the Dynarec.FastMatrix option is on
+ 			case shop_fipr:
++				if (config::DynarecFastMatrix)
++				{
++					Add(x9, x28, op.rs1.reg_offset());
++					Ld1(v0.V4S(), MemOperand(x9));
++					if (op.rs1._reg != op.rs2._reg)
++					{
++						Add(x9, x28, op.rs2.reg_offset());
++						Ld1(v1.V4S(), MemOperand(x9));
++						Fmul(v0.V4S(), v0.V4S(), v1.V4S());
++					}
++					else
++					{
++						Fmul(v0.V4S(), v0.V4S(), v0.V4S());
++					}
++					Faddp(v0.V4S(), v0.V4S(), v0.V4S());
++					Faddp(s0, v0.V2S());
++					host_reg_to_shil_param(op.rd, s0);
++					break;
++				}
+ 				Add(x9, x28, op.rs1.reg_offset());
+ 				Ld1(v0.V4S(), MemOperand(x9));
+ 				Fcvtl(v1.V2D(), v0.V2S());
+@@ -972,6 +993,20 @@ public:
+ 				break;
+ 
+ 			case shop_ftrv:
++				if (config::DynarecFastMatrix)
++				{
++					Add(x9, x28, op.rs1.reg_offset());
++					Ld1(v16.V4S(), MemOperand(x9));
++					Add(x9, x28, op.rs2.reg_offset());
++					Ld1(v0.V4S(), v1.V4S(), v2.V4S(), v3.V4S(), MemOperand(x9));
++					Fmul(v18.V4S(), v0.V4S(), v16.S(), 0);
++					Fmla(v18.V4S(), v1.V4S(), v16.S(), 1);
++					Fmla(v18.V4S(), v2.V4S(), v16.S(), 2);
++					Fmla(v18.V4S(), v3.V4S(), v16.S(), 3);
++					Add(x9, x28, op.rd.reg_offset());
++					St1(v18.V4S(), MemOperand(x9));
++					break;
++				}
+ 				Add(x9, x28, op.rs1.reg_offset());
+ 				Ld1(v0.V4S(), MemOperand(x9));
+ 				Fcvtl(v16.V2D(), v0.V2S());
+diff --git a/core/ui/settings.cpp b/core/ui/settings.cpp
+index 656b468fa..6eda10661 100644
+--- a/core/ui/settings.cpp
++++ b/core/ui/settings.cpp
+@@ -47,6 +47,8 @@ static void gui_settings_advanced()
+ 				"%d MHz");
+ 		OptionCheckbox(T("Idle Loop Skip"), config::DynarecIdleSkip,
+ 				T("Skip the passes of the game's wait loops. Faster. Takes effect after restarting the game"));
++		OptionCheckbox(T("Fast Matrix Math"), config::DynarecFastMatrix,
++				T("Single precision FTRV/FIPR. Faster but less accurate. Takes effect after restarting the game"));
+     }
+ #ifdef GDB_SERVER
+ 	ImGui::Spacing();
+diff --git a/shell/libretro/option.cpp b/shell/libretro/option.cpp
+index ca215ccb0..21be65b49 100644
+--- a/shell/libretro/option.cpp
++++ b/shell/libretro/option.cpp
+@@ -25,6 +25,7 @@ namespace config {
+ 
+ Option<bool> DynarecEnabled("", true);
+ Option<bool> DynarecIdleSkip("", true);
++Option<bool> DynarecFastMatrix("", false);
+ IntOption Sh4Clock(CORE_OPTION_NAME "_sh4clock", 200);
+ 
+ // General
