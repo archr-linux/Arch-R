@@ -558,11 +558,16 @@ port() {
     echo "gpu: $(timeout 5 gpudriver 2>/dev/null | head -n 1)"
     section "missing libraries (ldd, the port's libs first)"
     if [ -d "${dir}" ]; then
+      # The port's own library folders, wherever it keeps them (NextOS
+      # ports use runtime/lib): a library shipped there is not missing.
+      local portlibs
+      portlibs=$(find "${dir}" -maxdepth 4 -name '*.so*' \( -type f -o -type l \) -printf '%h\n' 2>/dev/null |
+        sort -u | head -n 20 | paste -sd:)
       while IFS= read -r -d '' f; do
         [ "$(head -c 4 "${f}" 2>/dev/null | od -An -c | tr -d ' ')" = '177ELF' ] || continue
         elf=$((elf + 1))
         [ "${elf}" -le 20 ] || break
-        LD_LIBRARY_PATH="${dir}/libs:${dir}/lib:${dir}/libs.${DEVICE_ARCH:-aarch64}:/usr/lib/compat" \
+        LD_LIBRARY_PATH="${f%/*}:${portlibs:+${portlibs}:}${dir}/libs:${dir}/lib:${dir}/libs.${DEVICE_ARCH:-aarch64}:/usr/lib/compat" \
           run ldd "${f}" | grep 'not found' | sed "s#^#${f#"${dir}/"}: #"
       done < <(find "${dir}" -maxdepth 3 -type f -size +1k -print0 2>/dev/null)
     fi
