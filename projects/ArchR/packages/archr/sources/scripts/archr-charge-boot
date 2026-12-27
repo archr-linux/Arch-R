@@ -10,14 +10,45 @@
 # pressed: power off again, and the battery keeps charging, as it did
 # before the cable woke it up.
 #
+# A reboot is no power-on: ON_SOURCE still says what turned the console on
+# the time before. After a reboot from a console the charger had turned on,
+# it read "charger" and the console went off instead of coming back (an
+# AISLPC RG43V PRO after an update, 2026-12-22). So the way down marks a
+# reboot (ExecStop, "stop") and the next boot trusts the mark, not the
+# register.
+#
 # A register that read "charger" at every power-on would leave the console
 # that can never boot: after 3 power-offs in a row this one boots anyway.
 
-COUNT=/storage/.cache/archr-charge-boot
-LOG=/storage/.cache/archr-charge-boot.log
+: "${REGMAP:=/sys/kernel/debug/regmap}"
+: "${CACHE:=/storage/.cache}"
+COUNT=${CACHE}/archr-charge-boot
+LOG=${CACHE}/archr-charge-boot.log
+MARK=${CACHE}/archr-charge-boot.reboot
+
+log() {
+  mkdir -p "${CACHE}"
+  echo "$(date '+%F %T') $*" >>"${LOG}"
+  tail -n 50 "${LOG}" >"${LOG}.new" 2>/dev/null && mv -f "${LOG}.new" "${LOG}"
+}
+
+if [ "$1" = stop ]; then
+  if systemctl list-jobs --no-legend 2>/dev/null | grep -Eq '(^|[[:space:]])(reboot|kexec)\.target([[:space:]]|$)'; then
+    mkdir -p "${CACHE}"
+    : >"${MARK}"
+    sync
+  fi
+  exit 0
+fi
+
+if [ -e "${MARK}" ]; then
+  rm -f "${MARK}" "${COUNT}"
+  log "after a reboot: booting"
+  exit 0
+fi
 
 on=
-for d in /sys/kernel/debug/regmap/*-0020; do
+for d in "${REGMAP}"/*-0020; do
   [ -r "${d}/registers" ] || continue
   grep -qs '^rk8' "${d}/name" || grep -qs '^rk8' "/sys/bus/i2c/devices/${d##*/}/name" || continue
   on=$(sed -n 's/^f5: \([0-9a-f][0-9a-f]\)$/\1/p' "${d}/registers")
@@ -36,11 +67,10 @@ case "${n}" in ''|*[!0-9]*) n=0 ;; esac
 mkdir -p "${COUNT%/*}"
 if [ "${n}" -ge 3 ]; then
   rm -f "${COUNT}"
-  echo "$(date '+%F %T') on=0x${on}: booting, ${n} charger power-offs in a row" >>"${LOG}"
+  log "on=0x${on}: booting, ${n} charger power-offs in a row"
   exit 0
 fi
 echo $((n + 1)) >"${COUNT}"
-echo "$(date '+%F %T') on=0x${on}: charger plugged in while off, powering off" >>"${LOG}"
-tail -n 50 "${LOG}" >"${LOG}.new" 2>/dev/null && mv -f "${LOG}.new" "${LOG}"
+log "on=0x${on}: charger plugged in while off, powering off"
 sync
 systemctl --no-block poweroff

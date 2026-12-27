@@ -13,6 +13,10 @@ ConditionPathIsDirectory=/sys/kernel/debug/regmap
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/archr-charge-boot
+# Stays "active" so that its stop runs on the way down, while /storage is
+# still mounted: it marks a reboot for the next boot.
+RemainAfterExit=yes
+ExecStop=/usr/bin/archr-charge-boot stop
 
 [Install]
 WantedBy=sysinit.target
