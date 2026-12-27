@@ -1,0 +1,74 @@
+From 234cb6fb2d7c7ab1ab72c1fd2f7bfd7b28c32bac Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 11:00:50 -0300
+Subject: [PATCH 69/83] SAS: Compute uninterrupted gain ramps without
+ per-sample phase checks
+
+Bound the complete linear or exponential run before entering a simpler loop. Preserve the full envelope height and the original handling of bends, transitions, releases and uncommon rates. Exercise the branch boundaries and all four rate remainders against single steps.
+---
+ Core/HW/SasAudio.cpp | 49 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/Core/HW/SasAudio.cpp b/Core/HW/SasAudio.cpp
+index cc4254758b..e7045185fb 100644
+--- a/Core/HW/SasAudio.cpp
++++ b/Core/HW/SasAudio.cpp
+@@ -1233,6 +1233,55 @@ inline void ADSREnvelope::Step() {
+ }
+ 
+ void ADSREnvelope::GetGains(int *gains, int count) {
++	// A whole grain on one curve needs neither clamping nor per-sample
++	// phase checks. Leave short runs and all transitions to Step() below.
++	if (count >= 4 && height_ >= 0 && height_ <= PSP_SAS_ENVELOPE_HEIGHT_MAX) {
++		constexpr int full = PSP_SAS_ENVELOPE_HEIGHT_MAX;
++		constexpr int bend = full / 4 * 3;
++		int delta = 0;
++		if (state_ == STATE_ATTACK && attackRate > 0) {
++			if (attackType == PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE)
++				delta = attackRate;
++			else if (attackType == PSP_SAS_ADSR_CURVE_MODE_LINEAR_BENT) {
++				if (height_ > bend)
++					delta = attackRate / 4;
++				else if (height_ + (s64)attackRate * (count - 1) <= bend)
++					delta = attackRate;
++			}
++		} else if (state_ == STATE_SUSTAIN && sustainType == PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE && sustainRate > 0) {
++			delta = -sustainRate;
++		} else if (state_ == STATE_RELEASE && releaseType == PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE && releaseRate > 0) {
++			delta = -releaseRate;
++		}
++
++		const s64 end = height_ + (s64)delta * count;
++		if (delta != 0 && end > 0 && end < full) {
++			int level = (int)height_;
++			for (int i = 0; i < count; ++i) {
++				gains[i] = (level + (1 << 14)) >> 15;
++				level += delta;
++			}
++			height_ = end;
++			return;
++		}
++
++		if (state_ == STATE_SUSTAIN && sustainType == PSP_SAS_ADSR_CURVE_MODE_EXPONENT_DECREASE && sustainRate > 0) {
++			// In [0, full] the correction is between zero and rate / 4.
++			// Even the largest possible decrement must leave the voice active.
++			const u32 rate = sustainRate;
++			const u32 fall = (rate + 3) / 4;
++			if (height_ > (s64)fall * count) {
++				u32 level = (u32)height_;
++				for (int i = 0; i < count; ++i) {
++					gains[i] = (level + (1 << 14)) >> 15;
++					level -= fall - (u32)(((u64)(full - level) * rate) >> 32);
++				}
++				height_ = level;
++				return;
++			}
++		}
++	}
++
+ 	// Most blocks stay on one curve. Keep the full precision between
+ 	// samples, and leave the first phase transition to Step().
+ 	int i = 0;
+-- 
+2.56.1
+

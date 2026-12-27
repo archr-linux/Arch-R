@@ -1,0 +1,99 @@
+From bd14986d32738d2b2d14321981dc218fd11279ed Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 10:20:29 -0300
+Subject: [PATCH 67/83] GE: Add optional streaming stores for aligned ARM64
+ VRAM transfers
+
+Use PPSSPP_GE_PREFETCH=3 on Linux ARM64 to copy full 128-byte groups with paired non-temporal stores. Only use the existing disjoint, contiguous RAM to VRAM path. Other sizes and alignments fall back to mode 2. Leave the default unchanged while we measure whole-frame effects.
+---
+ GPU/Common/BlockTransfer.h | 41 ++++++++++++++++++++++++++++++++++++++
+ GPU/GPUCommon.cpp          |  9 +++++++--
+ 2 files changed, 48 insertions(+), 2 deletions(-)
+
+diff --git a/GPU/Common/BlockTransfer.h b/GPU/Common/BlockTransfer.h
+index 3fa80e8b5d..910da3cedf 100644
+--- a/GPU/Common/BlockTransfer.h
++++ b/GPU/Common/BlockTransfer.h
+@@ -1,7 +1,10 @@
+ #pragma once
+ 
++#include <cstdint>
+ #include <cstring>
+ 
++#include "ppsspp_config.h"
++
+ #include "Common/CommonTypes.h"
+ 
+ // The caller has checked both ranges and ruled out overlap and wrapping.
+@@ -28,3 +31,41 @@ inline void CopyBlockWithPrefetch(u8 *dst, const u8 *src, u32 size, bool include
+ #endif
+ 	memcpy(dst, src, size);
+ }
++
++// A pair of non-temporal stores covers one whole 64-byte cache line.
++// Keep the normal path for partial lines or unaligned inputs.
++inline void CopyBlockStreaming(u8 *dst, const u8 *src, u32 size) {
++#if PPSSPP_ARCH(ARM64_NEON) && PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
++	if (size < 512 || (size & 127) || (reinterpret_cast<uintptr_t>(dst) & 63) || (reinterpret_cast<uintptr_t>(src) & 15)) {
++		CopyBlockWithPrefetch(dst, src, size, true);
++		return;
++	}
++
++	constexpr u32 ahead = 512;
++	for (u32 i = 0; i < ahead; i += 64)
++		__builtin_prefetch(src + i);
++	do {
++		if (size > ahead) {
++			__builtin_prefetch(src + ahead);
++			__builtin_prefetch(src + ahead + 64);
++		}
++		asm volatile(
++			"ldp q0, q1, [%0]\n"
++			"ldp q2, q3, [%0, #32]\n"
++			"ldp q4, q5, [%0, #64]\n"
++			"ldp q6, q7, [%0, #96]\n"
++			"stnp q0, q1, [%1]\n"
++			"stnp q2, q3, [%1, #32]\n"
++			"stnp q4, q5, [%1, #64]\n"
++			"stnp q6, q7, [%1, #96]\n"
++			:
++			: "r"(src), "r"(dst)
++			: "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "memory");
++		dst += 128;
++		src += 128;
++		size -= 128;
++	} while (size);
++#else
++	CopyBlockWithPrefetch(dst, src, size, true);
++#endif
++}
+diff --git a/GPU/GPUCommon.cpp b/GPU/GPUCommon.cpp
+index feb6fb8879..7c046e8350 100644
+--- a/GPU/GPUCommon.cpp
++++ b/GPU/GPUCommon.cpp
+@@ -2705,15 +2705,20 @@ void GPUCommon::DoBlockTransfer(u32 skipDrawReason) {
+ 			const u8 *srcp = Memory::GetPointerOrException(srcLineStartAddr);
+ 			u8 *dstp = Memory::GetPointerWriteOrException(dstLineStartAddr);
+ #if PPSSPP_ARCH(ARM64) && PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
+-			enum class Prefetch { Off, Large, IncludeShort };
++			enum class Prefetch { Off, Large, IncludeShort, Streaming };
+ 			static const Prefetch prefetch = []() {
+ 				const char *value = std::getenv("PPSSPP_GE_PREFETCH");
++				if (value && !std::strcmp(value, "3"))
++					return Prefetch::Streaming;
+ 				if (value && !std::strcmp(value, "2"))
+ 					return Prefetch::IncludeShort;
+ 				return value && !std::strcmp(value, "1") ? Prefetch::Large : Prefetch::Off;
+ 			}();
+ 			if (prefetch != Prefetch::Off && Memory::IsRAMAddress(src) && Memory::IsVRAMAddress(dst)) {
+-				CopyBlockWithPrefetch(dstp, srcp, bytesToCopy, prefetch == Prefetch::IncludeShort);
++				if (prefetch == Prefetch::Streaming)
++					CopyBlockStreaming(dstp, srcp, bytesToCopy);
++				else
++					CopyBlockWithPrefetch(dstp, srcp, bytesToCopy, prefetch == Prefetch::IncludeShort);
+ 			} else
+ #endif
+ 			{
+-- 
+2.56.1
+

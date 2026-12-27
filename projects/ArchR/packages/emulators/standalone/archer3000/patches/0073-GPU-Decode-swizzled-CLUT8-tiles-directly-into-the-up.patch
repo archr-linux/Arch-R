@@ -1,0 +1,96 @@
+From 5728a124b57736e88d61f8291f5cef537aa9130c Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 14:13:39 -0300
+Subject: [PATCH 73/83] GPU: Decode swizzled CLUT8 tiles directly into the
+ upload buffer
+
+Handle simple 32-bit palettes in rows of complete tiles. Preserve the alpha mask, source stride and destination padding. Keep the existing conversion for other layouts.
+---
+ GPU/Common/TextureCacheCommon.cpp | 13 +++++++++----
+ GPU/Common/TextureDecoder.cpp     | 24 ++++++++++++++++++++++++
+ GPU/Common/TextureDecoder.h       |  3 +++
+ 3 files changed, 36 insertions(+), 4 deletions(-)
+
+diff --git a/GPU/Common/TextureCacheCommon.cpp b/GPU/Common/TextureCacheCommon.cpp
+index 8adf87a74a..f39fe15303 100644
+--- a/GPU/Common/TextureCacheCommon.cpp
++++ b/GPU/Common/TextureCacheCommon.cpp
+@@ -2359,10 +2359,6 @@ TextureAlpha TextureCacheCommon::DecodeTextureLevel(u8 *out, int outPitch, GETex
+ }
+ 
+ TextureAlpha TextureCacheCommon::ReadIndexedTex(u8 *out, int outPitch, int w, int h, int level, const u8 *texptr, int bytesPerIndex, int bufw, bool swizzled, bool reverseColors, bool expandTo32Bit) {
+-	if (swizzled) {
+-		texptr = UnswizzleToTemp(texptr, w, h, bufw, bytesPerIndex);
+-	}
+-
+ 	// Misshitsu no Sacrifice has separate CLUT data, this is a hack to allow it.
+ 	// Normally separate CLUTs are not allowed for 8-bit or higher indices.
+ 	const bool mipmapShareClut = gstate.isClutSharedForMipmaps() || gstate.getClutLoadBlocks() != 0x40;
+@@ -2373,6 +2369,15 @@ TextureAlpha TextureCacheCommon::ReadIndexedTex(u8 *out, int outPitch, int w, in
+ 	const u16 *clut16 = (const u16 *)clutBuf_ + clutSharingOffset;
+ 	const u32 *clut32 = (const u32 *)clutBuf_ + clutSharingOffset;
+ 
++	if (swizzled) {
++		if (bytesPerIndex == 1 && palFormat == GE_CMODE_32BIT_ABGR8888 && gstate.isClutIndexSimple() &&
++				w <= bufw && (w & 15) == 0 && (bufw & 15) == 0) {
++			const u32 mask = DecodeSwizzledCLUT8(out, outPitch, texptr, bufw, w, h, clut32);
++			return AlphaSumIsFull(mask, ClutFormatToFullAlpha(palFormat, reverseColors)) ? TextureAlpha::Solid : TextureAlpha::Any;
++		}
++		texptr = UnswizzleToTemp(texptr, w, h, bufw, bytesPerIndex);
++	}
++
+ 	if (expandTo32Bit && palFormat != GE_CMODE_32BIT_ABGR8888) {
+ 		const u16 *clut16raw = (const u16 *)clutBufRaw_ + clutSharingOffset;
+ 		// It's possible to access the latter half of the CLUT using the start pos.
+diff --git a/GPU/Common/TextureDecoder.cpp b/GPU/Common/TextureDecoder.cpp
+index 59e81d4bfa..c6d1e5c354 100644
+--- a/GPU/Common/TextureDecoder.cpp
++++ b/GPU/Common/TextureDecoder.cpp
+@@ -380,6 +380,30 @@ void DoSwizzleTex16(const u32 *ysrcp, u8 *texptr, int bxc, int byc, u32 pitch) {
+ 	}
+ }
+ 
++u32 DecodeSwizzledCLUT8(u8 *out, int outPitch, const u8 *src, int bufw, int w, int h, const u32 *clut) {
++	// Walk rows of 16x8 tiles so that writes to the upload buffer stay sequential.
++	u32 mask = 0xFFFFFFFF;
++	for (int y = 0; y < h; ++y) {
++		const u8 *row = src + (y & ~7) * bufw + (y & 7) * 16;
++		u32 *dst = (u32 *)(out + y * outPitch);
++		for (int x = 0; x < w; x += 16) {
++			const u8 *indices = row + x * 8;
++			for (int i = 0; i < 16; i += 4) {
++				const u32 a = clut[indices[i]];
++				const u32 b = clut[indices[i + 1]];
++				const u32 c = clut[indices[i + 2]];
++				const u32 d = clut[indices[i + 3]];
++				dst[x + i] = a;
++				dst[x + i + 1] = b;
++				dst[x + i + 2] = c;
++				dst[x + i + 3] = d;
++				mask &= a & b & c & d;
++			}
++		}
++	}
++	return mask;
++}
++
+ void DoUnswizzleTex16(const u8 *texptr, u32 *ydestp, int bxc, int byc, u32 pitch) {
+ 	// ydestp is in 32-bits, so this is convenient.
+ 	const u32 pitchBy32 = pitch >> 2;
+diff --git a/GPU/Common/TextureDecoder.h b/GPU/Common/TextureDecoder.h
+index e8160989e3..108800bc61 100644
+--- a/GPU/Common/TextureDecoder.h
++++ b/GPU/Common/TextureDecoder.h
+@@ -30,6 +30,9 @@
+ void DoSwizzleTex16(const u32 *ysrcp, u8 *texptr, int bxc, int byc, u32 pitch);
+ void DoUnswizzleTex16(const u8 *texptr, u32 *ydestp, int bxc, int byc, u32 pitch);
+ 
++// Simple 8-bit indices, a 32-bit palette and whole 16-pixel blocks. Returns the AND of the decoded colors.
++u32 DecodeSwizzledCLUT8(u8 *out, int outPitch, const u8 *src, int bufw, int w, int h, const u32 *clut);
++
+ u32 StableQuickTexHash(const void *checkp, u32 size);
+ 
+ // outMask is an in/out parameter.
+-- 
+2.56.1
+

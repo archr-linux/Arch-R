@@ -1,0 +1,82 @@
+From 956b3d0907ad010cdd0c399e427c57c2efc87e41 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 15:16:26 -0300
+Subject: [PATCH 77/83] Vulkan: Reuse upload region storage across textures and
+ hoist mip alignment
+
+---
+ GPU/Vulkan/TextureCacheVulkan.cpp | 16 ++++++++++------
+ GPU/Vulkan/TextureCacheVulkan.h   |  2 ++
+ 2 files changed, 12 insertions(+), 6 deletions(-)
+
+diff --git a/GPU/Vulkan/TextureCacheVulkan.cpp b/GPU/Vulkan/TextureCacheVulkan.cpp
+index 6397acd642..59b0d38134 100644
+--- a/GPU/Vulkan/TextureCacheVulkan.cpp
++++ b/GPU/Vulkan/TextureCacheVulkan.cpp
+@@ -728,8 +728,15 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
+ 
+ 	VulkanPushPool *pushBuffer = drawEngine_->GetPushBufferForTextureData();
+ 
+-	// Batch the copies.
++	const auto &limits = vulkan->GetPhysicalDeviceProperties().properties.limits;
++	const int bpp = VkFormatBytesPerPixel(actualFmt);
++	const int optimalStrideAlignment = RoundToNextPowerOf2(std::max(4, (int)limits.optimalBufferCopyRowPitchAlignment));
++	// Keep at least 16-byte alignment even on drivers reporting a minimum of 1.
++	const int pushAlignment = std::max(16, (int)limits.optimalBufferCopyOffsetAlignment);
++
++	// Reuse only the region storage. Each upload starts with its own empty batch and source buffer.
+ 	TextureCopyBatch copyBatch;
++	copyBatch.copies = std::move(copyRegionScratch_);
+ 	copyBatch.reserve(levels);
+ 
+ 	for (int i = 0; i < levels; i++) {
+@@ -740,17 +747,12 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
+ 		int mipHeight;
+ 		plan.GetMipSize(i, &mipWidth, &mipHeight);
+ 
+-		const int bpp = VkFormatBytesPerPixel(actualFmt);
+-		// RoundToNextPowerOf2 is probably not necessary as the optimal alignment is gonna be a power of 2.
+-		const int optimalStrideAlignment = RoundToNextPowerOf2(std::max(4, (int)vulkan->GetPhysicalDeviceProperties().properties.limits.optimalBufferCopyRowPitchAlignment));
+ 		const int byteStride = RoundUpToMultipleOf(mipWidth * bpp, optimalStrideAlignment);  // output stride
+ 		const int pixelStride = byteStride / bpp;
+ 		int uploadSize = byteStride * mipHeight;
+ 
+ 		uint32_t bufferOffset;
+ 		VkBuffer texBuf;
+-		// NVIDIA reports a min alignment of 1 but that can't be healthy... let's align by 16 as a minimum.
+-		int pushAlignment = std::max(16, (int)vulkan->GetPhysicalDeviceProperties().properties.limits.optimalBufferCopyOffsetAlignment);
+ 		void *data;
+ 		std::vector<uint8_t> saveData;
+ 
+@@ -846,6 +848,8 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
+ 		VK_PROFILE_END(vulkan, cmdInit, VK_PIPELINE_STAGE_TRANSFER_BIT);
+ 	}
+ 
++	copyRegionScratch_ = std::move(copyBatch.copies);
++
+ 	VkImageLayout layout = computeUpload ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+ 	VkPipelineStageFlags prevStage = computeUpload ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
+ 
+diff --git a/GPU/Vulkan/TextureCacheVulkan.h b/GPU/Vulkan/TextureCacheVulkan.h
+index e970a1c953..478440c88d 100644
+--- a/GPU/Vulkan/TextureCacheVulkan.h
++++ b/GPU/Vulkan/TextureCacheVulkan.h
+@@ -17,6 +17,7 @@
+ 
+ #pragma once
+ 
++#include "Common/Data/Collections/FastVec.h"
+ #include "Common/Data/Collections/Hashmaps.h"
+ #include "GPU/GPUState.h"
+ #include "Common/GPU/Vulkan/VulkanContext.h"
+@@ -122,6 +123,7 @@ class TextureCacheVulkan : public TextureCacheCommon {
+ 	VulkanComputeShaderManager computeShaderManager_;
+ 
+ 	SamplerCache samplerCache_;
++	FastVec<VkBufferImageCopy> copyRegionScratch_;
+ 
+ 	DrawEngineVulkan *drawEngine_;
+ 
+-- 
+2.56.1
+

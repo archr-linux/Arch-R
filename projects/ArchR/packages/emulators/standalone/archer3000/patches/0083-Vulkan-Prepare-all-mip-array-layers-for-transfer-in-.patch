@@ -1,0 +1,34 @@
+From 44a1f333e0358952f3bb289720486bcfe6aa922c Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 16:54:38 -0300
+Subject: [PATCH 83/83] Vulkan: Prepare all mip array layers for transfer in
+ the first barrier
+
+---
+ Common/GPU/Vulkan/VulkanImage.cpp | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/Common/GPU/Vulkan/VulkanImage.cpp b/Common/GPU/Vulkan/VulkanImage.cpp
+index e8808d43f1..aa97469898 100644
+--- a/Common/GPU/Vulkan/VulkanImage.cpp
++++ b/Common/GPU/Vulkan/VulkanImage.cpp
+@@ -87,9 +87,13 @@ bool VulkanTexture::CreateMipLayer(int w, int h, int numMips, VulkanBarrierBatch
+ 		open = group;
+ 	}
+ 
+-	barriers->TransitionImage(image_, 0, numMips, 1, VK_IMAGE_ASPECT_COLOR_BIT,
+-		VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+-		0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, layer_);
++	// Init commands run in order on the same queue. Prepare all layers once, then
++	// EndCreate transitions only the layer that received data to shader read.
++	if (layer_ == 0) {
++		barriers->TransitionImage(image_, 0, numMips, VulkanMipArray::LAYERS, VK_IMAGE_ASPECT_COLOR_BIT,
++			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++			0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++	}
+ 	return true;
+ }
+ 
+-- 
+2.56.1
+

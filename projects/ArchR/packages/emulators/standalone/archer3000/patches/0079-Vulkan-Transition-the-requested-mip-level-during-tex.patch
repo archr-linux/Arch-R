@@ -1,0 +1,60 @@
+From 61cc55a210f97ca857e66da9eaf6dd554e8e0de3 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 16:13:56 -0300
+Subject: [PATCH 79/83] Vulkan: Transition the requested mip level during
+ texture readback
+
+---
+ Common/GPU/Vulkan/VulkanQueueRunner.cpp |  4 ++--
+ GPU/Vulkan/TextureCacheVulkan.cpp       | 12 ++++--------
+ 2 files changed, 6 insertions(+), 10 deletions(-)
+
+diff --git a/Common/GPU/Vulkan/VulkanQueueRunner.cpp b/Common/GPU/Vulkan/VulkanQueueRunner.cpp
+index f5e974c023..d4da8a421d 100644
+--- a/Common/GPU/Vulkan/VulkanQueueRunner.cpp
++++ b/Common/GPU/Vulkan/VulkanQueueRunner.cpp
+@@ -1995,7 +1995,7 @@ void VulkanQueueRunner::PerformReadback(const VKRStep &step, VkCommandBuffer cmd
+ void VulkanQueueRunner::PerformReadbackImage(const VKRStep &step, VkCommandBuffer cmd) {
+ 	// TODO: Clean this up - just reusing `SetupTransitionToTransferSrc`.
+ 	VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+-	recordBarrier_.TransitionColorImageAuto(step.readback_image.image, &layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, 1, 1);
++	recordBarrier_.TransitionColorImageAuto(step.readback_image.image, &layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, step.readback_image.mipLevel, 1, 1);
+ 	recordBarrier_.Flush(cmd);
+ 
+ 	ResizeReadbackBuffer(&syncReadback_, sizeof(uint32_t) * step.readback_image.srcRect.extent.width * step.readback_image.srcRect.extent.height);
+@@ -2012,7 +2012,7 @@ void VulkanQueueRunner::PerformReadbackImage(const VKRStep &step, VkCommandBuffe
+ 	vkCmdCopyImageToBuffer(cmd, step.readback_image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, syncReadback_.buffer, 1, &region);
+ 
+ 	// Now transfer it back to a texture.
+-	recordBarrier_.TransitionImage(step.readback_image.image, 0, 1, 1,  // I don't think we have any multilayer cases for regular textures. Above in PerformReadback, though..
++	recordBarrier_.TransitionImage(step.readback_image.image, step.readback_image.mipLevel, 1, 1,
+ 		VK_IMAGE_ASPECT_COLOR_BIT,
+ 		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+ 		VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+diff --git a/GPU/Vulkan/TextureCacheVulkan.cpp b/GPU/Vulkan/TextureCacheVulkan.cpp
+index 59b0d38134..82422ed861 100644
+--- a/GPU/Vulkan/TextureCacheVulkan.cpp
++++ b/GPU/Vulkan/TextureCacheVulkan.cpp
+@@ -1018,15 +1018,11 @@ bool TextureCacheVulkan::GetCurrentTextureDebug(GPUDebugBuffer &buffer, int leve
+ 		break;
+ 	}
+ 
+-	int w = texture->GetWidth();
+-	int h = texture->GetHeight();
+-	if (level > 0) {
+-		// In the future, maybe this could do something for 3D textures...
+-		if (level >= texture->GetNumMips())
+-			return false;
+-		w >>= level;
+-		h >>= level;
++	if (level < 0 || level >= texture->GetNumMips()) {
++		return false;
+ 	}
++	const int w = std::max(1, texture->GetWidth() >> level);
++	const int h = std::max(1, texture->GetHeight() >> level);
+ 	buffer.Allocate(w, h, bufferFormat);
+ 
+ 	renderManager->CopyImageToMemorySync(texture->GetImage(), level, 0, 0, w, h, drawFormat, (uint8_t *)buffer.GetData(), w, "GetCurrentTextureDebug");
+-- 
+2.56.1
+

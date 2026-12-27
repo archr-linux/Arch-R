@@ -1,0 +1,152 @@
+From 42d7a7b1857883c35835f4d506e5ca67df68f409 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 14:13:39 -0300
+Subject: [PATCH 72/83] Vulkan: Create the array view only when a shader
+ requests it
+
+Keep the component mapping for both views and retire both handles when replacing an image.
+---
+ Common/GPU/Vulkan/VulkanImage.cpp | 65 +++++++++++++------------------
+ Common/GPU/Vulkan/VulkanImage.h   |  7 ++--
+ 2 files changed, 32 insertions(+), 40 deletions(-)
+
+diff --git a/Common/GPU/Vulkan/VulkanImage.cpp b/Common/GPU/Vulkan/VulkanImage.cpp
+index a0fdb5cc31..8518304605 100644
+--- a/Common/GPU/Vulkan/VulkanImage.cpp
++++ b/Common/GPU/Vulkan/VulkanImage.cpp
+@@ -15,16 +15,6 @@ VulkanTexture::VulkanTexture(VulkanContext *vulkan, const char *tag)
+ 	truncate_cpy(tag_, tag);
+ }
+ 
+-void VulkanTexture::Wipe() {
+-	if (view_ != VK_NULL_HANDLE) {
+-		vulkan_->Delete().QueueDeleteImageView(view_);
+-	}
+-	if (image_ != VK_NULL_HANDLE) {
+-		_dbg_assert_(allocation_ != VK_NULL_HANDLE);
+-		vulkan_->Delete().QueueDeleteImageAllocation(image_, allocation_);
+-	}
+-}
+-
+ static bool IsDepthStencilFormat(VkFormat format) {
+ 	switch (format) {
+ 	case VK_FORMAT_D16_UNORM:
+@@ -51,7 +41,7 @@ bool VulkanTexture::CreateDirect(int w, int h, int depth, int numMips, VkFormat
+ 
+ 	_dbg_assert_(format != VK_FORMAT_UNDEFINED);
+ 
+-	Wipe();
++	Destroy();
+ 
+ 	width_ = (int16_t)w;
+ 	height_ = (int16_t)h;
+@@ -59,7 +49,7 @@ bool VulkanTexture::CreateDirect(int w, int h, int depth, int numMips, VkFormat
+ 	numMips_ = (int16_t)numMips;
+ 	format_ = format;
+ 
+-	VkImageAspectFlags aspect = IsDepthStencilFormat(format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
++	mapping_ = mapping ? *mapping : VkComponentMapping{};
+ 
+ 	VkImageCreateInfo image_create_info{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+ 	image_create_info.imageType = depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+@@ -129,23 +119,7 @@ bool VulkanTexture::CreateDirect(int w, int h, int depth, int numMips, VkFormat
+ 			VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dstStage);
+ 	}
+ 
+-	// Create the view while we're at it.
+-	VkImageViewCreateInfo view_info{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+-	view_info.image = image_;
+-	view_info.viewType = depth > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
+-	view_info.format = format_;
+-	if (mapping) {
+-		view_info.components = *mapping;
+-	} else {
+-		view_info.components = { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY };
+-	}
+-	view_info.subresourceRange.aspectMask = aspect;
+-	view_info.subresourceRange.baseMipLevel = 0;
+-	view_info.subresourceRange.levelCount = numMips;
+-	view_info.subresourceRange.baseArrayLayer = 0;
+-	view_info.subresourceRange.layerCount = 1;
+-
+-	res = vkCreateImageView(vulkan_->GetDevice(), &view_info, NULL, &view_);
++	res = CreateView(depth > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D, &view_);
+ 	if (res != VK_SUCCESS) {
+ 		ERROR_LOG(Log::G3D, "vkCreateImageView failed: %s. Destroying image (tag: '%s')", VulkanResultToString(res), tag_);
+ 		_assert_msg_(res == VK_ERROR_OUT_OF_HOST_MEMORY || res == VK_ERROR_OUT_OF_DEVICE_MEMORY || res == VK_ERROR_TOO_MANY_OBJECTS, "%d", (int)res);
+@@ -157,16 +131,33 @@ bool VulkanTexture::CreateDirect(int w, int h, int depth, int numMips, VkFormat
+ 	}
+ 	vulkan_->SetDebugName(view_, VK_OBJECT_TYPE_IMAGE_VIEW, tag_);
+ 
+-	// Additionally, create an array view, but only if it's a 2D texture.
+-	if (view_info.viewType == VK_IMAGE_VIEW_TYPE_2D) {
+-		view_info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+-		res = vkCreateImageView(vulkan_->GetDevice(), &view_info, NULL, &arrayView_);
+-		// Assume that if the above view creation succeeded, so will this.
+-		_assert_msg_(res == VK_SUCCESS, "View creation failed: %d (tag: '%s')", (int)res, tag_);
++	return true;
++}
++
++VkResult VulkanTexture::CreateView(VkImageViewType type, VkImageView *view) {
++	VkImageViewCreateInfo info{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
++	info.image = image_;
++	info.viewType = type;
++	info.format = format_;
++	info.components = mapping_;
++	info.subresourceRange.aspectMask = IsDepthStencilFormat(format_) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
++	info.subresourceRange.levelCount = numMips_;
++	info.subresourceRange.layerCount = 1;
++	return vkCreateImageView(vulkan_->GetDevice(), &info, nullptr, view);
++}
++
++VkImageView VulkanTexture::GetImageArrayView() {
++	if (!arrayView_ && image_ && depth_ == 1) {
++		VkImageView view;
++		VkResult res = CreateView(VK_IMAGE_VIEW_TYPE_2D_ARRAY, &view);
++		if (res != VK_SUCCESS) {
++			ERROR_LOG(Log::G3D, "Failed to create array view for '%s': %s", tag_, VulkanResultToString(res));
++			return VK_NULL_HANDLE;
++		}
++		arrayView_ = view;
+ 		vulkan_->SetDebugName(arrayView_, VK_OBJECT_TYPE_IMAGE_VIEW, tag_);
+ 	}
+-
+-	return true;
++	return arrayView_;
+ }
+ 
+ void VulkanTexture::CopyBufferToMipLevel(VkCommandBuffer cmd, TextureCopyBatch *copyBatch, int mip, int mipWidth, int mipHeight, int depthLayer, VkBuffer buffer, uint32_t offset, size_t rowLength) {
+diff --git a/Common/GPU/Vulkan/VulkanImage.h b/Common/GPU/Vulkan/VulkanImage.h
+index 4c56ef99e2..5a3e41af11 100644
+--- a/Common/GPU/Vulkan/VulkanImage.h
++++ b/Common/GPU/Vulkan/VulkanImage.h
+@@ -65,8 +65,8 @@ class VulkanTexture {
+ 	// Used for sampling, generally.
+ 	VkImageView GetImageView() const { return view_; }
+ 
+-	// For use with some shaders, we might want to view it as a single entry array for convenience.
+-	VkImageView GetImageArrayView() const { return arrayView_; }
++	// Only some shaders sample a single-layer array. Create that view on first use on the drawing thread.
++	VkImageView GetImageArrayView();
+ 
+ 	int32_t GetWidth() const { return width_; }
+ 	int32_t GetHeight() const { return height_; }
+@@ -74,7 +74,7 @@ class VulkanTexture {
+ 	VkFormat GetFormat() const { return format_; }
+ 
+ private:
+-	void Wipe();
++	VkResult CreateView(VkImageViewType type, VkImageView *view);
+ 
+ 	VulkanContext *vulkan_;
+ 	VkImage image_ = VK_NULL_HANDLE;
+@@ -88,5 +88,6 @@ class VulkanTexture {
+ 	int16_t depth_ = 1;
+ 
+ 	VkFormat format_ = VK_FORMAT_UNDEFINED;
++	VkComponentMapping mapping_{};
+ 	char tag_[64];
+ };
+-- 
+2.56.1
+
