@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 12:09:39 -0300
+Subject: [PATCH] arm64 rec: SDK wait loop skip goes on across timeslice ends
+ without events
+
+The SDK flag wait loop (Crazy Taxi 2, Sonic Adventure 2) was skipped only
+inside the current timeslice: every 448 cycles at least two passes ran for
+real to measure the loop again, and the main loop ran its timeslice end.
+Timeslice ends where no scheduler event is due and no interrupt is pending
+only add a timeslice to cycle_counter and take it off sh4_sched_next, so
+the passes now go on across them with the counters the main loop would
+leave, up to the next timeslice end that runs events, which runs for real
+as before. The pass length is kept while the loop's state holds. Events,
+interrupts and memory are at the same emulated instants as before (ctx.pc
+is not rewritten at the skipped timeslice ends; nothing reads it there).
+---
+ core/rec-ARM64/idleskip.cpp | 36 ++++++++++++++++++++++++++++++++++++
+ core/rec-ARM64/idleskip.h   |  4 ++++
+ 2 files changed, 40 insertions(+)
+
+diff --git a/core/rec-ARM64/idleskip.cpp b/core/rec-ARM64/idleskip.cpp
+index 85153f3ba..394513aa2 100644
+--- a/core/rec-ARM64/idleskip.cpp
++++ b/core/rec-ARM64/idleskip.cpp
+@@ -145,6 +145,7 @@ static IdleLoop *matchFlagWait(const RuntimeBlockInfo *block)
+ 	loop.timeoutAddr = ramRead32(pcConstAddr(h + 0x0c, ops[6]));
+ 	loop.counterAddr = ramRead32(pcConstAddr(h + 0x10, ops[8]));
+ 	loop.flagAddr = ramRead32(pcConstAddr(h + 0x20, ops[16]));
++	loop.headCycles = (int)block->guest_cycles;
+ 	// the constants are part of the code: if they change, the block is recompiled
+ 	loop.valid = false;
+ 	return &loop;
+@@ -192,6 +193,41 @@ static void checkFlagWait(IdleLoop *loop, Sh4Context *ctx)
+ 		cycles -= skipped;
+ 		ctx->cycle_counter = cycles;
+ 	}
++	// And across the timeslice ends that run no event, while no interrupt is pending: there the
++	// main loop only adds a timeslice to cycle_counter and takes it off sh4_sched_next. A block
++	// start sees the end when the counter is negative, before taking its own cycles; from the head
++	// (its cycles already taken), the lowest counter a pass shows is at the next head's start:
++	// cycles - (pass - head), so a pass crosses an end exactly when that is negative. Stops before
++	// the pass whose timeslice end runs events, which then runs for real.
++	if (loop->passCycles > 0 && loop->passCycles < SH4_TIMESLICE && !ctx->interrupt_pend)
++	{
++		const int pass = loop->passCycles;
++		const int toNextHead = pass - loop->headCycles;
++		int sched = ctx->sh4_sched_next;
++		int skipped = 0;
++		while (skipped < SH4_MAIN_CLOCK / 100)
++		{
++			if (cycles - toNextHead >= 0)
++			{
++				// passes that see no timeslice end
++				const int n = (cycles - toNextHead) / pass + 1;
++				cycles -= n * pass;
++				skipped += n * pass;
++				continue;
++			}
++			if (sched - SH4_TIMESLICE < 0)
++				break;
++			sched -= SH4_TIMESLICE;
++			cycles += SH4_TIMESLICE - pass;
++			skipped += pass;
++		}
++		if (skipped > 0)
++		{
++			skippedCycles += (u64)skipped;
++			ctx->cycle_counter = cycles;
++			ctx->sh4_sched_next = sched;
++		}
++	}
+ 	loop->valid = true;
+ 	loop->cycles = cycles;
+ 	loop->schedNext = ctx->sh4_sched_next;
+diff --git a/core/rec-ARM64/idleskip.h b/core/rec-ARM64/idleskip.h
+index 81fb80d69..43d944faf 100644
+--- a/core/rec-ARM64/idleskip.h
++++ b/core/rec-ARM64/idleskip.h
+@@ -35,6 +35,9 @@ struct Sh4Context;
+ // as no interrupt can run (inside the current timeslice) the passes that fit are skipped and their
+ // cycles consumed: the state after them is the same as if they had run. Passes never cross the end
+ // of the timeslice, so interrupts and scheduler events happen at the same emulated instant.
++// Timeslice ends where no scheduler event is due and no interrupt is pending change nothing but
++// the cycle counters (sh4_sched_next and cycle_counter), so the passes go on across those too,
++// with the counters the main loop would leave, up to the next timeslice end that runs events.
+ namespace idleskip
+ {
+ // SH4 cycles skipped so far (statistics)
+@@ -55,6 +58,7 @@ struct IdleLoop
+ 	int cycles;
+ 	int schedNext;		// changes at each timeslice end and when an event is scheduled
+ 	int passCycles;		// length of one loop pass, 0 if not measured yet
++	int headCycles;		// cycles of the loop's head block (FlagWait)
+ 	u32 counterPtr;
+ 	u32 statusPtr;
+ 	u32 counter;

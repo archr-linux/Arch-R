@@ -8,10 +8,13 @@
 # measured on the RK3326 at 93-97 % of a Dreamcast's speed with a P95 frame
 # time of 37-43 ms in Crazy Taxi 2, Demolish Fist and Faster Than Speed.
 # The patches come from archr-linux/flycast-archr, branch archeros/2.7.
+# Rev 2: Dreamcast triggers on L1/R1 on pads with digital L2/R2 (035),
+# Naomi/Atomiswave ROM and BIOS files found loose or in other archives (036),
+# SDK wait loop skip across timeslice ends without events (037).
 
 PKG_NAME="archerfly"
 PKG_VERSION="5aa091fde632fb332c8d8c34e280d62dc951954c" # Flycast v2.7
-PKG_REV="1"
+PKG_REV="2"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://github.com/flyinghead/flycast"
 PKG_URL="${PKG_SITE}.git"
