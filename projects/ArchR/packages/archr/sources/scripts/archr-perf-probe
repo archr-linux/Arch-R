@@ -10,10 +10,14 @@
 # runemu.sh --measure starts it with its own PID as ROOT and stops it with
 # SIGTERM; it then publishes a short summary:
 #   {"started": s, "cpu_max_khz": k, "seconds": n, "busy_p95": %,
-#    "limit_seconds": n, "idle_seconds": n, "current_ma": mA or null}
+#    "limit_seconds": n, "idle_seconds": n, "current_ma": mA or null,
+#    "fastforward_seconds": n}
 # The first WARMUP seconds (loading, menus) do not count; the emulator is
 # the process under ROOT that used the most CPU in them, never anything
 # else running on the device.
+# RetroArch keeps FASTFORWARD while fast-forward is on (its patch 0016): a
+# second with it, and the one after (the switch), is no sample of the
+# game's pace and counts only in fastforward_seconds.
 
 ROOT=${1:?usage: archr-perf-probe ROOT_PID}
 OUT=${ARCHR_PERF_OUT:-/run/archr/perf-last.json}
@@ -21,6 +25,7 @@ PROC=${ARCHR_PROC:-/proc}
 CPUFREQ=${CPUFREQ:-/sys/devices/system/cpu/cpufreq}
 BATTERY=${ARCHR_BATTERY:-/sys/class/power_supply/battery}
 WARMUP=${ARCHR_PERF_WARMUP:-30}
+FASTFORWARD=${ARCHR_FASTFORWARD_MARK:-/run/archr/fastforward}
 # A thread this busy (%) for a second could not keep the pace; one below
 # IDLE was waiting (pause, menu): that second says nothing about the pace.
 LIMIT=92
@@ -32,6 +37,7 @@ read -r CAP 2>/dev/null <"${CPUFREQ}/policy0/scaling_max_freq"
 SAMPLES=()
 MA_SUM=0
 MA_COUNT=0
+FF_SECONDS=0
 SLEEPER=""
 
 # Fields after the name of a /proc stat file; the name may hold spaces and
@@ -82,8 +88,8 @@ publish() {
   fi
   [ "${MA_COUNT}" -gt 0 ] && current=$((MA_SUM / MA_COUNT))
   mkdir -p "${OUT%/*}"
-  printf '{"started":%s,"cpu_max_khz":%s,"seconds":%s,"busy_p95":%s,"limit_seconds":%s,"idle_seconds":%s,"current_ma":%s}\n' \
-    "${STARTED}" "${CAP:-0}" "${seconds}" "${p95}" "${limited}" "${idle}" "${current}" >"${OUT}.tmp" &&
+  printf '{"started":%s,"cpu_max_khz":%s,"seconds":%s,"busy_p95":%s,"limit_seconds":%s,"idle_seconds":%s,"current_ma":%s,"fastforward_seconds":%s}\n' \
+    "${STARTED}" "${CAP:-0}" "${seconds}" "${p95}" "${limited}" "${idle}" "${current}" "${FF_SECONDS}" >"${OUT}.tmp" &&
     mv -f "${OUT}.tmp" "${OUT}"
   exit 0
 }
@@ -112,6 +118,7 @@ unset before
 
 declare -A last
 LAST_US=""
+FF_BEFORE=0
 while [ -n "${EMULATOR}" ]; do
   now_us=${EPOCHREALTIME//[.,]/}
   busiest=0
@@ -131,7 +138,11 @@ while [ -n "${EMULATOR}" ]; do
   done
   # The emulator is gone (the game ended before the TERM): publish now.
   [ "${#seen[@]}" -gt 0 ] || publish
-  if [ -n "${LAST_US}" ]; then
+  ff=0
+  [ -e "${FASTFORWARD}" ] && ff=1
+  if [ -n "${LAST_US}" ] && [ $((ff | FF_BEFORE)) = 1 ]; then
+    FF_SECONDS=$((FF_SECONDS + 1))
+  elif [ -n "${LAST_US}" ]; then
     [ "${busiest}" -gt 100 ] && busiest=100
     SAMPLES+=("${busiest}")
     status="" current=""
@@ -147,6 +158,7 @@ while [ -n "${EMULATOR}" ]; do
   for tid in "${!seen[@]}"; do last[${tid}]=${seen[${tid}]}; done
   unset seen
   LAST_US=${now_us}
+  FF_BEFORE=${ff}
   pause 1
 done
 # Nothing under ROOT ran: nothing to measure.

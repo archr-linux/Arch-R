@@ -1,0 +1,87 @@
+diff --git a/retroarch.c b/retroarch.c
+index 2531a09..16636ea 100644
+--- a/retroarch.c
++++ b/retroarch.c
+@@ -7445,6 +7445,8 @@ void main_exit(void *args)
+ #endif
+    settings_t     *settings     = config_get_ptr();
+ 
++   /* Arch R: no fast-forward mark outlives RetroArch. */
++   runloop_archr_fastforward_mark(false);
+    retroarch_drain_tasks_for_exit();
+ #if defined(HAVE_MENU) && defined(HAVE_OVERLAY)
+    overlay_editor_close();
+diff --git a/runloop.c b/runloop.c
+index aff11ee..6b2c8a3 100644
+--- a/runloop.c
++++ b/runloop.c
+@@ -42,6 +42,12 @@
+ #include <unistd.h>
+ #endif
+ 
++#if defined(__linux__) && !defined(ANDROID)
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
+ #if (defined(__linux__) || defined(__unix__) || defined(DINGUX)) && !defined(__EMSCRIPTEN__)
+ #include <signal.h>
+ #endif
+@@ -6455,6 +6461,33 @@ static bool runloop_can_set_speed(void)
+    return true;
+ }
+ 
++/* Arch R: ARCHR_FASTFORWARD_MARK exists while fast-forward is on, so
++ * the system's per-game measure (archr-perf-probe) leaves those seconds
++ * out. runloop_iterate calls this every frame; only a change of the flag
++ * touches the file, so a frame without one costs no system call. */
++#define ARCHR_FASTFORWARD_DIR  "/run/archr"
++#define ARCHR_FASTFORWARD_MARK ARCHR_FASTFORWARD_DIR "/fastforward"
++static bool runloop_archr_fastforward = false;
++
++void runloop_archr_fastforward_mark(bool on)
++{
++   if (on == runloop_archr_fastforward)
++      return;
++   runloop_archr_fastforward = on;
++#if defined(__linux__) && !defined(ANDROID)
++   if (on)
++   {
++      int fd;
++      mkdir(ARCHR_FASTFORWARD_DIR, 0755);
++      fd = open(ARCHR_FASTFORWARD_MARK, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
++      if (fd >= 0)
++         close(fd);
++   }
++   else
++      unlink(ARCHR_FASTFORWARD_MARK);
++#endif
++}
++
+ bool runloop_set_fastmotion(bool enabled)
+ {
+    if (((runloop_state.flags & RUNLOOP_FLAG_FASTMOTION) != 0) == enabled)
+@@ -11304,6 +11337,8 @@ int runloop_iterate(void)
+    runloop_st->iter_mark      = CPU_FEATURES_MARK_WITH(current_time);
+    runloop_st->iter_time      = current_time;
+    cpu_features_perf_calibrate(current_time);
++   runloop_archr_fastforward_mark(
++         (runloop_st->flags & RUNLOOP_FLAG_FASTMOTION) != 0);
+ 
+    recording_gpu_poll();
+    runloop_msg_queue_drain_deferred();
+diff --git a/runloop.h b/runloop.h
+index 302280c..41e9399 100644
+--- a/runloop.h
++++ b/runloop.h
+@@ -1214,6 +1214,9 @@ void runloop_set_current_core_type(
+  **/
+ int runloop_iterate(void);
+ 
++/* Arch R: keeps /run/archr/fastforward in step with fast-forward. */
++void runloop_archr_fastforward_mark(bool on);
++
+ void runloop_system_info_free(void);
+ 
+ /**
