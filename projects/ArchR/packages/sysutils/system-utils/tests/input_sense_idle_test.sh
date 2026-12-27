@@ -204,6 +204,22 @@ check "the report's unit is capped" \
   "$(grep -o 'RuntimeMaxSec=120 -p MemoryMax=128M -p CPUQuota=50%' "${TMP}/units" | sort -u)" \
   "RuntimeMaxSec=120 -p MemoryMax=128M -p CPUQuota=50%"
 
+# FN held alone RESCUE_HOLD (3 s): archr-rescue in its own unit, once per
+# hold. Let go earlier, or any other key pressed while FN is held: nothing.
+rescue() { run "$@" | tr ' ' '\n' | grep -x -e /usr/bin/archr-rescue -e switch -e /usr/bin/archr-safe-poweroff | tr '\n' ' ' | sed 's/ $//'; }
+events "0.3 $(key BTN_MODE 1)" "3.4 $(key BTN_MODE 0)"
+check "FN held alone: the rescue" "$(rescue 4.5)" "/usr/bin/archr-rescue"
+events "0.3 $(key BTN_MODE 1)" "1.5 $(key BTN_MODE 0)"
+check "FN let go before the hold: no rescue, no tap" "$(rescue 3)" ""
+events "0.3 $(key BTN_MODE 1)" "0.2 $(key BTN_MODE 0)"
+check "a tap on FN still switches, no rescue" "$(rescue 3.5)" "switch"
+events "0.3 $(key BTN_MODE 1)" "1 $(key BTN_DPAD_UP 1)" "0.1 $(key BTN_DPAD_UP 0)" "2.5 $(key BTN_MODE 0)"
+check "another button while FN is held: no rescue" "$(rescue 4.5)" ""
+events "0.3 $(key BTN_MODE 1)" "0.1 ${POWER}" "1.3 ${POWER%1}0" "2.2 $(key BTN_MODE 0)"
+check "FN + Power is the power off, not the rescue" "$(rescue 4.5)" "/usr/bin/archr-safe-poweroff"
+events "0.3 $(key BTN_MODE 1)" "3.4 $(key BTN_MODE 0)"
+check "the rescue can be turned off" "$(rescue 4.5 "hotkey.rescue.enabled=0")" ""
+
 # FN + Power held POWEROFF_HOLD (here 1 s): the clean power off, in its own
 # unit, and that press does not suspend. FN may be on the pad, Power on the
 # keys device. Either let go earlier: nothing, and no suspend either.

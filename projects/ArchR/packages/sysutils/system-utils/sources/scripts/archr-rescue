@@ -1,0 +1,60 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# The way back when the screen is stuck: FN held alone (input_sense,
+# hotkey.rescue) closes whatever is in front, a game, a port or an app,
+# and brings the launcher back. After an emulator or a port exits the
+# screen can stay black (a white square on it) with the launcher gone or
+# hidden; Select + Start does nothing then, since nothing is running.
+#
+#   archr-rescue        close the running game if any, then restart the
+#                       launcher's session (and sway when it is down)
+
+: "${CURRENT_GAME:=/run/archr/current-game}"
+: "${KILL_DATA:=/tmp/.process-kill-data}"
+: "${EXIT_SHORTCUT:=/run/archr/exit-shortcut}"
+: "${RESCUE_WAIT:=40}" # tenths of a second for a game to close
+: "${PORT_STOP:=/usr/bin/archr-port-stop}"
+: "${LAUNCHER_UNIT:=archr-launcher-session}"
+: "${SWAY_UNIT:=sway}"
+
+log() { echo "archr-rescue: $*" >&2; }
+
+running() {
+  local pid
+  [ -s "${CURRENT_GAME}" ] || return 1
+  pid=$(sed -n 2p "${CURRENT_GAME}" 2>/dev/null)
+  [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null
+}
+
+if running; then
+  to_kill=$(cat "${KILL_DATA}" 2>/dev/null)
+  # runemu.sh counts the exit as the player's, not as an error.
+  sed -n 2p "${CURRENT_GAME}" >"${EXIT_SHORTCUT}" 2>/dev/null
+  if [ "${to_kill}" = "@port" ]; then
+    log "closing the port"
+    "${PORT_STOP}" >/dev/null 2>&1
+  elif [ -n "${to_kill}" ]; then
+    log "closing: ${to_kill}"
+    # shellcheck disable=SC2086 # "-9 name" is a signal and a name
+    killall ${to_kill} 2>/dev/null
+  fi
+  n=0
+  while running && [ "${n}" -lt "${RESCUE_WAIT}" ]; do
+    sleep 0.1
+    n=$((n + 1))
+  done
+  if running && [ -n "${to_kill}" ] && [ "${to_kill}" != "@port" ]; then
+    log "still running, killing it"
+    # shellcheck disable=SC2086
+    killall -9 ${to_kill##-* } 2>/dev/null
+  fi
+fi
+
+if ! systemctl is-active --quiet "${SWAY_UNIT}"; then
+  log "restarting ${SWAY_UNIT}"
+  systemctl restart "${SWAY_UNIT}"
+fi
+log "restarting ${LAUNCHER_UNIT}"
+systemctl restart "${LAUNCHER_UNIT}"
