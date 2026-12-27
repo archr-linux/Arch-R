@@ -1,0 +1,122 @@
+diff --git a/parallel_imp.cpp b/parallel_imp.cpp
+index 3a42672..59683d7 100644
+--- a/parallel_imp.cpp
++++ b/parallel_imp.cpp
+@@ -7,6 +7,84 @@
+ #include "rdp_device.hpp"
+ #include "wsi.hpp"
+ #include "wsi_platform.hpp"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string>
++#include <sys/stat.h>
++
++/* ArcherOS: keep the Vulkan pipeline cache on disk. Without it every game
++   start compiles the RDP shaders again (about 9 s of black screen on a
++   Mali-G31). $XDG_CACHE_HOME/mupen64plus, else $HOME/.cache/mupen64plus. */
++static size_t pipeline_cache_saved;
++static unsigned pipeline_cache_frames;
++
++static std::string pipeline_cache_file(bool create_dir)
++{
++	std::string dir;
++	const char *xdg = getenv("XDG_CACHE_HOME");
++	const char *home = getenv("HOME");
++	if (xdg && *xdg)
++		dir = xdg;
++	else if (home && *home)
++	{
++		dir = std::string(home) + "/.cache";
++		if (create_dir)
++			mkdir(dir.c_str(), 0755);
++	}
++	else
++		return "";
++	dir += "/mupen64plus";
++	if (create_dir)
++		mkdir(dir.c_str(), 0755);
++	return dir + "/parallel-rdp-pipeline-cache.bin";
++}
++
++static void pipeline_cache_load(Vulkan::Device &device)
++{
++	std::vector<uint8_t> data;
++	std::string path = pipeline_cache_file(false);
++	FILE *f = path.empty() ? NULL : fopen(path.c_str(), "rb");
++	if (f)
++	{
++		if (fseek(f, 0, SEEK_END) == 0)
++		{
++			long size = ftell(f);
++			if (size > 0 && size < (64l << 20) && fseek(f, 0, SEEK_SET) == 0)
++			{
++				data.resize(size);
++				if (fread(data.data(), 1, size, f) != (size_t)size)
++					data.clear();
++			}
++		}
++		fclose(f);
++	}
++	/* a missing, stale (other driver) or corrupt file gives a fresh cache */
++	device.init_pipeline_cache(data.empty() ? NULL : data.data(), data.size());
++	pipeline_cache_saved = data.size();
++}
++
++static void pipeline_cache_save(Vulkan::Device &device)
++{
++	size_t size = device.get_pipeline_cache_size();
++	if (size == 0 || size == pipeline_cache_saved)
++		return;
++	std::vector<uint8_t> data(size);
++	if (!device.get_pipeline_cache_data(data.data(), size))
++		return;
++	std::string path = pipeline_cache_file(true);
++	if (path.empty())
++		return;
++	std::string tmp = path + ".tmp";
++	FILE *f = fopen(tmp.c_str(), "wb");
++	if (!f)
++		return;
++	bool ok = fwrite(data.data(), 1, size, f) == size;
++	ok = (fclose(f) == 0) && ok;
++	if (ok && rename(tmp.c_str(), path.c_str()) == 0)
++		pipeline_cache_saved = size;
++	else
++		remove(tmp.c_str());
++}
+ 
+ static int cmd_cur;
+ static int cmd_ptr;
+@@ -264,6 +342,11 @@ void vk_rasterize()
+ 	(*render_callback)(1);
+ 	wsi->end_frame();
+ 	wsi->begin_frame();
++
++	/* the frontend may end the process without closing the ROM: write new
++	   pipelines every 10 s of emulation too, not only at the end */
++	if (++pipeline_cache_frames % 600 == 0)
++		pipeline_cache_save(device);
+ }
+ 
+ void vk_read_screen(unsigned char* dest)
+@@ -475,7 +558,10 @@ void vk_resize()
+ void vk_destroy()
+ {
+ 	if (wsi)
++	{
+ 		wsi->end_frame();
++		pipeline_cache_save(wsi->get_device());
++	}
+ 
+ 	processor.reset();
+ 	wsi.reset();
+@@ -511,6 +597,9 @@ bool vk_init()
+ 		return false;
+ 	}
+ 
++	pipeline_cache_frames = 0;
++	pipeline_cache_load(wsi->get_device());
++
+ 	uintptr_t aligned_rdram = reinterpret_cast<uintptr_t>(gfx.RDRAM);
+ 	uintptr_t offset = 0;
+ 

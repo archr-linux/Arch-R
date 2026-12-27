@@ -11,4 +11,9 @@ PKG_SITE="https://mupen64plus.org/"
 PKG_URL=""
 PKG_DEPENDS_TARGET="toolchain mupen64plus-arch-ui-console mupen64plus-arch-audio-sdl mupen64plus-arch-input-sdl mupen64plus-arch-rsp-hle mupen64plus-arch-rsp-cxd4 mupen64plus-arch-video-rice mupen64plus-arch-video-glide64mk2 mupen64plus-arch-video-gliden64"
 PKG_SECTION="virtual"
+
+# ParaLLEl-RDP (Vulkan) with its low-level RSP, an optional plugin
+if [ "${VULKAN_SUPPORT}" = "yes" ] && [ "${DEVICE}" = "RK3326" ]; then
+  PKG_DEPENDS_TARGET+=" mupen64plus-arch-video-parallel mupen64plus-arch-rsp-parallel"
+fi
 PKG_LONGDESC="Meta package for installing the different Mupen64Plus standalone modules"

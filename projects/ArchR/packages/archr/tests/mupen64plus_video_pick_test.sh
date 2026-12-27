@@ -48,6 +48,7 @@ check "Conker in .n64 too"                         "$(n64_pick_video gliden64 ""
 check "Conker, the player chose GLideN64 for it"   "$(n64_pick_video gliden64 gliden64 "${TMP}/conker.z64")" gliden64
 check "Conker, the player chose rice for it"       "$(n64_pick_video rice rice "${TMP}/conker.z64")" rice
 check "Conker, rice for every game: rice stays"    "$(n64_pick_video rice "" "${TMP}/conker.z64")" rice
+check "Conker, ParaLLEl (Vulkan) for every game"   "$(n64_pick_video rmg_parallel "" "${TMP}/conker.z64")" rmg_parallel
 check "another game keeps the system plugin"       "$(n64_pick_video gliden64 "" "${TMP}/mario.z64")" gliden64
 check "missing file keeps the system plugin"       "$(n64_pick_video gliden64 "" "${TMP}/none.z64")" gliden64
 

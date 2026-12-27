@@ -106,6 +106,19 @@ esac
 
 VPLUGIN=$(n64_pick_video "${VPLUGIN}" "$(config_value "${PLATFORM}[\"${GAME}\"].video_plugin")" "${TMP}/${ROM}")
 
+# ParaLLEl-RDP needs Vulkan: the LibMali Next ICD with its WSI layer while
+# mali_kbase drives the GPU (measured on the RK3326 only). With panfrost
+# (PanVK untested) or without the plugin, play on the system default.
+n64_vulkan_ok() {
+    [ -s /usr/local/lib/mupen64plus/mupen64plus-video-parallel.so ] && \
+    [ -d /sys/module/mali_kbase ] && \
+    [ -s /usr/share/vulkan/icd.d/mali.json ] && \
+    [ -s /usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration.json ]
+}
+if [ "${VPLUGIN}" = "rmg_parallel" ] && ! n64_vulkan_ok; then
+    VPLUGIN="gliden64"
+fi
+
 # CPU core settings
 if [ "${CORES}" = "little" ]; then
     EMUPERF="${SLOW_CORES}"
@@ -194,7 +207,12 @@ fi
 case ${VPLUGIN} in
     "rmg_parallel")
         SET_PARAMS+=" --gfx mupen64plus-video-parallel${SIMPLESUFFIX}.so"
-        RSP="parallel"
+        # ParaLLEl-RDP draws only what a low-level RSP sends it: ParaLLEl-RSP
+        # (JIT), or cxd4 when the player picked the accurate RSP
+        case "${RSP}" in
+            cxd4|mle) RSP="cxd4" ;;
+            *) RSP="parallel" ;;
+        esac
     ;;
     "gliden64")
         SET_PARAMS+=" --gfx mupen64plus-video-GLideN64${SIMPLESUFFIX}.so"

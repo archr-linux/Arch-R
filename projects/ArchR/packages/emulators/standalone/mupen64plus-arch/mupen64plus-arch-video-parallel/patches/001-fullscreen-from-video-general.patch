@@ -1,0 +1,35 @@
+diff --git a/gfx_m64p.cpp b/gfx_m64p.cpp
+index 4d47ca6..954a895 100644
+--- a/gfx_m64p.cpp
++++ b/gfx_m64p.cpp
+@@ -293,7 +293,14 @@ EXPORT void CALL ProcessRDPList(void)
+ 
+ EXPORT int CALL RomOpen(void)
+ {
+-    window_fullscreen = false;
++    /* ArcherOS: fullscreen as the core's Video-General[Fullscreen] says
++       (RMG drives its own window and always passes windowed) */
++    {
++        m64p_handle configVideoGeneral = NULL;
++        window_fullscreen = false;
++        if (ConfigOpenSection("Video-General", &configVideoGeneral) == M64ERR_SUCCESS)
++            window_fullscreen = ConfigGetParamBool(configVideoGeneral, "Fullscreen");
++    }
+     window_width = ConfigGetParamInt(configVideoParallel, KEY_SCREEN_WIDTH);
+     window_height = ConfigGetParamInt(configVideoParallel, KEY_SCREEN_HEIGHT);
+     window_widescreen = ConfigGetParamBool(configVideoParallel, KEY_WIDESCREEN);
+diff --git a/parallel_imp.cpp b/parallel_imp.cpp
+index 6a78873..3a42672 100644
+--- a/parallel_imp.cpp
++++ b/parallel_imp.cpp
+@@ -464,6 +464,10 @@ void vk_process_commands()
+ 
+ void vk_resize()
+ {
++	/* the core may report a window resize after the ROM closed (leaving
++	   fullscreen on exit): there is no swapchain to resize then */
++	if (!wsi)
++		return;
+ 	MupenWSIPlatform* platform = (MupenWSIPlatform*)&wsi->get_platform();
+ 	platform->do_resize();
+ }
