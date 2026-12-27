@@ -1,0 +1,99 @@
+Arch R: present without blocking the application when there is no explicit sync
+
+sway 1.11 has no explicit synchronization protocol the layer speaks, so patch
+001 makes present_image wait on the CPU for the image's fence (the kbase driver
+puts no fences on the dma-buf: without the wait the compositor would read an
+unfinished image). That wait ran inside vkQueuePresentKHR, so the application
+and the GPU took turns: Flycast's render thread lost 12 ms per frame waiting,
+and a GPU-bound PPSSPP (God of War at 2x) could not emulate the next frame
+while the GPU drew the last one.
+
+Without explicit sync the presentation thread now does the waiting in every
+present mode (FIFO, MAILBOX, FIFO_LATEST_READY), and vkQueuePresentKHR only
+queues the image. One present at a time may wait there, so the application
+overlaps one frame of its own work with the GPU and latency grows by at most
+one frame. The buffer still reaches the compositor only once the GPU is done.
+WSI_LAYER_ASYNC_PRESENT=0 brings back the old behaviour.
+
+diff --git a/wsi/swapchain_base.cpp b/wsi/swapchain_base.cpp
+index 32440ea..b5bdaff 100644
+--- a/wsi/swapchain_base.cpp
++++ b/wsi/swapchain_base.cpp
+@@ -123,7 +123,8 @@ void swapchain_base::page_flip_thread()
+       }
+ 
+       assert(m_pending_present_count > 0);
+-      if (--m_pending_present_count == 0)
++      --m_pending_present_count;
++      if (m_pending_present_count == 0 || m_max_pending_presents != 0)
+       {
+          m_pending_present_condition.notify_all();
+       }
+@@ -556,7 +557,7 @@ VkResult swapchain_base::get_swapchain_status()
+ 
+ VkResult swapchain_base::notify_presentation_engine(const pending_present_request &pending_present)
+ {
+-   const util::unique_lock<util::recursive_mutex> lock(m_image_status_mutex);
++   util::unique_lock<util::recursive_mutex> lock(m_image_status_mutex);
+    if (!lock)
+    {
+       return VK_ERROR_UNKNOWN;
+@@ -578,6 +579,13 @@ VkResult swapchain_base::notify_presentation_engine(const pending_present_reques
+ 
+    if (m_page_flip_thread_run)
+    {
++      if (m_max_pending_presents != 0)
++      {
++         /* Keep at most m_max_pending_presents page flips ahead of the presentation engine: the
++          * application overlaps one frame of its own work with the GPU and the compositor, no more
++          * (each queued present is a frame of latency). */
++         m_pending_present_condition.wait(lock, [this]() { return m_pending_present_count < m_max_pending_presents; });
++      }
+       bool buffer_pool_res = m_pending_buffer_pool.push_back(pending_present);
+       (void)buffer_pool_res;
+       assert(buffer_pool_res);
+diff --git a/wsi/swapchain_base.hpp b/wsi/swapchain_base.hpp
+index 6b0f1b2..fad8242 100644
+--- a/wsi/swapchain_base.hpp
++++ b/wsi/swapchain_base.hpp
+@@ -406,6 +406,13 @@ protected:
+     */
+    uint32_t m_pending_present_count{ 0 };
+ 
++   /**
++    * @brief Most page flips that may be queued or in progress before vkQueuePresentKHR waits for
++    * the presentation thread (0: no limit, the swapchain images are the limit), protected by
++    * m_image_status_mutex. Set by a backend in init_platform.
++    */
++   uint32_t m_max_pending_presents{ 0 };
++
+    /**
+     * @brief Notifies waiters when all queued page flips have finished.
+     */
+diff --git a/wsi/wayland/swapchain.cpp b/wsi/wayland/swapchain.cpp
+index c994b1e..fc910df 100644
+--- a/wsi/wayland/swapchain.cpp
++++ b/wsi/wayland/swapchain.cpp
+@@ -225,6 +225,22 @@ VkResult swapchain::init_platform(VkDevice device, const VkSwapchainCreateInfoKH
+                              (m_present_mode != VK_PRESENT_MODE_FIFO_LATEST_READY_EXT) &&
+                              (m_present_mode != VK_PRESENT_MODE_MAILBOX_KHR);
+ 
++   /* Arch R: without an explicit synchronization protocol (sway 1.11 has none the layer speaks)
++    * a present waits on the CPU until the GPU has finished the image (see present_image). Done in
++    * vkQueuePresentKHR, that wait made the application and the GPU take turns. The presentation
++    * thread waits instead, in every present mode, while the application goes on with its next
++    * frame; one present at a time may be queued there, so latency grows by at most one frame.
++    * WSI_LAYER_ASYNC_PRESENT=0 keeps the wait in vkQueuePresentKHR. */
++   if (m_wsi_surface->get_surface_sync_interface() == nullptr)
++   {
++      const char *async_present = getenv("WSI_LAYER_ASYNC_PRESENT");
++      if (async_present == nullptr || async_present[0] != '0')
++      {
++         use_presentation_thread = true;
++         m_max_pending_presents = 1;
++      }
++   }
++
+    auto present_wait = get_swapchain_extension<wsi_ext_present_wait_wayland>();
+    if (present_wait)
+    {

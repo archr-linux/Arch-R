@@ -3,6 +3,7 @@
 
 PKG_NAME="vulkan-wsi-layer"
 PKG_VERSION="56e7a91f04f4e922a7869119b256770a07524518"
+PKG_REV="2"
 PKG_LICENSE="MIT"
 PKG_SITE="https://gitlab.freedesktop.org/mesa/vulkan-wsi-layer"
 PKG_URL="${PKG_SITE}/-/archive/${PKG_VERSION}/vulkan-wsi-layer-${PKG_VERSION}.tar.gz"
