@@ -2,6 +2,7 @@
 # Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
 
 PKG_NAME="vulkan-wsi-layer"
+PKG_REV="2"
 PKG_VERSION="56e7a91f04f4e922a7869119b256770a07524518"
 PKG_LICENSE="MIT"
 PKG_SITE="https://gitlab.freedesktop.org/mesa/vulkan-wsi-layer"
