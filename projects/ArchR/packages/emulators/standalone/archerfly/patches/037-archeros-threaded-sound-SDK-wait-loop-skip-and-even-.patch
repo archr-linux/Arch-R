@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 15:53:02 -0300
+Subject: [PATCH 37/41] archeros: threaded sound, SDK wait loop skip and even
+ frame pacing on by default
+
+All three keep the emulated state of the threaded sound model (same
+hashes on three games) and together reach 93-97 % of the Dreamcast
+speed with a P95 frame interval of 37-43 ms on the RK3326, against
+72-84 % and 46-53 ms before. Each can be turned off in emu.cfg
+(aica.ThreadedSound, Dynarec.WaitSkip, rend.EvenFramePacing).
+---
+ core/cfg/option.cpp | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/core/cfg/option.cpp b/core/cfg/option.cpp
+index 7bb7b34..a904e0d 100644
+--- a/core/cfg/option.cpp
++++ b/core/cfg/option.cpp
+@@ -29,6 +29,9 @@ Option<bool> DynarecEnabled("Dynarec.Enabled", true);
+ Option<bool> KeepCodeProtected("Dynarec.KeepCodeProtected", false);
+ Option<bool> CodeCache("Dynarec.CodeCache", true);
+ Option<int> WaitLoopSkip("Dynarec.WaitLoopSkip", 1);	// known loops (waitloops.cpp)
++Option<bool> DynarecIdleSkip("Dynarec.IdleSkip", false);
++Option<bool> DynarecWaitSkip("Dynarec.WaitSkip", true);
++Option<bool> DynarecFastMatrix("Dynarec.FastMatrix", false);
+ Option<int> Sh4Clock("Sh4Clock", 200);
+ Option<int, false> Sh4IdleSkip("Sh4IdleSkip", 0);
+ #ifdef FLYCAST_A35_FIGHT_JIT
+@@ -104,7 +107,7 @@ Option<bool> AutoLatency("aica.AutoLatency",
+ OptionString AudioBackend("backend", "auto", "audio");
+ AudioVolumeOption AudioVolume;
+ Option<bool> VmuSound("VmuSound", false, "audio");
+-Option<bool> ThreadedSound("aica.ThreadedSound", false);
++Option<bool> ThreadedSound("aica.ThreadedSound", true);
+ 
+ // Rendering
+ 
+@@ -216,7 +219,7 @@ Option<int> RenderResolution("rend.Resolution", 480);
+ Option<bool> IntegerScale("rend.IntegerScale", false);
+ Option<bool> LinearInterpolation("rend.LinearInterpolation", true);
+ Option<bool> VSync("rend.vsync", true);
+-Option<bool> EvenFramePacing("rend.EvenFramePacing", false);
++Option<bool> EvenFramePacing("rend.EvenFramePacing", true);
+ Option<int64_t> PixelBufferSize("rend.PixelBufferSize", 512_MB);
+ Option<int> AnisotropicFiltering("rend.AnisotropicFiltering", 1);
+ Option<int> TextureFiltering("rend.TextureFiltering", 0); // Default

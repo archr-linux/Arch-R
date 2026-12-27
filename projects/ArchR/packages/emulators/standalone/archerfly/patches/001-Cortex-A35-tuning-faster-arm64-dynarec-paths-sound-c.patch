@@ -1,0 +1,3055 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: itskenny0 <0@kenny.cat>
+Date: Fri, 4 Dec 2026 18:38:46 +0000
+Subject: [PATCH 01/41] Cortex-A35 tuning: faster arm64 dynarec paths, sound
+ chip on its own thread, audio stretch
+
+---
+ CMakeLists.txt                                |  41 ++
+ andr36oid/build.sh                            |  49 ++
+ core/audio/audio_stretch.h                    | 142 +++++
+ core/audio/audiobackend_oboe.cpp              |  50 +-
+ core/audio/audiostream.h                      |   7 +-
+ core/cfg/option.cpp                           |   6 +
+ core/cfg/option.h                             |   6 +
+ core/emulator.cpp                             |   6 +
+ core/hw/aica/aica.cpp                         | 294 ++++++++++
+ core/hw/aica/aica_batch.h                     | 142 +++++
+ core/hw/aica/aica_command_queue.h             | 277 ++++++++++
+ core/hw/aica/aica_if.cpp                      |   9 +
+ core/hw/aica/aica_if.h                        |   8 +
+ core/hw/aica/sgc_if.cpp                       | 235 ++++----
+ core/hw/aica/sgc_if.h                         |   4 +
+ core/hw/holly/sb_mem.cpp                      |  22 +
+ core/hw/mem/addrspace.cpp                     |   4 +
+ core/hw/pvr/pvr_mem.cpp                       |  12 +-
+ core/hw/pvr/pvr_mem.h                         |   3 +
+ core/hw/pvr/spg.cpp                           |  48 ++
+ core/hw/pvr/ta.cpp                            |  50 +-
+ core/hw/sh4/dyna/blockmanager.cpp             |  12 +
+ core/hw/sh4/sh4_sched.cpp                     |  16 +-
+ core/rec-ARM64/arm64_regalloc.h               |  14 +
+ core/rec-ARM64/rec_arm64.cpp                  | 505 +++++++++++++++---
+ core/ui/settings_audio.cpp                    |   5 +
+ shell/android-studio/flycast/build.gradle.kts |  48 +-
+ .../flycast/src/main/jni/src/Android.cpp      |  19 +
+ 28 files changed, 1780 insertions(+), 254 deletions(-)
+ create mode 100755 andr36oid/build.sh
+ create mode 100644 core/audio/audio_stretch.h
+ create mode 100644 core/hw/aica/aica_batch.h
+ create mode 100644 core/hw/aica/aica_command_queue.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 19bdfee..e17240a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -255,6 +255,47 @@ elseif(ANDROID)
+ 	set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_RELEASE} -O3")
+ 	target_compile_options(${PROJECT_NAME} PRIVATE -fno-stack-protector)
+ 	set(CMAKE_ANDROID_STL_TYPE "c++_static")
++	if(FLYCAST_A35 AND CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
++		target_compile_options(${PROJECT_NAME} PRIVATE
++			-march=armv8-a -mtune=cortex-a35 -mno-outline-atomics
++			-fomit-frame-pointer -fno-slp-vectorize)
++		target_compile_definitions(${PROJECT_NAME} PRIVATE FLYCAST_A35)
++		if(FLYCAST_A35_JIT_MAP)
++			target_compile_definitions(${PROJECT_NAME} PRIVATE FLYCAST_A35_JIT_MAP)
++		endif()
++		if(FLYCAST_A35_REGISTER_CYCLES)
++			target_compile_definitions(${PROJECT_NAME} PRIVATE FLYCAST_A35_REGISTER_CYCLES)
++		endif()
++		if(FLYCAST_A35_AICA_WORKER)
++			target_compile_definitions(${PROJECT_NAME} PRIVATE FLYCAST_A35_AICA_WORKER)
++		endif()
++		if(FLYCAST_A35_AICA_PROBE)
++			target_compile_definitions(${PROJECT_NAME} PRIVATE FLYCAST_A35_AICA_PROBE)
++		endif()
++		if(FLYCAST_A35_AICA_BATCHED OR FLYCAST_A35_AICA_DEFERRED)
++			target_compile_definitions(${PROJECT_NAME} PRIVATE FLYCAST_A35_AICA_BATCHED)
++			if(DEFINED FLYCAST_A35_AICA_BATCH_SIZE)
++				target_compile_definitions(${PROJECT_NAME} PRIVATE FLYCAST_A35_AICA_BATCH_SIZE=${FLYCAST_A35_AICA_BATCH_SIZE})
++			endif()
++		endif()
++		if(FLYCAST_A35_AICA_DEFERRED)
++			target_compile_definitions(${PROJECT_NAME} PRIVATE FLYCAST_A35_AICA_DEFERRED)
++		endif()
++		if(FLYCAST_A35_FIGHT_JIT)
++			target_compile_definitions(${PROJECT_NAME} PRIVATE FLYCAST_A35_FIGHT_JIT)
++		endif()
++		if(FLYCAST_A35_LTO)
++			target_compile_options(${PROJECT_NAME} PRIVATE -O3 -flto=thin)
++			target_link_options(${PROJECT_NAME} PRIVATE -flto=thin -Wl,--thinlto-jobs=8)
++		endif()
++		if(FLYCAST_PGO STREQUAL "generate")
++			target_compile_options(${PROJECT_NAME} PRIVATE -fprofile-instr-generate)
++			target_link_options(${PROJECT_NAME} PRIVATE -fprofile-instr-generate)
++			target_compile_definitions(${PROJECT_NAME} PRIVATE FLYCAST_PGO_GENERATE)
++		elseif(FLYCAST_PGO)
++			target_compile_options(${PROJECT_NAME} PRIVATE "-fprofile-instr-use=${FLYCAST_PGO}")
++		endif()
++	endif()
+ elseif(WIN32)
+ 	if(BUILD_TESTING)
+ 		add_executable(${PROJECT_NAME} core/emulator.cpp)
+diff --git a/andr36oid/build.sh b/andr36oid/build.sh
+new file mode 100755
+index 0000000..20fe264
+--- /dev/null
++++ b/andr36oid/build.sh
+@@ -0,0 +1,49 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++src=/andr36oid/work/forks/flycast-a35
++work=/srv/flycast-a35
++out=/andr36oid/work/reports/flycast-a35
++sdk=/opt/android-sdk
++build_tools=$sdk/build-tools/36.0.0
++key=/andr36oid/keys/flycast-andr36oid.jks
++password=/andr36oid/keys/flycast-andr36oid.pass
++name=${1:?Usage: build.sh NAME [generate|PROFDATA]}
++profile=${2:-}
++if [[ -n $profile && $profile != generate ]]; then
++    profile=$(realpath -- "$profile")
++    "$sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-profdata" show "$profile" >/dev/null
++fi
++
++mkdir -p "$work/$name" "$out"
++exec 9>"$work/build.lock"
++flock -n 9
++
++if [[ ! -e $key && ! -e $password ]]; then
++    umask 077
++    openssl rand -hex 32 > "$password"
++    keytool -genkeypair -keystore "$key" -storetype JKS -alias flycast \
++        -storepass:file "$password" -keypass:file "$password" \
++        -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Flycast andr36oid"
++fi
++test -s "$key" && test -s "$password"
++
++cd "$src/shell/android-studio"
++env ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk" CMAKE_BUILD_PARALLEL_LEVEL=12 \
++    /opt/gradle-9.4.1/bin/gradle --no-daemon --max-workers=8 --console=plain \
++    -Dorg.gradle.jvmargs='-Xmx3g -XX:ActiveProcessorCount=12 -Dfile.encoding=UTF-8' \
++    "-PflycastBuildDir=$work/$name/build" "-PflycastPgo=$profile" \
++    "-PflycastThinLto=${FLYCAST_THIN_LTO:-OFF}" \
++    "-PflycastJitMap=${FLYCAST_JIT_MAP:-OFF}" \
++    "-PflycastAicaWorker=${FLYCAST_AICA_WORKER:-OFF}" \
++    "-PflycastAicaProbe=${FLYCAST_AICA_PROBE:-OFF}" \
++    "-PflycastAicaBatched=${FLYCAST_AICA_BATCHED:-OFF}" \
++    "-PflycastAicaBatchSize=${FLYCAST_AICA_BATCH_SIZE:-44}" \
++    "-PflycastAicaDeferred=${FLYCAST_AICA_DEFERRED:-OFF}" \
++    "-PflycastFightJit=${FLYCAST_FIGHT_JIT:-OFF}" \
++    "-PflycastRegisterCycles=${FLYCAST_REGISTER_CYCLES:-OFF}" :flycast:assembleRelease
++"$build_tools/apksigner" sign --v4-signing-enabled false --ks "$key" --ks-key-alias flycast \
++    --ks-pass "file:$password" \
++    --out "$out/Flycast-$name.apk" "$work/$name/build/outputs/apk/release/flycast-release-unsigned.apk"
++"$build_tools/apksigner" verify --print-certs "$out/Flycast-$name.apk"
++sha256sum "$out/Flycast-$name.apk"
+diff --git a/core/audio/audio_stretch.h b/core/audio/audio_stretch.h
+new file mode 100644
+index 0000000..9553fd7
+--- /dev/null
++++ b/core/audio/audio_stretch.h
+@@ -0,0 +1,142 @@
++#pragma once
++
++#include "audiostream.h"
++
++#include <array>
++#include <cmath>
++
++// A streaming waveform-similarity overlap/add stretcher for stereo PCM.
++// This object is accessed by the audio callback only, after initialization.
++class AudioStretch
++{
++public:
++	// Returns output frames that had to be filled with silence.
++	u32 read(RingBuffer& ring, void *data, u32 frames)
++	{
++		const u32 queued = inputFrames + ring.available() / sizeof(Frame);
++		// Reading from the ring into input does not affect the total here.
++		const int arrived = static_cast<int>(queued) - static_cast<int>(previousQueued) + consumed;
++		windowInput += std::max(0, arrived);
++		windowOutput += frames;
++		previousQueued = queued;
++		consumed = 0;
++		if (windowOutput >= 4096)
++		{
++			const float measured = std::clamp(static_cast<float>(windowInput) / windowOutput, MinTempo, 1.f);
++			tempo += (measured - tempo) * 0.35f;
++			windowInput = windowOutput = 0;
++		}
++
++		auto *destination = static_cast<u8 *>(data);
++		u32 remaining = frames;
++		while (remaining != 0)
++		{
++			if (outputCursor == Hop && !generate(ring))
++			{
++				std::memset(destination, 0, remaining * sizeof(Frame));
++				return remaining;
++			}
++			const u32 count = std::min(remaining, Hop - outputCursor);
++			std::memcpy(destination, output.data() + outputCursor, count * sizeof(Frame));
++			outputCursor += count;
++			destination += count * sizeof(Frame);
++			remaining -= count;
++		}
++		return 0;
++	}
++
++private:
++	struct Frame { s16 left, right; };
++	static_assert(sizeof(Frame) == 4);
++	static constexpr u32 Hop = 256;
++	static constexpr u32 Overlap = 64;
++	static constexpr u32 Search = 48;
++	static constexpr u32 Window = Hop + Overlap;
++	static constexpr u32 TargetQueue = 2 * SAMPLE_COUNT;
++	static constexpr float MinTempo = 0.28f;
++
++	bool generate(RingBuffer& ring)
++	{
++		const u32 copied = std::min<u32>(input.size() - inputFrames, ring.available() / sizeof(Frame));
++		if (copied != 0 && ring.read(reinterpret_cast<u8 *>(input.data() + inputFrames), copied * sizeof(Frame)))
++			inputFrames += copied;
++
++		u32 advance = 0;
++		if (!started)
++		{
++			if (inputFrames < Window + Hop)
++				return false;
++		}
++		else
++		{
++			const u32 maxAdvance = inputFrames - Window;
++			if (maxAdvance == 0)
++				return false;
++			const int queued = inputFrames + ring.available() / sizeof(Frame);
++			const float correction = static_cast<float>(queued - static_cast<int>(TargetQueue)) / (4 * TargetQueue);
++			const float rate = std::clamp(tempo + correction, MinTempo, 1.f);
++			const u32 expected = std::min(maxAdvance, static_cast<u32>(Hop * rate + 0.5f));
++			advance = expected;
++			if (expected < Hop && maxAdvance > Search + 1)
++				advance = align(std::max(1u, expected - std::min(expected, Search)), std::min(maxAdvance, expected + Search));
++		}
++
++		std::copy_n(input.data() + advance, Hop, output.data());
++		if (started)
++		{
++			for (u32 i = 0; i < Overlap; ++i)
++			{
++				const int weight = i;
++				const int previousWeight = Overlap - weight;
++				output[i].left = (previousWeight * tail[i].left + weight * output[i].left) / static_cast<int>(Overlap);
++				output[i].right = (previousWeight * tail[i].right + weight * output[i].right) / static_cast<int>(Overlap);
++			}
++		}
++		std::copy_n(input.data() + advance + Hop, Overlap, tail.data());
++		inputFrames -= advance;
++		consumed += advance;
++		std::memmove(input.data(), input.data() + advance, inputFrames * sizeof(Frame));
++		outputCursor = 0;
++		started = true;
++		return true;
++	}
++
++	u32 align(u32 first, u32 last) const
++	{
++		u32 best = (first + last) / 2;
++		double bestScore = 0;
++		for (u32 start = first; start <= last; ++start)
++		{
++			s64 dot = 0;
++			s64 energy = 0;
++			for (u32 i = 0; i < Overlap; i += 2)
++			{
++				const Frame next = input[start + i];
++				dot += static_cast<s64>(tail[i].left) * next.left + static_cast<s64>(tail[i].right) * next.right;
++				energy += static_cast<s64>(next.left) * next.left + static_cast<s64>(next.right) * next.right;
++			}
++			if (dot > 0 && energy != 0)
++			{
++				const double score = static_cast<double>(dot) / std::sqrt(static_cast<double>(energy));
++				if (score > bestScore)
++				{
++					bestScore = score;
++					best = start;
++				}
++			}
++		}
++		return best;
++	}
++
++	std::array<Frame, TargetQueue> input{};
++	std::array<Frame, Hop> output{};
++	std::array<Frame, Overlap> tail{};
++	u32 inputFrames = 0;
++	u32 outputCursor = Hop;
++	u32 previousQueued = 0;
++	int consumed = 0;
++	u32 windowInput = 0;
++	u32 windowOutput = 0;
++	float tempo = 1.f;
++	bool started = false;
++};
+diff --git a/core/audio/audiobackend_oboe.cpp b/core/audio/audiobackend_oboe.cpp
+index c266de1..e343bb8 100644
+--- a/core/audio/audiobackend_oboe.cpp
++++ b/core/audio/audiobackend_oboe.cpp
+@@ -26,6 +26,9 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <memory>
++#ifdef FLYCAST_A35
++#include "audio_stretch.h"
++#endif
+ 
+ class OboeBackend : AudioBackend
+ {
+@@ -42,15 +45,32 @@ class OboeBackend : AudioBackend
+ 
+ 		oboe::DataCallbackResult onAudioReady(oboe::AudioStream *audioStream, void *audioData, int32_t numFrames) override
+ 		{
++#ifdef FLYCAST_A35
++			outputFrames.fetch_add(numFrames, std::memory_order_relaxed);
++			if (stretchEnabled.load(std::memory_order_relaxed))
++				silentFrames.fetch_add(stretcher.read(backend->ringBuffer, audioData, numFrames),
++						std::memory_order_relaxed);
++			else
++#endif
+ 			if (!backend->ringBuffer.read((u8 *)audioData, numFrames * 4))
+-				// underrun
++			{
+ 				memset(audioData, 0, numFrames * 4);
++#ifdef FLYCAST_A35
++				silentFrames.fetch_add(numFrames, std::memory_order_relaxed);
++#endif
++			}
+ 			backend->pushWait.Set();
+ 
+ 			return oboe::DataCallbackResult::Continue;
+ 		}
+ 
+ 		OboeBackend *backend;
++#ifdef FLYCAST_A35
++		AudioStretch stretcher;
++		std::atomic_bool stretchEnabled{false};
++		std::atomic<u64> outputFrames{0};
++		std::atomic<u64> silentFrames{0};
++#endif
+ 	};
+ 	AudioCallback audioCallback;
+ 
+@@ -84,6 +104,12 @@ public:
+ 	{
+ 		// Actual capacity is size-1 to avoid overrun so add one buffer
+ 		ringBuffer.setCapacity((config::AudioBufferSize + SAMPLE_COUNT) * 4);
++#ifdef FLYCAST_A35
++		audioCallback.stretcher = {};
++		audioCallback.stretchEnabled = config::StretchAudio;
++		audioCallback.outputFrames = 0;
++		audioCallback.silentFrames = 0;
++#endif
+ 
+ 		oboe::AudioStreamBuilder builder;
+ 		oboe::Result result = builder.setDirection(oboe::Direction::Output)
+@@ -138,9 +164,25 @@ public:
+ 			stream.reset();
+ 			localStream->stop();
+ 			localStream->close();
++#ifdef FLYCAST_A35
++			if (config::ShowFPS)
++				logBenchmarkAudio();
++#endif
+ 		}
+ 	}
+ 
++#ifdef FLYCAST_A35
++	void logBenchmarkAudio() const
++	{
++		const u64 frames = audioCallback.outputFrames.load(std::memory_order_relaxed);
++		if (frames != 0)
++			NOTICE_LOG(AUDIO, "Oboe PCM stretch=%d output_frames=%llu underrun_frames=%llu",
++					audioCallback.stretchEnabled.load(std::memory_order_relaxed),
++					(unsigned long long)frames,
++					(unsigned long long)audioCallback.silentFrames.load(std::memory_order_relaxed));
++	}
++#endif
++
+ 	u32 push(const void* frame, u32 samples, bool wait) override
+ 	{
+ 		while (!ringBuffer.write((const u8 *)frame, samples * 4) && wait)
+@@ -203,5 +245,11 @@ public:
+ 	}
+ };
+ static OboeBackend oboeBackend;
++#ifdef FLYCAST_A35
++void logOboeBenchmarkAudio()
++{
++	oboeBackend.logBenchmarkAudio();
++}
++#endif
+ 
+ #endif
+diff --git a/core/audio/audiostream.h b/core/audio/audiostream.h
+index 786583e..175f62a 100644
+--- a/core/audio/audiostream.h
++++ b/core/audio/audiostream.h
+@@ -63,6 +63,9 @@ private:
+ void InitAudio();
+ void TermAudio();
+ void WriteSample(s16 right, s16 left);
++#if defined(FLYCAST_A35) && defined(USE_OBOE)
++void logOboeBenchmarkAudio();
++#endif
+ 
+ void StartAudioRecording(bool eight_khz);
+ u32 RecordAudio(void *buffer, u32 samples);
+@@ -76,7 +79,7 @@ class RingBuffer
+ 	std::atomic_int readCursor { 0 };
+ 	std::atomic_int writeCursor { 0 };
+ 
+-	u32 readSize() {
++	u32 readSize() const {
+ 		return (u32)((writeCursor - readCursor + buffer.size()) % buffer.size());
+ 	}
+ 	u32 writeSize() {
+@@ -84,6 +87,8 @@ class RingBuffer
+ 	}
+ 
+ public:
++	u32 available() const { return readSize(); }
++
+ 	bool write(const u8 *data, u32 size)
+ 	{
+ 		if (size > writeSize())
+diff --git a/core/cfg/option.cpp b/core/cfg/option.cpp
+index 82f3994..dbb49c0 100644
+--- a/core/cfg/option.cpp
++++ b/core/cfg/option.cpp
+@@ -46,6 +46,12 @@ Option<int, false> UITheme("UITheme", 0);
+ // Sound
+ 
+ Option<bool> DSPEnabled("aica.DSPEnabled", false);
++#ifdef FLYCAST_A35
++Option<bool> StretchAudio("aica.StretchAudio", true);
++#endif
++#ifdef FLYCAST_A35_AICA_DEFERRED
++Option<int> AicaWorkerMode("aica.WorkerMode", 0);
++#endif
+ #if HOST_CPU == CPU_ARM
+ Option<int> AudioBufferSize("aica.BufferSize", 5644);	// 128 ms
+ #else
+diff --git a/core/cfg/option.h b/core/cfg/option.h
+index 267c90b..408f3da 100644
+--- a/core/cfg/option.h
++++ b/core/cfg/option.h
+@@ -374,6 +374,12 @@ extern Option<int, false> UITheme;          // 0 -> Dark, 1 -> Light, 2 -> Dream
+ 
+ constexpr bool LimitFPS = true;
+ extern Option<bool> DSPEnabled;
++#ifdef FLYCAST_A35
++extern Option<bool> StretchAudio;
++#endif
++#ifdef FLYCAST_A35_AICA_DEFERRED
++extern Option<int> AicaWorkerMode;
++#endif
+ extern Option<int> AudioBufferSize;	//In samples ,*4 for bytes
+ extern Option<bool> AutoLatency;
+ 
+diff --git a/core/emulator.cpp b/core/emulator.cpp
+index e913f61..b985fef 100644
+--- a/core/emulator.cpp
++++ b/core/emulator.cpp
+@@ -734,7 +734,13 @@ void Emulator::runInternal()
+ 				}
+ 			} while (resetRequested);
+ 		}
++#ifdef FLYCAST_A35_AICA_BATCHED
++		aica::syncPoint(aica::SyncPoint::Lifecycle);
++#endif
+ 	} catch (...) {
++#ifdef FLYCAST_A35_AICA_BATCHED
++		try { aica::syncPoint(aica::SyncPoint::Lifecycle); } catch (...) { }
++#endif
+ 		runner.term();
+ 		throw;
+ 	}
+diff --git a/core/hw/aica/aica.cpp b/core/hw/aica/aica.cpp
+index 18b440f..6dee955 100644
+--- a/core/hw/aica/aica.cpp
++++ b/core/hw/aica/aica.cpp
+@@ -7,12 +7,140 @@
+ #include "hw/sh4/sh4_sched.h"
+ #include "hw/arm7/arm7.h"
+ #include "hw/arm7/arm_mem.h"
++#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
++#include <android/log.h>
++#endif
++#ifdef FLYCAST_A35_AICA_BATCHED
++#ifdef FLYCAST_A35_AICA_DEFERRED
++#include "aica_command_queue.h"
++#else
++#include "aica_batch.h"
++#endif
++#include "cfg/option.h"
++#include "hw/gdrom/gdromv3.h"
++#include <memory>
++#endif
++#ifdef FLYCAST_A35_AICA_WORKER
++#include "oslib/oslib.h"
++#include <exception>
++#include <memory>
++#endif
+ 
+ namespace aica
+ {
+ 
+ #define SH4_IRQ_BIT (1 << (holly_SPU_IRQ & 31))
+ 
++#ifdef FLYCAST_A35_AICA_BATCHED
++static constexpr u32 Sh4SoftwareIrq = 1u << 5;
++#ifdef FLYCAST_A35_AICA_DEFERRED
++enum class WorkerMode { SynchronousWrites, DeferredWrites, DeferredNoVblank, DeferredSpin };
++static std::unique_ptr<AicaCommandQueue> aicaBatch;
++static WorkerMode workerMode;
++static bool workerConfigured;
++#else
++static std::unique_ptr<AicaBatch> aicaBatch;
++#endif
++static thread_local bool onBatchWorker;
++static std::atomic_bool batchIrqRequested;
++static bool batchDisabledForIrq;
++static bool batchHasWork;
++static u64 batchIrqFallbacks;
++static u64 synchronousSamples;
++static u64 batchJoins[static_cast<unsigned>(SyncPoint::Count)];
++static void joinBatch();
++#endif
++
++#ifdef FLYCAST_A35_AICA_PROBE
++static u64 syncPoints[static_cast<unsigned>(SyncPoint::Count)];
++static u64 aicaTicks;
++static u64 aicaIrqRaises;
++static u64 aicaIrqEnabled;
++static u64 writesOnDistinctTicks;
++static u64 lastWriteTick;
++static u64 boundariesOnDistinctTicks;
++static u64 lastBoundaryTick;
++#endif
++
++#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
++void syncPoint(SyncPoint point)
++{
++#ifdef FLYCAST_A35_AICA_BATCHED
++#ifdef FLYCAST_A35_AICA_DEFERRED
++	if (point == SyncPoint::Vblank && workerMode >= WorkerMode::DeferredNoVblank)
++		return;
++#endif
++	if (batchHasWork)
++	{
++		++batchJoins[static_cast<unsigned>(point)];
++		joinBatch();
++	}
++#endif
++#ifdef FLYCAST_A35_AICA_PROBE
++	++syncPoints[static_cast<unsigned>(point)];
++	if (aicaTicks != lastBoundaryTick)
++	{
++		++boundariesOnDistinctTicks;
++		lastBoundaryTick = aicaTicks;
++	}
++	if (point == SyncPoint::RamWrite && aicaTicks != lastWriteTick)
++	{
++		++writesOnDistinctTicks;
++		lastWriteTick = aicaTicks;
++	}
++#endif
++}
++
++#ifdef FLYCAST_A35_AICA_DEFERRED
++bool deferWrite(u32 address, u32 value, u32 width, SyncPoint point)
++{
++	if (!batchHasWork || workerMode < WorkerMode::DeferredWrites)
++		return false;
++	aicaBatch->write(point == SyncPoint::RegisterWrite ? AicaCommandQueue::Write::Register : AicaCommandQueue::Write::Ram,
++			address, value, width);
++	return true;
++}
++#endif
++
++void logSyncPoints()
++{
++#ifdef FLYCAST_A35_AICA_PROBE
++	const auto count = [](SyncPoint point) { return static_cast<unsigned long long>(syncPoints[static_cast<unsigned>(point)]); };
++	__android_log_print(ANDROID_LOG_INFO, "FlycastAica",
++			"reg_read=%llu reg_write=%llu ram_read=%llu ram_write=%llu dma=%llu vblank=%llu ticks=%llu irq_raise=%llu irq_enabled_ticks=%llu write_tick=%llu boundary_tick=%llu irq_mask=%u",
++			count(SyncPoint::RegisterRead), count(SyncPoint::RegisterWrite), count(SyncPoint::RamRead),
++			count(SyncPoint::RamWrite), count(SyncPoint::Dma), count(SyncPoint::Vblank),
++			(unsigned long long)aicaTicks, (unsigned long long)aicaIrqRaises, (unsigned long long)aicaIrqEnabled,
++			(unsigned long long)writesOnDistinctTicks, (unsigned long long)boundariesOnDistinctTicks, MCIEB->full);
++#endif
++#ifdef FLYCAST_A35_AICA_BATCHED
++	if (aicaBatch != nullptr)
++	{
++		const auto count = [](SyncPoint point) { return static_cast<unsigned long long>(batchJoins[static_cast<unsigned>(point)]); };
++#ifdef FLYCAST_A35_AICA_DEFERRED
++		__android_log_print(ANDROID_LOG_INFO, "FlycastAicaBatch",
++				"samples=%llu batches=%llu joins=%llu waits=%llu direct=%llu irq_fallbacks=%llu read_joins=%llu write_joins=%llu vblank_joins=%llu writes=%llu wait_ns=%llu work_ns=%llu wake_ns=%llu wakes=%llu pending=%llu emu_nice=%d worker_nice=%d",
++				(unsigned long long)aicaBatch->sampleCount(), (unsigned long long)aicaBatch->publishedRanges,
++				(unsigned long long)aicaBatch->joinsWithWork, (unsigned long long)aicaBatch->blockedJoins,
++				(unsigned long long)synchronousSamples, (unsigned long long)batchIrqFallbacks,
++				count(SyncPoint::RamRead), count(SyncPoint::RamWrite), count(SyncPoint::Vblank),
++				(unsigned long long)aicaBatch->postedWrites, (unsigned long long)aicaBatch->joinWaitNs,
++				(unsigned long long)aicaBatch->workerOverlapNs(), (unsigned long long)aicaBatch->parkedWakeNs(),
++				(unsigned long long)aicaBatch->parkedWakes(), (unsigned long long)aicaBatch->backlog(),
++				aicaBatch->producerNice, aicaBatch->workerNice());
++#else
++		__android_log_print(ANDROID_LOG_INFO, "FlycastAicaBatch",
++				"samples=%llu batches=%llu joins=%llu waits=%llu direct=%llu irq_fallbacks=%llu read_joins=%llu write_joins=%llu vblank_joins=%llu",
++				(unsigned long long)aicaBatch->postedSamples, (unsigned long long)aicaBatch->postedBatches,
++				(unsigned long long)aicaBatch->joinsWithWork, (unsigned long long)aicaBatch->blockedJoins,
++				(unsigned long long)synchronousSamples, (unsigned long long)batchIrqFallbacks,
++				count(SyncPoint::RamRead), count(SyncPoint::RamWrite), count(SyncPoint::Vblank));
++#endif
++	}
++#endif
++}
++#endif
++
+ std::deque<u8> midiSendBuffer;
+ 
+ //Interrupts
+@@ -65,11 +193,24 @@ static void update_arm_interrupts()
+ static bool UpdateSh4Ints()
+ {
+ 	u32 p_ints = MCIEB->full & MCIPD->full;
++#ifdef FLYCAST_A35_AICA_BATCHED
++	if (onBatchWorker)
++	{
++		if (p_ints != 0 || (MCIEB->full & ~Sh4SoftwareIrq) != 0)
++			batchIrqRequested.store(true, std::memory_order_release);
++		return p_ints != 0;
++	}
++#endif
+ 	if (p_ints)
+ 	{
+ 		if ((SB_ISTEXT & SH4_IRQ_BIT) == 0)
++		{
++#ifdef FLYCAST_A35_AICA_PROBE
++			++aicaIrqRaises;
++#endif
+ 			// if no interrupt is already pending then raise one
+ 			asic_RaiseInterrupt(holly_SPU_IRQ);
++		}
+ 		return true;
+ 	}
+ 	else
+@@ -80,13 +221,112 @@ static bool UpdateSh4Ints()
+ 	}
+ }
+ 
++#ifdef FLYCAST_A35_AICA_BATCHED
++static void joinBatch()
++{
++	if (!batchHasWork)
++		return;
++	batchHasWork = false;
++	aicaBatch->join();
++	if (batchIrqRequested.load(std::memory_order_acquire))
++	{
++		batchIrqRequested.store(false, std::memory_order_relaxed);
++		// Keep interrupt delivery synchronous once the game produces an SH4 IRQ.
++		batchDisabledForIrq = true;
++		++batchIrqFallbacks;
++		UpdateSh4Ints();
++	}
++}
++#endif
++
+ AicaTimer timers[3];
+ int aica_schid = -1;
+ constexpr int AICA_TICK = 4535;		// 44.1 KHz
+ 
++#ifdef FLYCAST_A35_AICA_WORKER
++class AicaWorker
++{
++public:
++	AicaWorker() : worker([this] {
++		ThreadName name("Flycast-aica");
++		for (;;)
++		{
++			workReady.Wait();
++			if (stopping)
++				return;
++			try {
++				arm::run(1);
++			} catch (...) {
++				failure = std::current_exception();
++			}
++			workDone.Set();
++		}
++	}) {}
++
++	~AicaWorker()
++	{
++		stopping = true;
++		workReady.Set();
++		worker.join();
++	}
++
++	void runSample()
++	{
++		failure = nullptr;
++		workReady.Set();
++		// The next SH4 interrupt check observes the ARM7 and AICA changes.
++		workDone.Wait();
++		if (failure)
++			std::rethrow_exception(failure);
++	}
++
++private:
++	cResetEvent workReady;
++	cResetEvent workDone;
++	bool stopping = false;
++	std::exception_ptr failure;
++	std::thread worker;
++};
++
++static std::unique_ptr<AicaWorker> aicaWorker;
++#endif
++
+ static int AicaUpdate(int tag, int cycles, int jitter, void *arg)
+ {
++#ifdef FLYCAST_A35_AICA_PROBE
++	++aicaTicks;
++	aicaIrqEnabled += MCIEB->full != 0;
++#endif
++#ifdef FLYCAST_A35_AICA_BATCHED
++	if (batchHasWork && batchIrqRequested.load(std::memory_order_acquire))
++		joinBatch();
++	if (!batchHasWork && (MCIEB->full & ~Sh4SoftwareIrq) != 0)
++		batchDisabledForIrq = true;
++	// This experiment targets the measured DOA2 game. CDDA sector reads and
++	// rollback remain on the emulation thread.
++	if (aicaBatch != nullptr && !batchDisabledForIrq && !config::GGPOEnable && !config::VmuSound
++			&& cdda.status != cdda_t::Playing && settings.content.gameId == "RDC-0140")
++	{
++#ifdef FLYCAST_A35_AICA_DEFERRED
++		if (!workerConfigured)
++		{
++			workerMode = static_cast<WorkerMode>(std::clamp<int>(config::AicaWorkerMode, 0, 3));
++			aicaBatch->configure(workerMode == WorkerMode::DeferredSpin ? 80 : 0);
++			workerConfigured = true;
++		}
++#endif
++		batchHasWork = true;
++		aicaBatch->addSample();
++		return AICA_TICK;
++	}
++	joinBatch();
++	++synchronousSamples;
++#endif
++#ifdef FLYCAST_A35_AICA_WORKER
++	aicaWorker->runSample();
++#else
+ 	arm::run(1);
++#endif
+ 
+ 	return AICA_TICK;
+ }
+@@ -101,7 +341,11 @@ void timeStep()
+ 	SCIPD->SAMPLE_DONE = 1;
+ 	MCIPD->SAMPLE_DONE = 1;
+ 
++#ifdef FLYCAST_A35_AICA_BATCHED
++	sgc::AICA_Sample(!onBatchWorker);
++#else
+ 	sgc::AICA_Sample();
++#endif
+ 
+ 	//Make sure sh4/arm interrupt system is up to date
+ 	update_arm_interrupts();
+@@ -254,10 +498,53 @@ void init()
+ 	if (aica_schid == -1)
+ 		aica_schid = sh4_sched_register(0, &AicaUpdate);
+ 	arm::init();
++#ifdef FLYCAST_A35_AICA_BATCHED
++#ifdef FLYCAST_A35_AICA_DEFERRED
++	aicaBatch = std::make_unique<AicaCommandQueue>([](u32 samples) {
++		onBatchWorker = true;
++		arm::run(samples);
++	}, [](AicaCommandQueue::Write kind, u32 address, u32 value, u32 width) {
++		if (kind == AicaCommandQueue::Write::Register)
++		{
++			switch (width)
++			{
++			case 1: writeAicaReg(address, static_cast<u8>(value)); break;
++			case 2: writeAicaReg(address, static_cast<u16>(value)); break;
++			case 4: writeAicaReg(address, value); break;
++			}
++		}
++		else
++		{
++			address &= ARAM_MASK;
++			switch (width)
++			{
++			case 1: WriteMemArr(&aica_ram[0], address, static_cast<u8>(value)); break;
++			case 2: WriteMemArr(&aica_ram[0], address, static_cast<u16>(value)); break;
++			case 4: WriteMemArr(&aica_ram[0], address, value); break;
++			}
++		}
++	});
++#else
++	aicaBatch = std::make_unique<AicaBatch>([](u32 samples) {
++		onBatchWorker = true;
++		arm::run(samples);
++	});
++#endif
++#endif
++#ifdef FLYCAST_A35_AICA_WORKER
++	aicaWorker = std::make_unique<AicaWorker>();
++#endif
+ }
+ 
+ void reset(bool hard)
+ {
++#ifdef FLYCAST_A35_AICA_BATCHED
++	joinBatch();
++	batchDisabledForIrq = false;
++#ifdef FLYCAST_A35_AICA_DEFERRED
++	workerConfigured = false;
++#endif
++#endif
+ 	if (hard)
+ 	{
+ 		initMem();
+@@ -273,6 +560,13 @@ void reset(bool hard)
+ 
+ void term()
+ {
++#ifdef FLYCAST_A35_AICA_BATCHED
++	joinBatch();
++	aicaBatch.reset();
++#endif
++#ifdef FLYCAST_A35_AICA_WORKER
++	aicaWorker.reset();
++#endif
+ 	arm::term();
+ 	sgc::term();
+ 	termMem();
+diff --git a/core/hw/aica/aica_batch.h b/core/hw/aica/aica_batch.h
+new file mode 100644
+index 0000000..79fb1e1
+--- /dev/null
++++ b/core/hw/aica/aica_batch.h
+@@ -0,0 +1,142 @@
++#pragma once
++
++#include "types.h"
++#include "oslib/oslib.h"
++
++#include <array>
++#include <atomic>
++#include <exception>
++#include <thread>
++#include <linux/futex.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++namespace aica
++{
++
++inline bool waitForAicaCursor(std::atomic<u32>& cursor, u32 previous)
++{
++	static_assert(sizeof(std::atomic<u32>) == sizeof(u32) && std::atomic<u32>::is_always_lock_free);
++	return syscall(SYS_futex, &cursor, FUTEX_WAIT_PRIVATE, previous, nullptr, nullptr, 0) == 0;
++}
++
++inline void wakeAicaCursor(std::atomic<u32>& cursor)
++{
++	syscall(SYS_futex, &cursor, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
++}
++
++// There is one producer, the SH4 scheduler, and one consumer. A full ring
++// leaves the sample count with the producer until the next publication.
++class AicaBatch
++{
++public:
++	explicit AicaBatch(void (*runSamples)(u32)) : worker([this, runSamples] {
++		ThreadName name("Flycast-aica");
++		u32 next = 0;
++		for (;;)
++		{
++			const u32 end = published.load(std::memory_order_acquire);
++			if (stopping.load(std::memory_order_relaxed))
++				return;
++			if (next == end)
++			{
++				waitForAicaCursor(published, end);
++				continue;
++			}
++			if (!failure)
++			{
++				try {
++					runSamples(commands[next % commands.size()]);
++				} catch (...) {
++					failure = std::current_exception();
++				}
++			}
++			completed.store(++next, std::memory_order_release);
++			wakeAicaCursor(completed);
++		}
++	}) {}
++
++	~AicaBatch()
++	{
++		try { join(); } catch (...) { }
++		stopping.store(true, std::memory_order_relaxed);
++		published.fetch_add(1, std::memory_order_release);
++		wakeAicaCursor(published);
++		worker.join();
++	}
++
++	void addSample()
++	{
++		if (++pending >= SamplesPerBatch)
++			publish(completed.load(std::memory_order_acquire));
++	}
++
++	bool idle() const
++	{
++		return pending == 0 && completed.load(std::memory_order_acquire) == tail;
++	}
++
++	void join()
++	{
++		u32 done = completed.load(std::memory_order_acquire);
++		if (pending == 0 && done == tail)
++		{
++			if (failure)
++				std::rethrow_exception(failure);
++			return;
++		}
++		++joinsWithWork;
++		bool blocked = false;
++		while (pending != 0 && !publish(done))
++		{
++			blocked = true;
++			waitForAicaCursor(completed, done);
++			done = completed.load(std::memory_order_acquire);
++		}
++		while ((done = completed.load(std::memory_order_acquire)) != tail)
++		{
++			blocked = true;
++			waitForAicaCursor(completed, done);
++		}
++		blockedJoins += blocked;
++		if (failure)
++			std::rethrow_exception(failure);
++	}
++
++	u64 postedSamples = 0;
++	u64 postedBatches = 0;
++	u64 joinsWithWork = 0;
++	u64 blockedJoins = 0;
++
++private:
++#ifdef FLYCAST_A35_AICA_BATCH_SIZE
++	static constexpr u32 SamplesPerBatch = FLYCAST_A35_AICA_BATCH_SIZE;
++#else
++	static constexpr u32 SamplesPerBatch = 44;
++#endif
++	static_assert(SamplesPerBatch > 0);
++
++	bool publish(u32 done)
++	{
++		if (tail - done == commands.size())
++			return false;
++		commands[tail % commands.size()] = pending;
++		postedSamples += pending;
++		++postedBatches;
++		pending = 0;
++		published.store(++tail, std::memory_order_release);
++		wakeAicaCursor(published);
++		return true;
++	}
++
++	std::array<u32, 64> commands{};
++	alignas(64) std::atomic<u32> published{0};
++	alignas(64) std::atomic<u32> completed{0};
++	std::atomic_bool stopping{false};
++	u32 tail = 0;
++	u32 pending = 0;
++	std::exception_ptr failure;
++	std::thread worker;
++};
++
++} // namespace aica
+diff --git a/core/hw/aica/aica_command_queue.h b/core/hw/aica/aica_command_queue.h
+new file mode 100644
+index 0000000..8c63089
+--- /dev/null
++++ b/core/hw/aica/aica_command_queue.h
+@@ -0,0 +1,277 @@
++#pragma once
++
++#include "aica_batch.h"
++
++#include <algorithm>
++#include <chrono>
++#include <sys/resource.h>
++#include <vector>
++
++namespace aica
++{
++
++class AicaCommandQueue
++{
++public:
++	enum class Write { Ram, Register };
++	using ApplyWrite = void (*)(Write, u32, u32, u32);
++
++	AicaCommandQueue(void (*runSamples)(u32), ApplyWrite apply)
++		: worker([this, runSamples, apply] { consume(runSamples, apply); }) {}
++
++	~AicaCommandQueue()
++	{
++		try { join(); } catch (...) { }
++		stopping.store(true, std::memory_order_relaxed);
++		published.fetch_add(1, std::memory_order_release);
++		wakeAicaCursor(published);
++		worker.join();
++	}
++
++	void configure(u32 spinMicros)
++	{
++		spinNs.store(spinMicros * 1000, std::memory_order_relaxed);
++		producerNice = getpriority(PRIO_PROCESS, 0);
++		requestedNice.store(producerNice, std::memory_order_relaxed);
++	}
++
++	void addSample()
++	{
++		++scheduled;
++		if (scheduled - lastAdvance >= BatchSamples)
++		{
++			stageAdvance();
++			publish();
++		}
++	}
++
++	void write(Write kind, u32 address, u32 value, u32 width)
++	{
++		stage({scheduled, kind == Write::Register ? Kind::Register : Kind::Ram, address, value, width});
++		++postedWrites;
++	}
++
++	void join()
++	{
++		stageAdvance();
++		publish();
++		if (completed.load(std::memory_order_acquire) == tail && overflow.empty())
++		{
++			if (failure)
++				std::rethrow_exception(failure);
++			return;
++		}
++		const u64 started = now();
++		waitingSince.store(started, std::memory_order_release);
++		bool blocked = false;
++		for (;;)
++		{
++			const u32 done = completed.load(std::memory_order_acquire);
++			if (done == tail && overflow.empty())
++				break;
++			if (done != tail)
++			{
++				blocked = true;
++				waitForAicaCursor(completed, done);
++			}
++			publish();
++		}
++		waitingSince.store(0, std::memory_order_release);
++		if (blocked)
++		{
++			++blockedJoins;
++			joinWaitNs += now() - started;
++		}
++		++joinsWithWork;
++		if (failure)
++			std::rethrow_exception(failure);
++	}
++
++	u64 sampleCount() const { return scheduled; }
++	u64 backlog() const { return scheduled - finishedSamples.load(std::memory_order_relaxed); }
++	int workerNice() const { return appliedNice.load(std::memory_order_relaxed); }
++	u64 workerOverlapNs() const { return processingWhileWaiting.load(std::memory_order_relaxed); }
++	u64 parkedWakeNs() const { return wakeDelay.load(std::memory_order_relaxed); }
++	u64 parkedWakes() const { return wakeCount.load(std::memory_order_relaxed); }
++
++	u64 publishedRanges = 0;
++	u64 postedWrites = 0;
++	u64 joinsWithWork = 0;
++	u64 blockedJoins = 0;
++	u64 joinWaitNs = 0;
++	int producerNice = 0;
++
++private:
++	enum class Kind { Advance, Ram, Register };
++	struct Command
++	{
++		u64 sampleIndex;
++		Kind kind;
++		u32 address;
++		u32 value;
++		u32 width;
++	};
++	static constexpr u32 BatchSamples = 44;
++
++	static u64 now()
++	{
++		return std::chrono::duration_cast<std::chrono::nanoseconds>(
++				std::chrono::steady_clock::now().time_since_epoch()).count();
++	}
++
++	void stageAdvance()
++	{
++		if (lastAdvance == scheduled)
++			return;
++		stage({scheduled, Kind::Advance, 0, 0, 0});
++		lastAdvance = scheduled;
++	}
++
++	void stage(const Command& command)
++	{
++		if (tail - reusable == commands.size())
++			reusable = completed.load(std::memory_order_acquire);
++		if (tail - reusable == commands.size() || !overflow.empty())
++		{
++			// A large DMA or a descheduled worker can fill the ring. Keep
++			// unpublished commands in order without waiting on the producer.
++			overflow.push_back(command);
++			return;
++		}
++		commands[tail++ % commands.size()] = command;
++	}
++
++	void publish()
++	{
++		if (!overflow.empty())
++		{
++			reusable = completed.load(std::memory_order_acquire);
++			while (overflowRead < overflow.size() && tail - reusable < commands.size())
++				commands[tail++ % commands.size()] = overflow[overflowRead++];
++			if (overflowRead == overflow.size())
++			{
++				overflow.clear();
++				overflowRead = 0;
++			}
++		}
++		if (tail == lastPublished)
++			return;
++		lastPublished = tail;
++		++publishedRanges;
++		if (parked.load(std::memory_order_acquire))
++		{
++			u64 unset = 0;
++			notifiedAt.compare_exchange_strong(unset, now(), std::memory_order_relaxed);
++		}
++		published.store(tail, std::memory_order_release);
++		wakeAicaCursor(published);
++	}
++
++	void waitForWork(u32 next)
++	{
++		const u32 spin = spinNs.load(std::memory_order_relaxed);
++		if (spin != 0)
++		{
++			const u64 deadline = now() + spin;
++			while (published.load(std::memory_order_acquire) == next && now() < deadline)
++			{
++#ifdef __aarch64__
++				asm volatile("yield");
++#else
++				std::atomic_signal_fence(std::memory_order_seq_cst);
++#endif
++			}
++			if (published.load(std::memory_order_acquire) != next)
++				return;
++		}
++		notifiedAt.store(0, std::memory_order_relaxed);
++		parked.store(true, std::memory_order_release);
++		const bool slept = waitForAicaCursor(published, next);
++		parked.store(false, std::memory_order_release);
++		const u64 notification = notifiedAt.load(std::memory_order_relaxed);
++		if (slept && notification != 0)
++		{
++			wakeDelay.fetch_add(now() - notification, std::memory_order_relaxed);
++			wakeCount.fetch_add(1, std::memory_order_relaxed);
++		}
++	}
++
++	void consume(void (*runSamples)(u32), ApplyWrite apply)
++	{
++		ThreadName name("Flycast-aica");
++		u32 next = 0;
++		u64 sampleIndex = 0;
++		int nice = getpriority(PRIO_PROCESS, 0);
++		for (;;)
++		{
++			const u32 end = published.load(std::memory_order_acquire);
++			if (stopping.load(std::memory_order_relaxed))
++				return;
++			if (next == end)
++			{
++				waitForWork(next);
++				continue;
++			}
++			const int target = requestedNice.load(std::memory_order_relaxed);
++			if (nice != target)
++			{
++				setpriority(PRIO_PROCESS, 0, target);
++				nice = getpriority(PRIO_PROCESS, 0);
++			}
++			appliedNice.store(nice, std::memory_order_relaxed);
++			const u64 started = now();
++			if (!failure)
++			{
++				try {
++					for (; next != end; ++next)
++					{
++						const Command& command = commands[next % commands.size()];
++						if (command.sampleIndex != sampleIndex)
++						{
++							runSamples(static_cast<u32>(command.sampleIndex - sampleIndex));
++							sampleIndex = command.sampleIndex;
++						}
++						if (command.kind != Kind::Advance)
++							apply(command.kind == Kind::Register ? Write::Register : Write::Ram,
++									command.address, command.value, command.width);
++					}
++				} catch (...) {
++					failure = std::current_exception();
++				}
++			}
++			const u64 waiting = waitingSince.load(std::memory_order_acquire);
++			if (waiting != 0)
++				processingWhileWaiting.fetch_add(now() - std::max(waiting, started), std::memory_order_relaxed);
++			next = end;
++			finishedSamples.store(sampleIndex, std::memory_order_relaxed);
++			completed.store(next, std::memory_order_release);
++			wakeAicaCursor(completed);
++		}
++	}
++
++	std::array<Command, 16384> commands;
++	std::vector<Command> overflow;
++	size_t overflowRead = 0;
++	u64 scheduled = 0;
++	u64 lastAdvance = 0;
++	u32 tail = 0;
++	u32 lastPublished = 0;
++	u32 reusable = 0;
++	alignas(64) std::atomic<u32> published{0};
++	alignas(64) std::atomic<u32> completed{0};
++	std::atomic_bool stopping{false};
++	std::atomic_bool parked{false};
++	std::atomic<u32> spinNs{0};
++	std::atomic<int> requestedNice{0};
++	std::atomic<int> appliedNice{0};
++	std::atomic<u64> finishedSamples{0};
++	std::atomic<u64> waitingSince{0};
++	std::atomic<u64> notifiedAt{0};
++	std::atomic<u64> processingWhileWaiting{0};
++	std::atomic<u64> wakeDelay{0};
++	std::atomic<u64> wakeCount{0};
++	std::exception_ptr failure;
++	std::thread worker;
++};
++
++} // namespace aica
+diff --git a/core/hw/aica/aica_if.cpp b/core/hw/aica/aica_if.cpp
+index 92bfa83..6df71ec 100644
+--- a/core/hw/aica/aica_if.cpp
++++ b/core/hw/aica/aica_if.cpp
+@@ -395,6 +395,9 @@ static void Write_SB_ADST(u32 addr, u32 data)
+ 			else
+ 				DEBUG_LOG(AICA, "AICA-DMA : SB_ADDIR==0:DMA Write to 0x%X from 0x%X %x bytes", dst, src, SB_ADLEN);
+ 
++#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
++			syncPoint(SyncPoint::Dma);
++#endif
+ 			WriteMemBlock_nommu_dma(dst, src, len);
+ 
+ 			// indicate that dma is in progress
+@@ -513,6 +516,9 @@ void sbTerm()
+ 
+ void serialize(Serializer& ser)
+ {
++#ifdef FLYCAST_A35_AICA_BATCHED
++	syncPoint(SyncPoint::Lifecycle);
++#endif
+ 	ser << arm::aica_interr;
+ 	ser << arm::aica_reg_L;
+ 	ser << arm::e68k_out;
+@@ -548,6 +554,9 @@ void serialize(Serializer& ser)
+ 
+ void deserialize(Deserializer& deser)
+ {
++#ifdef FLYCAST_A35_AICA_BATCHED
++	syncPoint(SyncPoint::Lifecycle);
++#endif
+ 	deser >> arm::aica_interr;
+ 	deser >> arm::aica_reg_L;
+ 	deser >> arm::e68k_out;
+diff --git a/core/hw/aica/aica_if.h b/core/hw/aica/aica_if.h
+index 1662c7e..1efca61 100644
+--- a/core/hw/aica/aica_if.h
++++ b/core/hw/aica/aica_if.h
+@@ -16,6 +16,14 @@ void init();
+ void reset(bool hard);
+ void term();
+ void timeStep();
++#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
++enum class SyncPoint { RegisterRead, RegisterWrite, RamRead, RamWrite, Dma, Vblank, Lifecycle, Count };
++void syncPoint(SyncPoint point);
++void logSyncPoints();
++#endif
++#ifdef FLYCAST_A35_AICA_DEFERRED
++bool deferWrite(u32 address, u32 value, u32 width, SyncPoint point);
++#endif
+ void serialize(Serializer& ser);
+ void deserialize(Deserializer& deser);
+ 
+diff --git a/core/hw/aica/sgc_if.cpp b/core/hw/aica/sgc_if.cpp
+index 9771330..7f9e96d 100755
+--- a/core/hw/aica/sgc_if.cpp
++++ b/core/hw/aica/sgc_if.cpp
+@@ -26,6 +26,7 @@
+ #include "audio/audiostream.h"
+ #include "hw/gdrom/gdrom_if.h"
+ #include "cfg/option.h"
++#include "log/BitSet.h"
+ #include "serialize.h"
+ 
+ #include <algorithm>
+@@ -417,6 +418,7 @@ enum PCMSType
+ struct ChannelEx
+ {
+ 	static ChannelEx Chans[64];
++	static inline u64 activeChannels;
+ 
+ 	ChannelCommonData* ccd;
+ 
+@@ -462,13 +464,15 @@ struct ChannelEx
+ 		u32 DLAtt;
+ 		u32 DRAtt;
+ 		u32 DSPAtt;
++		u32 minAtt;
+ 		SampleType* DSPOut;
+ 	} VolMix;
+ 	
+-	void (ChannelEx::*StepAEG)();
+-	void (ChannelEx::*StepFEG)();
+-	void (ChannelEx::*StepStream)();
+-	void (ChannelEx::*StepStreamInitial)();
++	using StepFunction = void (*)(ChannelEx&);
++	StepFunction StepAEG;
++	StepFunction StepFEG;
++	StepFunction StepStream;
++	StepFunction StepStreamInitial;
+ 	
+ 	struct
+ 	{
+@@ -561,10 +565,16 @@ struct ChannelEx
+ 	bool quiet;
+ 	int ChannelNumber;
+ 
+-	static void (ChannelEx::*STREAM_STEP_LUT[5][2][2])();
+-	static void (ChannelEx::*STREAM_INITAL_STEP_LUT[5])();
+-	static void (ChannelEx::*AEG_STEP_LUT[4])();
+-	static void (ChannelEx::*FEG_STEP_LUT[4])();
++	static StepFunction STREAM_STEP_LUT[5][2][2];
++	static StepFunction STREAM_INITAL_STEP_LUT[5];
++	static StepFunction AEG_STEP_LUT[4];
++	static StepFunction FEG_STEP_LUT[4];
++
++	template<void (ChannelEx::*Step)()>
++	static void runStep(ChannelEx& channel)
++	{
++		(channel.*Step)();
++	}
+ 
+ 	template<PCMSType PCMS, bool Last>
+ 	void StepDecodeSample(u32 CA);
+@@ -594,15 +604,20 @@ struct ChannelEx
+ 
+ 	void disable()
+ 	{
+-		enabled = false;
++		setEnabled(false);
+ 		SetAegState(EG_Release);
+ 		AEG.SetValue(0x3FF);
+ 		CA = 0;
+ 	}
+ 
+-	void enable()
++	void setEnabled(bool value)
+ 	{
+-		enabled = true;
++		const u64 bit = u64{1} << ChannelNumber;
++		enabled = value;
++		if (value)
++			activeChannels |= bit;
++		else
++			activeChannels &= ~bit;
+ 	}
+ 
+ 	SampleType InterpolateSample()
+@@ -642,81 +657,51 @@ struct ChannelEx
+ 		return sample;
+ 	}
+ 
+-	bool Step(SampleType& oLeft, SampleType& oRight, SampleType& oDsp)
++	void Step(SampleType& mixl, SampleType& mixr)
+ 	{
+-		if (!enabled) {
+-			oLeft = oRight = oDsp = 0;
+-			return false;
+-		}
+-
+-		SampleType sample = InterpolateSample() << 4;
+-		sample = lowPassFilter(sample);
+-
+-
+-		//Volume & Mixer processing
+-		//All attenuations are added together then applied and mixed :)
+-
+-		//offset is up to 511
+-		//*Att is up to 511
+-		//logtable handles up to 1024, anything >=255 is mute
+-
+-		u32 ofsatt;
+-		if (ccd->VOFF == 1)
++		const u32 attenuation = ccd->VOFF ? 0 : std::min<u32>(lfo.alfo + (AEG.GetValue() >> 2), 255);
++		// The TL table rounds all values above 15 * 16 down to zero.
++		if (attenuation + VolMix.minAtt <= 15 * 16)
+ 		{
+-			ofsatt = 0;
++			const SampleType sample = lowPassFilter(InterpolateSample() << 4);
++			SampleType left = FPMul<s64>(sample, tl_lut[std::min(attenuation + VolMix.DLAtt, 255u)], 19);
++			SampleType right = FPMul<s64>(sample, tl_lut[std::min(attenuation + VolMix.DRAtt, 255u)], 19);
++			const SampleType dsp = FPMul<s64>(sample, tl_lut[std::min(attenuation + VolMix.DSPAtt, 255u)], 15);
++
++			clip_verify((s16)left == left);
++			clip_verify((s16)right == right);
++			clip_verify((dsp << 12) >> 12 == dsp);
++			clip_verify((s64)sample * left >= 0);
++			clip_verify((s64)sample * right >= 0);
++			clip_verify((s64)sample * dsp >= 0);
++
++			*VolMix.DSPOut += dsp;
++			if (left + right == 0 && !config::DSPEnabled)
++				left = right = dsp >> 4;
++			mixl += left;
++			mixr += right;
+ 		}
+-		else
++		else if (FEG.active)
+ 		{
+-			ofsatt = lfo.alfo + (AEG.GetValue() >> 2);
+-			ofsatt = std::min(ofsatt, (u32)255); // make sure it never gets more 255 -- it can happen with some alfo/aeg combinations
++			// A muted channel still advances the filter history.
++			lowPassFilter(InterpolateSample() << 4);
+ 		}
+-		u32 const max_att = ((16 << 4) - 1) - ofsatt;
+-		
+-		s32* logtable = ofsatt + tl_lut;
+-
+-		u32 dl = std::min(VolMix.DLAtt, max_att);
+-		u32 dr = std::min(VolMix.DRAtt, max_att);
+-		u32 ds = std::min(VolMix.DSPAtt, max_att);
+-
+-		oLeft = FPMul<s64>(sample, logtable[dl], 19);	// 16 bits
+-		oRight = FPMul<s64>(sample, logtable[dr], 19);	// 16 bits
+-		oDsp = FPMul<s64>(sample, logtable[ds], 15);	// 20 bits
+-
+-		clip_verify((s16)oLeft == oLeft);
+-		clip_verify((s16)oRight == oRight);
+-		clip_verify((oDsp << 12) >> 12 == oDsp);
+-		clip_verify((s64)sample * oLeft >= 0);
+-		clip_verify((s64)sample * oRight >= 0);
+-		clip_verify((s64)sample * oDsp >= 0);
+-
+-		(this->*StepAEG)();
++
++		StepAEG(*this);
+ 		if (enabled)
+ 		{
+-			(this->*StepFEG)();
+-			(this->*StepStream)();
++			StepFEG(*this);
++			StepStream(*this);
+ 			lfo.Step();
+ 		}
+-		return true;
+-	}
+-
+-	void Step(SampleType& mixl, SampleType& mixr)
+-	{
+-		SampleType oLeft, oRight, oDsp;
+-
+-		Step(oLeft, oRight, oDsp);
+-
+-		*VolMix.DSPOut += oDsp;
+-		if (oLeft + oRight == 0 && !config::DSPEnabled)
+-			oLeft = oRight = oDsp >> 4;
+-
+-		mixl += oLeft;
+-		mixr += oRight;
+ 	}
+ 
+ 	static void StepAll(SampleType& mixl, SampleType& mixr)
+ 	{
+-		for (ChannelEx& channel : Chans)
+-			channel.Step(mixl, mixr);
++		// Channels can disable themselves during Step. Only active channels
++		// contribute to this sample, in ascending hardware channel order.
++		for (u64 remaining = activeChannels; remaining != 0; remaining &= remaining - 1)
++			Chans[Common::LeastSignificantSetBit(remaining)].Step(mixl, mixr);
+ 	}
+ 
+ 	void SetAegState(EGState newstate)
+@@ -745,7 +730,7 @@ struct ChannelEx
+ 		if (AEG.state != EG_Release)
+ 			return;
+ 
+-		enable();
++		setEnabled(true);
+ 
+ 		// reset AEG
+ 		SetAegState(EG_Attack);
+@@ -761,7 +746,7 @@ struct ChannelEx
+ 		loop.looped = false;
+ 		adpcm.Reset(this);
+ 
+-		(this->*StepStreamInitial)();
++		StepStreamInitial(*this);
+ 		key_printf("[%d] KEY_ON %s @ %g Hz, loop %d - AEG AR %d DC1R %d DC2V %d DC2R %d RR %d - KRS %d OCT %d FNS %d - SA %x LSA %x LEA %x",
+ 				ChannelNumber, stream_names[ccd->PCMS], (44100.0 * update_rate) / 1024, ccd->LPCTL,
+ 				ccd->AR, ccd->D1R, ccd->DL << 5, ccd->D2R, ccd->RR,
+@@ -905,6 +890,7 @@ struct ChannelEx
+ 		}
+ 
+ 		VolMix.DSPAtt = total_level + SendLevel[ccd->IMXL];
++		VolMix.minAtt = std::min(attFull, VolMix.DSPAtt);
+ 	}
+ 
+ 	//Q,FLV0,FLV1,FLV2,FLV3,FLV4,FAR,FD1R,FD2R,FRR, LPOFF
+@@ -1029,10 +1015,10 @@ struct ChannelEx
+ 	}
+ };
+ 
+-void (ChannelEx::*ChannelEx::STREAM_STEP_LUT[5][2][2])();
+-void (ChannelEx::*ChannelEx::STREAM_INITAL_STEP_LUT[5])();
+-void (ChannelEx::*ChannelEx::AEG_STEP_LUT[4])();
+-void (ChannelEx::*ChannelEx::FEG_STEP_LUT[4])();
++ChannelEx::StepFunction ChannelEx::STREAM_STEP_LUT[5][2][2];
++ChannelEx::StepFunction ChannelEx::STREAM_INITAL_STEP_LUT[5];
++ChannelEx::StepFunction ChannelEx::AEG_STEP_LUT[4];
++ChannelEx::StepFunction ChannelEx::FEG_STEP_LUT[4];
+ void (ChannelEx::Lfo::*ChannelEx::Lfo::ALFOWS_CALC[4])();
+ void (ChannelEx::Lfo::*ChannelEx::Lfo::PLFOWS_CALC[4])();
+ 
+@@ -1384,45 +1370,45 @@ static u32 CalcAttackEgSteps(float t)
+ 
+ static void staticinitialise()
+ {
+-	ChannelEx::STREAM_STEP_LUT[PCM16][0][0] = &ChannelEx::StreamStep<PCM16, false, false>;
+-	ChannelEx::STREAM_STEP_LUT[PCM8][0][0] = &ChannelEx::StreamStep<PCM8, false, false>;
+-	ChannelEx::STREAM_STEP_LUT[ADPCM][0][0] = &ChannelEx::StreamStep<ADPCM, false, false>;
+-	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][0][0] = &ChannelEx::StreamStep<ADPCM_STREAM, false, false>;
+-	ChannelEx::STREAM_STEP_LUT[NOISE][0][0] = &ChannelEx::StreamStep<NOISE, false, false>;
+-
+-	ChannelEx::STREAM_STEP_LUT[PCM16][0][1] = &ChannelEx::StreamStep<PCM16, false, true>;
+-	ChannelEx::STREAM_STEP_LUT[PCM8][0][1] = &ChannelEx::StreamStep<PCM8, false, true>;
+-	ChannelEx::STREAM_STEP_LUT[ADPCM][0][1] = &ChannelEx::StreamStep<ADPCM, false, true>;
+-	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][0][1] = &ChannelEx::StreamStep<ADPCM_STREAM, false, true>;
+-	ChannelEx::STREAM_STEP_LUT[NOISE][0][1] = &ChannelEx::StreamStep<NOISE, false, true>;
+-
+-	ChannelEx::STREAM_STEP_LUT[PCM16][1][0] = &ChannelEx::StreamStep<PCM16, true, false>;
+-	ChannelEx::STREAM_STEP_LUT[PCM8][1][0] = &ChannelEx::StreamStep<PCM8, true, false>;
+-	ChannelEx::STREAM_STEP_LUT[ADPCM][1][0] = &ChannelEx::StreamStep<ADPCM, true, false>;
+-	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][1][0] = &ChannelEx::StreamStep<ADPCM_STREAM, true, false>;
+-	ChannelEx::STREAM_STEP_LUT[NOISE][1][0] = &ChannelEx::StreamStep<NOISE, true, false>;
+-
+-	ChannelEx::STREAM_STEP_LUT[PCM16][1][1] = &ChannelEx::StreamStep<PCM16, true, true>;
+-	ChannelEx::STREAM_STEP_LUT[PCM8][1][1] = &ChannelEx::StreamStep<PCM8, true, true>;
+-	ChannelEx::STREAM_STEP_LUT[ADPCM][1][1] = &ChannelEx::StreamStep<ADPCM, true, true>;
+-	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][1][1] = &ChannelEx::StreamStep<ADPCM_STREAM, true, true>;
+-	ChannelEx::STREAM_STEP_LUT[NOISE][1][1] = &ChannelEx::StreamStep<NOISE, true, true>;
+-
+-	ChannelEx::STREAM_INITAL_STEP_LUT[PCM16] = &ChannelEx::StepDecodeSampleInitial<PCM16>;
+-	ChannelEx::STREAM_INITAL_STEP_LUT[PCM8] = &ChannelEx::StepDecodeSampleInitial<PCM8>;
+-	ChannelEx::STREAM_INITAL_STEP_LUT[ADPCM] = &ChannelEx::StepDecodeSampleInitial<ADPCM>;
+-	ChannelEx::STREAM_INITAL_STEP_LUT[ADPCM_STREAM] = &ChannelEx::StepDecodeSampleInitial<ADPCM_STREAM>;
+-	ChannelEx::STREAM_INITAL_STEP_LUT[NOISE] = &ChannelEx::StepDecodeSampleInitial<NOISE>;
+-
+-	ChannelEx::AEG_STEP_LUT[EG_Attack] = &ChannelEx::AegStep<EG_Attack>;
+-	ChannelEx::AEG_STEP_LUT[EG_Decay1] = &ChannelEx::AegStep<EG_Decay1>;
+-	ChannelEx::AEG_STEP_LUT[EG_Decay2] = &ChannelEx::AegStep<EG_Decay2>;
+-	ChannelEx::AEG_STEP_LUT[EG_Release] = &ChannelEx::AegStep<EG_Release>;
+-
+-	ChannelEx::FEG_STEP_LUT[EG_Attack] = &ChannelEx::FegStep<EG_Attack>;
+-	ChannelEx::FEG_STEP_LUT[EG_Decay1] = &ChannelEx::FegStep<EG_Decay1>;
+-	ChannelEx::FEG_STEP_LUT[EG_Decay2] = &ChannelEx::FegStep<EG_Decay2>;
+-	ChannelEx::FEG_STEP_LUT[EG_Release] = &ChannelEx::FegStep<EG_Release>;
++	ChannelEx::STREAM_STEP_LUT[PCM16][0][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM16, false, false>>;
++	ChannelEx::STREAM_STEP_LUT[PCM8][0][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM8, false, false>>;
++	ChannelEx::STREAM_STEP_LUT[ADPCM][0][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM, false, false>>;
++	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][0][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM_STREAM, false, false>>;
++	ChannelEx::STREAM_STEP_LUT[NOISE][0][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<NOISE, false, false>>;
++
++	ChannelEx::STREAM_STEP_LUT[PCM16][0][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM16, false, true>>;
++	ChannelEx::STREAM_STEP_LUT[PCM8][0][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM8, false, true>>;
++	ChannelEx::STREAM_STEP_LUT[ADPCM][0][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM, false, true>>;
++	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][0][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM_STREAM, false, true>>;
++	ChannelEx::STREAM_STEP_LUT[NOISE][0][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<NOISE, false, true>>;
++
++	ChannelEx::STREAM_STEP_LUT[PCM16][1][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM16, true, false>>;
++	ChannelEx::STREAM_STEP_LUT[PCM8][1][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM8, true, false>>;
++	ChannelEx::STREAM_STEP_LUT[ADPCM][1][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM, true, false>>;
++	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][1][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM_STREAM, true, false>>;
++	ChannelEx::STREAM_STEP_LUT[NOISE][1][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<NOISE, true, false>>;
++
++	ChannelEx::STREAM_STEP_LUT[PCM16][1][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM16, true, true>>;
++	ChannelEx::STREAM_STEP_LUT[PCM8][1][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM8, true, true>>;
++	ChannelEx::STREAM_STEP_LUT[ADPCM][1][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM, true, true>>;
++	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][1][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM_STREAM, true, true>>;
++	ChannelEx::STREAM_STEP_LUT[NOISE][1][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<NOISE, true, true>>;
++
++	ChannelEx::STREAM_INITAL_STEP_LUT[PCM16] = &ChannelEx::runStep<&ChannelEx::StepDecodeSampleInitial<PCM16>>;
++	ChannelEx::STREAM_INITAL_STEP_LUT[PCM8] = &ChannelEx::runStep<&ChannelEx::StepDecodeSampleInitial<PCM8>>;
++	ChannelEx::STREAM_INITAL_STEP_LUT[ADPCM] = &ChannelEx::runStep<&ChannelEx::StepDecodeSampleInitial<ADPCM>>;
++	ChannelEx::STREAM_INITAL_STEP_LUT[ADPCM_STREAM] = &ChannelEx::runStep<&ChannelEx::StepDecodeSampleInitial<ADPCM_STREAM>>;
++	ChannelEx::STREAM_INITAL_STEP_LUT[NOISE] = &ChannelEx::runStep<&ChannelEx::StepDecodeSampleInitial<NOISE>>;
++
++	ChannelEx::AEG_STEP_LUT[EG_Attack] = &ChannelEx::runStep<&ChannelEx::AegStep<EG_Attack>>;
++	ChannelEx::AEG_STEP_LUT[EG_Decay1] = &ChannelEx::runStep<&ChannelEx::AegStep<EG_Decay1>>;
++	ChannelEx::AEG_STEP_LUT[EG_Decay2] = &ChannelEx::runStep<&ChannelEx::AegStep<EG_Decay2>>;
++	ChannelEx::AEG_STEP_LUT[EG_Release] = &ChannelEx::runStep<&ChannelEx::AegStep<EG_Release>>;
++
++	ChannelEx::FEG_STEP_LUT[EG_Attack] = &ChannelEx::runStep<&ChannelEx::FegStep<EG_Attack>>;
++	ChannelEx::FEG_STEP_LUT[EG_Decay1] = &ChannelEx::runStep<&ChannelEx::FegStep<EG_Decay1>>;
++	ChannelEx::FEG_STEP_LUT[EG_Decay2] = &ChannelEx::runStep<&ChannelEx::FegStep<EG_Decay2>>;
++	ChannelEx::FEG_STEP_LUT[EG_Release] = &ChannelEx::runStep<&ChannelEx::FegStep<EG_Release>>;
+ 
+ 	ChannelEx::Lfo::ALFOWS_CALC[(int)LFOType::Sawtooth] = &ChannelEx::Lfo::CalcAlfo<LFOType::Sawtooth>;
+ 	ChannelEx::Lfo::ALFOWS_CALC[(int)LFOType::Square] = &ChannelEx::Lfo::CalcAlfo<LFOType::Square>;
+@@ -1549,7 +1535,11 @@ constexpr int CDDA_SIZE = 2352 / 2;
+ static s16 cdda_sector[CDDA_SIZE];
+ static u32 cdda_index = CDDA_SIZE;
+ 
++#ifdef FLYCAST_A35_AICA_BATCHED
++void AICA_Sample(bool readCdAudio)
++#else
+ void AICA_Sample()
++#endif
+ {
+ 	SampleType mixl,mixr;
+ 	mixl = 0;
+@@ -1564,6 +1554,11 @@ void AICA_Sample()
+ 	if (cdda_index >= CDDA_SIZE)
+ 	{
+ 		cdda_index = 0;
++#ifdef FLYCAST_A35_AICA_BATCHED
++		if (!readCdAudio)
++			std::fill(std::begin(cdda_sector), std::end(cdda_sector), 0);
++		else
++#endif
+ 		libCore_CDDA_Sector(cdda_sector);
+ 	}
+ 	s32 EXTS0L = cdda_sector[cdda_index];
+@@ -1714,7 +1709,9 @@ void deserialize(Deserializer& deser)
+ 		deser >> channel.lfo.counter;
+ 		deser >> channel.lfo.state;
+ 		channel.UpdateLFO(true);
+-		deser >> channel.enabled;
++		bool enabled;
++		deser >> enabled;
++		channel.setEnabled(enabled);
+ 		channel.quiet = false;
+ 	}
+ 	beep.deserialize(deser);
+diff --git a/core/hw/aica/sgc_if.h b/core/hw/aica/sgc_if.h
+index 4414144..8f20192 100644
+--- a/core/hw/aica/sgc_if.h
++++ b/core/hw/aica/sgc_if.h
+@@ -4,7 +4,11 @@
+ namespace aica::sgc
+ {
+ 
++#ifdef FLYCAST_A35_AICA_BATCHED
++void AICA_Sample(bool readCdAudio);
++#else
+ void AICA_Sample();
++#endif
+ 
+ void WriteChannelReg(u32 channel, u32 reg, int size);
+ 
+diff --git a/core/hw/holly/sb_mem.cpp b/core/hw/holly/sb_mem.cpp
+index d2ff61f..9c51ed3 100644
+--- a/core/hw/holly/sb_mem.cpp
++++ b/core/hw/holly/sb_mem.cpp
+@@ -113,7 +113,12 @@ T DYNACALL ReadMem_area0(u32 paddr)
+ 		}
+ 		// AICA sound registers
+ 		if (addr >= 0x00700000 && addr <= 0x00707FFF)
++		{
++#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
++			aica::syncPoint(aica::SyncPoint::RegisterRead);
++#endif
+ 			return aica::readAicaReg<T>(addr);
++		}
+ 		// AICA RTC registers
+ 		if (addr >= 0x00710000 && addr <= 0x0071000B)
+ 			return aica::readRtcReg<T>(addr);
+@@ -124,6 +129,9 @@ T DYNACALL ReadMem_area0(u32 paddr)
+ 	case 6:
+ 	case 7:
+ 		// AICA ram
++#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
++		aica::syncPoint(aica::SyncPoint::RamRead);
++#endif
+ 		return ReadMemArr<T>(&aica::aica_ram[0], addr & ARAM_MASK);
+ 
+ 	default:
+@@ -227,6 +235,13 @@ void DYNACALL WriteMem_area0(u32 paddr, T data)
+ 		// AICA sound registers
+ 		if (addr >= 0x00700000 && addr <= 0x00707FFF)
+ 		{
++#ifdef FLYCAST_A35_AICA_DEFERRED
++			if (aica::deferWrite(addr, data, sz, aica::SyncPoint::RegisterWrite))
++				return;
++#endif
++#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
++			aica::syncPoint(aica::SyncPoint::RegisterWrite);
++#endif
+ 			aica::writeAicaReg(addr, data);
+ 			return;
+ 		}
+@@ -242,6 +257,13 @@ void DYNACALL WriteMem_area0(u32 paddr, T data)
+ 	case 6:
+ 	case 7:
+ 		// AICA ram
++#ifdef FLYCAST_A35_AICA_DEFERRED
++		if (aica::deferWrite(addr, data, sz, aica::SyncPoint::RamWrite))
++			return;
++#endif
++#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
++		aica::syncPoint(aica::SyncPoint::RamWrite);
++#endif
+ 		WriteMemArr(&aica::aica_ram[0], addr & ARAM_MASK, data);
+ 		return;
+ 
+diff --git a/core/hw/mem/addrspace.cpp b/core/hw/mem/addrspace.cpp
+index c08cb8e..82c1ffa 100644
+--- a/core/hw/mem/addrspace.cpp
++++ b/core/hw/mem/addrspace.cpp
+@@ -427,7 +427,11 @@ void initMappings()
+ 		// Map the different parts of the memory file into the new memory range we got.
+ 		const virtmem::Mapping mem_mappings[] = {
+ 			{0x00000000, 0x00800000,                               0,         0, false},  // Area 0 -> unused
++#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
++			{0x00800000, 0x01000000,                               0,         0, false},  // Route SH4 AICA reads through the access boundary
++#else
+ 			{0x00800000, 0x01000000,           MAP_ARAM_START_OFFSET, ARAM_SIZE, false},  // Aica
++#endif
+ 			{0x01000000, 0x04000000,                               0,         0, false},  // More unused
+ 			{0x04000000, 0x05000000,           MAP_VRAM_START_OFFSET, VRAM_SIZE,  true},  // Area 1 (vram, 16MB, wrapped on DC as 2x8MB)
+ 			{0x05000000, 0x06000000,                               0,         0, false},  // 32 bit path (unused)
+diff --git a/core/hw/pvr/pvr_mem.cpp b/core/hw/pvr/pvr_mem.cpp
+index 4b809d6..9770057 100644
+--- a/core/hw/pvr/pvr_mem.cpp
++++ b/core/hw/pvr/pvr_mem.cpp
+@@ -249,16 +249,20 @@ void DYNACALL TAWrite(u32 address, const SQBuffer *data, u32 count)
+ 		YUV_data(data, count);
+ }
+ 
++#ifdef FLYCAST_A35_FIGHT_JIT
++[[gnu::cold]] void TAWriteSQNonPolygon(u32 address, const SQBuffer *sq)
++{
++	const u32 address_w = address & 0x01FFFFE0;
++#else
+ void DYNACALL TAWriteSQ(u32 address, const SQBuffer *sqb)
+ {
+ 	u32 address_w = address & 0x01FFFFE0;
+ 	const SQBuffer *sq = &sqb[(address >> 5) & 1];
+ 
+ 	if (likely(address_w < 0x800000)) //TA poly
+-	{
+-		ta_vtx_data32(sq);
+-	}
+-	else if (likely(address_w < 0x1000000)) //Yuv Converter
++		return ta_vtx_data32(sq);
++#endif
++	if (likely(address_w < 0x1000000)) //Yuv Converter
+ 	{
+ 		YUV_data(sq, 1);
+ 	}
+diff --git a/core/hw/pvr/pvr_mem.h b/core/hw/pvr/pvr_mem.h
+index 2e2b147..39170e9 100644
+--- a/core/hw/pvr/pvr_mem.h
++++ b/core/hw/pvr/pvr_mem.h
+@@ -12,6 +12,9 @@ void pvr_WriteReg(u32 paddr, u32 data);
+ 
+ void DYNACALL TAWrite(u32 address, const SQBuffer *data, u32 count);
+ void DYNACALL TAWriteSQ(u32 address, const SQBuffer *sqb);
++#ifdef FLYCAST_A35_FIGHT_JIT
++void TAWriteSQNonPolygon(u32 address, const SQBuffer *sq);
++#endif
+ 
+ void YUV_init();
+ void YUV_serialize(Serializer& ser);
+diff --git a/core/hw/pvr/spg.cpp b/core/hw/pvr/spg.cpp
+index f2f0cca..351358c 100755
+--- a/core/hw/pvr/spg.cpp
++++ b/core/hw/pvr/spg.cpp
+@@ -9,6 +9,20 @@
+ #include "stdclass.h"
+ #include <array>
+ 
++#ifdef FLYCAST_A35
++#include "cfg/option.h"
++#ifdef FLYCAST_A35_JIT_MAP
++#include "hw/sh4/dyna/blockmanager.h"
++#endif
++#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
++#include "hw/aica/aica_if.h"
++#endif
++#ifdef USE_OBOE
++#include "audio/audiostream.h"
++#endif
++#include <android/log.h>
++#endif
++
+ #ifdef TEST_AUTOMATION
+ #include "input/gamepad_device.h"
+ #endif
+@@ -162,9 +176,43 @@ static int spg_line_sched(int tag, int cycles, int jitter, void *arg)
+ 			else
+ 				SPG_STATUS.fieldnum = 0;
+ 
++#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
++			aica::syncPoint(aica::SyncPoint::Vblank);
++#endif
+ 			rend_vblank();
+ 
+ 			u64 now = getTimeMs();
++#ifdef FLYCAST_A35
++			if (config::ShowFPS)
++			{
++				static u64 vblanks;
++				static u64 lastLog;
++				++vblanks;
++				if (now - lastLog >= 1000)
++				{
++					__android_log_print(ANDROID_LOG_INFO, "FlycastBench",
++							"vblanks=%llu ms=%llu", (unsigned long long)vblanks, (unsigned long long)now);
++#ifdef USE_OBOE
++					logOboeBenchmarkAudio();
++#endif
++#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
++					aica::logSyncPoints();
++#endif
++#ifdef FLYCAST_A35_JIT_MAP
++					const std::string request = get_writable_data_path("jit-map-request");
++					if (std::remove(request.c_str()) == 0)
++					{
++						const std::string path = get_writable_data_path("jit-blocks.txt");
++						const std::string partial = path + ".part";
++						bm_WriteBlockMap(partial);
++						if (std::rename(partial.c_str(), path.c_str()) == 0)
++							__android_log_print(ANDROID_LOG_INFO, "FlycastBench", "Wrote SH4 code map to %s", path.c_str());
++					}
++#endif
++					lastLog = now;
++				}
++			}
++#endif
+ 			cpu_time_idx = (cpu_time_idx + 1) % cpu_cycles.size();
+ 			if (cpu_cycles[cpu_time_idx] != 0)
+ 			{
+diff --git a/core/hw/pvr/ta.cpp b/core/hw/pvr/ta.cpp
+index 4207b04..4166dad 100644
+--- a/core/hw/pvr/ta.cpp
++++ b/core/hw/pvr/ta.cpp
+@@ -205,6 +205,9 @@ static const HollyInterruptID ListEndInterrupt[5]=
+ };
+ 
+ 
++#ifdef FLYCAST_A35
++[[gnu::cold, gnu::noinline]]
++#endif
+ static void DYNACALL ta_handle_cmd(u32 trans)
+ {
+ 	Ta_Dma* dat=(Ta_Dma*)(ta_tad.thd_data-32);
+@@ -524,32 +527,41 @@ void ta_vtx_SoftReset()
+ 	ta_cur_state = TAS_NS;
+ }
+ 
+-static void DYNACALL ta_thd_data32_i(const simd256_t *data)
++#ifdef FLYCAST_A35
++[[gnu::cold, gnu::noinline]]
++#endif
++static void ta_packet_error(bool noContext)
+ {
+-	if (ta_ctx == NULL)
+-	{
++	if (noContext)
+ 		INFO_LOG(PVR, "Warning: data sent to TA prior to ListInit. Ignored");
+-		return;
+-	}
+-	if (ta_tad.End() - ta_tad.thd_root >= (ptrdiff_t)TA_DATA_SIZE)
++	else
+ 	{
+ 		INFO_LOG(PVR, "Warning: TA data buffer overflow");
+ 		asic_RaiseInterrupt(holly_MATR_NOMEM);
+-		return;
+ 	}
++}
+ 
+-	simd256_t* dst = (simd256_t*)ta_tad.thd_data;
++static void DYNACALL ta_thd_data32_i(const simd256_t *data)
++{
++	if (unlikely(ta_ctx == nullptr))
++		return ta_packet_error(true);
++	if (unlikely(ta_tad.End() - ta_tad.thd_root >= (ptrdiff_t)TA_DATA_SIZE))
++		return ta_packet_error(false);
+ 
+ 	// First byte is PCW
+ 	PCW pcw = *(const PCW*)data;
+-	
+-	// Copy the TA data
+-	*dst = *data;
+-
+-	ta_tad.thd_data += 32;
++	u8 *const dst = ta_tad.thd_data;
++	std::memcpy(dst, data, sizeof(*data));
++	ta_tad.thd_data = dst + sizeof(*data);
+ 
+ 	//process TA state
+-	u32 state_in = (ta_cur_state << 8) | (pcw.ParaType << 5) | ((pcw.obj_ctrl >> 2) & 31);
++	const u32 current = ta_cur_state;
++#ifdef FLYCAST_A35
++	// A 32-byte vertex in an open 32-byte list leaves the FSM unchanged.
++	if (current == TAS_PLV32 && pcw.ParaType == ParamType_Vertex_Parameter)
++		return;
++#endif
++	u32 state_in = (current << 8) | (pcw.ParaType << 5) | ((pcw.obj_ctrl >> 2) & 31);
+ 
+ 	u32 trans = ta_fsm[state_in];
+ 	ta_cur_state = (ta_state)trans;
+@@ -571,6 +583,16 @@ void DYNACALL ta_vtx_data32(const SQBuffer *data)
+ 	ta_thd_data32_i((const simd256_t *)data);
+ }
+ 
++#ifdef FLYCAST_A35_FIGHT_JIT
++void DYNACALL TAWriteSQ(u32 address, const SQBuffer *buffers)
++{
++	const SQBuffer *packet = &buffers[(address >> 5) & 1];
++	if (unlikely((address & 0x01800000) != 0))
++		return TAWriteSQNonPolygon(address, packet);
++	ta_thd_data32_i(reinterpret_cast<const simd256_t *>(packet));
++}
++#endif
++
+ void ta_vtx_data(const SQBuffer *data, u32 size)
+ {
+ 	while (size >= 4)
+diff --git a/core/hw/sh4/dyna/blockmanager.cpp b/core/hw/sh4/dyna/blockmanager.cpp
+index 87809f1..64915b1 100644
+--- a/core/hw/sh4/dyna/blockmanager.cpp
++++ b/core/hw/sh4/dyna/blockmanager.cpp
+@@ -414,10 +414,22 @@ void bm_WriteBlockMap(const std::string& file)
+ 		INFO_LOG(DYNAREC, "Writing block map !");
+ 		for (const auto& [_, block] : blkmap)
+ 		{
++#if defined(FLYCAST_A35_JIT_MAP) && HOST_CPU == CPU_ARM64
++			fprintf(f, "block: %d:%08X:%p:%d:%d:%d:%u\n", block->BlockType, block->vaddr,
++					CC_RW2RX(block->code), block->host_code_size, block->guest_cycles,
++					block->guest_opcodes, block->relink_offset);
++			for (const auto& op : block->oplist)
++				fprintf(f, "\top: %u:%u:%s\n", op.host_offs, op.guest_offs, op.dissasm().c_str());
++#else
+ 			fprintf(f, "block: %d:%08X:%p:%d:%d:%d\n", block->BlockType, block->addr, block->code, block->host_code_size, block->guest_cycles, block->guest_opcodes);
+ 			for(size_t j = 0; j < block->oplist.size(); j++)
+ 				fprintf(f,"\top: %zd:%d:%s\n", j, block->oplist[j].guest_offs, block->oplist[j].dissasm().c_str());
++#endif
+ 		}
++#if defined(FLYCAST_A35_JIT_MAP) && HOST_CPU == CPU_ARM64
++		extern void dumpArm64FastmemFaults(FILE *file);
++		dumpArm64FastmemFaults(f);
++#endif
+ 		fclose(f);
+ 		INFO_LOG(DYNAREC, "Finished writing block map");
+ 	}
+diff --git a/core/hw/sh4/sh4_sched.cpp b/core/hw/sh4/sh4_sched.cpp
+index 8842810..f1f0cfa 100755
+--- a/core/hw/sh4/sh4_sched.cpp
++++ b/core/hw/sh4/sh4_sched.cpp
+@@ -117,12 +117,12 @@ u64 sh4_sched_now64()
+ 	return sh4_sched_ffb - Sh4cntx.sh4_sched_next;
+ }
+ 
+-void sh4_sched_request(int id, int cycles)
++static void set_deadline(sched_list& sched, int cycles)
+ {
+ 	verify(cycles == -1 || (cycles >= 0 && cycles <= SH4_MAIN_CLOCK));
+ 
+-	sched_list& sched = sch_list[id];
+-	sched.start = sh4_sched_now();
++	const u32 now = sh4_sched_now();
++	sched.start = now;
+ 
+ 	if (cycles == -1)
+ 	{
+@@ -130,11 +130,16 @@ void sh4_sched_request(int id, int cycles)
+ 	}
+ 	else
+ 	{
+-		sched.end = sched.start + cycles;
++		sched.end = now + cycles;
+ 		if (sched.end == -1)
+ 			sched.end++;
+ 	}
+ 
++}
++
++void sh4_sched_request(int id, int cycles)
++{
++	set_deadline(sch_list[id], cycles);
+ 	sh4_sched_ffts();
+ }
+ 
+@@ -166,7 +171,8 @@ static void handle_cb(sched_list& sched)
+ 	int re_sch = sched.cb(sched.tag, remain, jitter, sched.arg);
+ 
+ 	if (re_sch > 0)
+-		sh4_sched_request(&sched - &sch_list[0], std::max(0, re_sch - jitter));
++		// The tick scans all deadlines once after dispatching due callbacks.
++		set_deadline(sched, std::max(0, re_sch - jitter));
+ }
+ 
+ void sh4_sched_tick(int cycles)
+diff --git a/core/rec-ARM64/arm64_regalloc.h b/core/rec-ARM64/arm64_regalloc.h
+index 4b74fbb..7757764 100644
+--- a/core/rec-ARM64/arm64_regalloc.h
++++ b/core/rec-ARM64/arm64_regalloc.h
+@@ -35,6 +35,15 @@ enum eFReg {
+ static eReg alloc_regs[] = { W19, W20, W21, W22, W23, W24, W25, W26, (eReg)-1 };
+ static eFReg alloc_fregs[] = { S8, S9, S10, S11, S12, S13, S14, S15, (eFReg)-1 };
+ 
++static inline bool usesCycleRegister()
++{
++#ifdef FLYCAST_A35_REGISTER_CYCLES
++	return !mmu_enabled();
++#else
++	return false;
++#endif
++}
++
+ class Arm64Assembler;
+ 
+ struct Arm64RegAlloc : RegAlloc<eReg, eFReg, ALLOC_F64>
+@@ -43,6 +52,11 @@ struct Arm64RegAlloc : RegAlloc<eReg, eFReg, ALLOC_F64>
+ 
+ 	void DoAlloc(RuntimeBlockInfo* block)
+ 	{
++#ifdef FLYCAST_A35_REGISTER_CYCLES
++		static const eReg regsWithCycleRegister[] = { W19, W20, W21, W22, W23, W24, W25, (eReg)-1 };
++		if (usesCycleRegister())
++			return RegAlloc::DoAlloc(block, regsWithCycleRegister, alloc_fregs);
++#endif
+ 		RegAlloc::DoAlloc(block, alloc_regs, alloc_fregs);
+ 	}
+ 
+diff --git a/core/rec-ARM64/rec_arm64.cpp b/core/rec-ARM64/rec_arm64.cpp
+index 426ddb4..70136b3 100644
+--- a/core/rec-ARM64/rec_arm64.cpp
++++ b/core/rec-ARM64/rec_arm64.cpp
+@@ -75,6 +75,29 @@ static DynaCode *linkBlockNextStub;
+ static DynaCode *writeStoreQueue32;
+ static DynaCode *writeStoreQueue64;
+ 
++#ifdef FLYCAST_A35
++static DynaCode *fastBlockDispatch;
++static DynaCode *slowReads[4];
++static DynaCode *slowWrites[4];
++#endif
++
++#ifdef FLYCAST_A35_FIGHT_JIT
++static DynaCode *slowReadToGpr[3][7];
++static DynaCode *slowReadToFpr[8];
++#endif
++
++#ifdef FLYCAST_A35_JIT_MAP
++static u32 fastmemFaults[2][32];
++
++void dumpArm64FastmemFaults(FILE *file)
++{
++	for (unsigned area = 0; area < 32; ++area)
++		if (fastmemFaults[0][area] != 0 || fastmemFaults[1][area] != 0)
++			fprintf(file, "fastmem: %08X:%u:%u\n", area << 24,
++					fastmemFaults[0][area], fastmemFaults[1][area]);
++}
++#endif
++
+ static void jitWriteProtect(Sh4CodeBuffer &codeBuffer, bool enable)
+ {
+ #ifdef TARGET_IPHONE
+@@ -265,21 +288,28 @@ public:
+ 		regalloc.DoAlloc(block);
+ 
+ 		// scheduler
+-		Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+-		Cmp(w1, 0);
++		const Register& cycles = usesCycleRegister() ? w26 : w1;
++		if (!usesCycleRegister())
++			LoadCycleCounter(w1);
+ 		Label cycles_remaining;
+-		B(&cycles_remaining, pl);
++		Tbz(cycles, 31, &cycles_remaining);
+ 		Mov(w0, block->vaddr);
++		if (usesCycleRegister())
++			Mov(w1, cycles);
+ 		GenCall(arm64_intc_sched);
+-		Mov(w1, w0);
++		Mov(cycles, w0);
+ 		Bind(&cycles_remaining);
+ 
+-		Sub(w1, w1, block->guest_cycles);
+-		Str(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
++		Sub(cycles, cycles, block->guest_cycles);
++		if (!usesCycleRegister())
++			StoreCycleCounter(w1);
+ 
+ 		for (size_t i = 0; i < block->oplist.size(); i++)
+ 		{
+ 			shil_opcode& op  = block->oplist[i];
++#ifdef FLYCAST_A35_JIT_MAP
++			op.host_offs = GetBuffer()->GetCursorOffset();
++#endif
+ 			regalloc.OpBegin(&op, i);
+ 
+ 			switch (op.op)
+@@ -423,6 +453,14 @@ public:
+ 				binaryOp_RRO(&op, &MacroAssembler::Eor, NULL);
+ 				break;
+ 			case shop_add:
++#ifdef FLYCAST_A35
++				if (op.rs2.is_imm() && static_cast<s32>(op.rs2._imm) < 0)
++				{
++					Sub(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1),
++							-static_cast<s64>(static_cast<s32>(op.rs2._imm)));
++					break;
++				}
++#endif
+ 				binaryOp_RRO(&op, NULL, &MacroAssembler::Add);
+ 				break;
+ 			case shop_sub:
+@@ -800,7 +838,11 @@ public:
+ 					else
+ 					{
+ 						Ldr(x9, sh4_context_mem_operand(&sh4ctx.doSqWrite));
++						if (usesCycleRegister())
++							StoreCycleCounter(w26);
+ 						Blr(x9);
++						if (usesCycleRegister())
++							LoadCycleCounter(w26);
+ 					}
+ 					Bind(&not_sqw);
+ 				}
+@@ -893,11 +935,23 @@ public:
+ 				break;
+ 
+ 			case shop_fsca:
++#ifdef FLYCAST_A35
++				if (op.rs1.is_reg())
++				{
++					Ldr(x1, reinterpret_cast<uintptr_t>(sin_table));
++					Add(x1, x1, Operand(regalloc.MapRegister(op.rs1), UXTH, 3));
++				}
++				else
++				{
++					Ldr(x1, reinterpret_cast<uintptr_t>(&sin_table[static_cast<u16>(op.rs1.imm_value())]));
++				}
++#else
+ 				Mov(x1, reinterpret_cast<uintptr_t>(&sin_table));
+ 				if (op.rs1.is_reg())
+ 					Add(x1, x1, Operand(regalloc.MapRegister(op.rs1), UXTH, 3));
+ 				else
+ 					Add(x1, x1, Operand(op.rs1.imm_value() << 3));
++#endif
+ 				if (regalloc.IsAllocf(op.rd))
+ 				{
+ 					Ldp(regalloc.MapVRegister(op.rd, 0), regalloc.MapVRegister(op.rd, 1), MemOperand(x1));
+@@ -909,38 +963,64 @@ public:
+ 				}
+ 				break;
+ 
+-			/* fall back to the canonical implementations for better precision
++#if defined(FLYCAST_A35) && !defined(STRICT_MODE)
++			// Match the canonical operations' double precision and addition order.
++			// The allocator flushes vector operands to the guest context.
+ 			case shop_fipr:
+-				Add(x9, x28, op.rs1.reg_offset());
+-				Ld1(v0.V4S(), MemOperand(x9));
+-				if (op.rs1._reg != op.rs2._reg)
++			{
++				Ldr(q0, sh4_context_mem_operand(op.rs1._reg));
++				Fcvtl(v2.V2D(), v0.V2S());
++				Fcvtl2(v4.V2D(), v0.V4S());
++				if (op.rs1._reg == op.rs2._reg)
+ 				{
+-					Add(x9, x28, op.rs2.reg_offset());
+-					Ld1(v1.V4S(), MemOperand(x9));
+-					Fmul(v0.V4S(), v0.V4S(), v1.V4S());
++					Fmul(v2.V2D(), v2.V2D(), v2.V2D());
++					Fmul(v4.V2D(), v4.V2D(), v4.V2D());
+ 				}
+ 				else
+-					Fmul(v0.V4S(), v0.V4S(), v0.V4S());
+-				Faddp(v1.V4S(), v0.V4S(), v0.V4S());
+-				Faddp(regalloc.MapVRegister(op.rd), v1.V2S());
++				{
++					Ldr(q1, sh4_context_mem_operand(op.rs2._reg));
++					Fcvtl(v3.V2D(), v1.V2S());
++					Fcvtl2(v5.V2D(), v1.V4S());
++					Fmul(v2.V2D(), v2.V2D(), v3.V2D());
++					Fmul(v4.V2D(), v4.V2D(), v5.V2D());
++				}
++				Dup(d3, v2.V2D(), 1);
++				Dup(d5, v4.V2D(), 1);
++				Fadd(d2, d2, d3);
++				Fadd(d2, d2, d4);
++				Fadd(d2, d2, d5);
++				Fcvt(regalloc.MapVRegister(op.rd), d2);
+ 				break;
++			}
+ 
+ 			case shop_ftrv:
+-				Add(x9, x28, op.rs1.reg_offset());
+-				Ld1(v0.V4S(), MemOperand(x9));
++				Ldr(q0, sh4_context_mem_operand(op.rs1._reg));
+ 				Add(x9, x28, op.rs2.reg_offset());
+-				Ld1(v1.V4S(), MemOperand(x9, 16, PostIndex));
+-				Ld1(v2.V4S(), MemOperand(x9, 16, PostIndex));
+-				Ld1(v3.V4S(), MemOperand(x9, 16, PostIndex));
+-				Ld1(v4.V4S(), MemOperand(x9, 16, PostIndex));
+-				Fmul(v5.V4S(), v1.V4S(), s0, 0);
+-				Fmla(v5.V4S(), v2.V4S(), s0, 1);
+-				Fmla(v5.V4S(), v3.V4S(), s0, 2);
+-				Fmla(v5.V4S(), v4.V4S(), s0, 3);
+-				Add(x9, x28, op.rd.reg_offset());
+-				St1(v5.V4S(), MemOperand(x9));
+-				break;
+-			*/
++				Ldp(q1, q2, MemOperand(x9));
++				Ldp(q3, q4, MemOperand(x9, 32));
++				Fcvtl(v5.V2D(), v0.V2S());
++				Fcvtl2(v6.V2D(), v0.V4S());
++				Fcvtl(v7.V2D(), v1.V2S());
++				Fcvtl2(v16.V2D(), v1.V4S());
++				Fmul(v7.V2D(), v7.V2D(), d5, 0);
++				Fmul(v16.V2D(), v16.V2D(), d5, 0);
++				Fcvtl(v17.V2D(), v2.V2S());
++				Fcvtl2(v18.V2D(), v2.V4S());
++				Fmla(v7.V2D(), v17.V2D(), d5, 1);
++				Fmla(v16.V2D(), v18.V2D(), d5, 1);
++				Fcvtl(v17.V2D(), v3.V2S());
++				Fcvtl2(v18.V2D(), v3.V4S());
++				Fmla(v7.V2D(), v17.V2D(), d6, 0);
++				Fmla(v16.V2D(), v18.V2D(), d6, 0);
++				Fcvtl(v17.V2D(), v4.V2S());
++				Fcvtl2(v18.V2D(), v4.V4S());
++				Fmla(v7.V2D(), v17.V2D(), d6, 1);
++				Fmla(v16.V2D(), v18.V2D(), d6, 1);
++				Fcvtn(v0.V2S(), v7.V2D());
++				Fcvtn2(v0.V4S(), v16.V2D());
++				Str(q0, sh4_context_mem_operand(op.rd._reg));
++				break;
++#endif
+ 
+ 			case shop_frswap:
+ 				Add(x9, x28, op.rs1.reg_offset());
+@@ -1098,6 +1178,14 @@ public:
+ 	void GenReadMemorySlow(u32 size)
+ 	{
+ 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
++#ifdef FLYCAST_A35_REGISTER_CYCLES
++		if (usesCycleRegister())
++		{
++			GenCall(slowReads[31 - __builtin_clz(size)]);
++			EnsureCodeSize(start_instruction, read_memory_rewrite_size);
++			return;
++		}
++#endif
+ 
+ 		switch (size)
+ 		{
+@@ -1127,6 +1215,14 @@ public:
+ 	void GenWriteMemorySlow(u32 size)
+ 	{
+ 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
++#ifdef FLYCAST_A35_REGISTER_CYCLES
++		if (usesCycleRegister())
++		{
++			GenCall(slowWrites[31 - __builtin_clz(size)]);
++			EnsureCodeSize(start_instruction, write_memory_rewrite_size);
++			return;
++		}
++#endif
+ 
+ 		switch (size)
+ 		{
+@@ -1155,6 +1251,34 @@ public:
+ 		EnsureCodeSize(start_instruction, write_memory_rewrite_size);
+ 	}
+ 
++#ifdef FLYCAST_A35
++	void RewriteCompactMemoryAccess(bool read, u32 size, bool storeQueue, unsigned addressRegister,
++			unsigned resultRegister, bool floatResult)
++	{
++		// The faulting instruction and its address mask give us two slots.
++		const u32 index = 31 - __builtin_clz(size);
++		auto *target = read ? slowReads[index] : slowWrites[index];
++#ifdef FLYCAST_A35_FIGHT_JIT
++		if (read && floatResult)
++			target = slowReadToFpr[resultRegister - 8];
++		else if (read && resultRegister != 0)
++			target = slowReadToGpr[index][resultRegister - 19];
++#endif
++		if (storeQueue)
++			target = size == 4 ? writeStoreQueue32 : writeStoreQueue64;
++		if (addressRegister == 0)
++		{
++			GenCall(target);
++			Nop();
++		}
++		else
++		{
++			Mov(w0, Register(addressRegister, 32));
++			GenCall(target);
++		}
++	}
++#endif
++
+ 	void Mov_2ops(const Register& rd, uint64_t imm)
+ 	{
+ 		int ops = MoveImmediateHelper(this, rd, imm);
+@@ -1209,16 +1333,48 @@ public:
+ 				// if (*jdyn == 0)
+ 				//   next_pc = branch_pc_value;
+ 
+-				if (block->has_jcond)
++			Label branch_not_taken;
++#ifdef FLYCAST_A35
++			// A delayed branch already saved T in w29 before its delay slot.
++			const Register& condition = block->has_jcond ? w29 : w11;
++			if (!block->has_jcond)
++				Ldr(condition, sh4_context_mem_operand(&sh4ctx.sr.T));
++#if defined(FLYCAST_A35_FIGHT_JIT) && !defined(NO_BLOCK_LINKING)
++			if (block->pBranchBlock != nullptr && block->pNextBlock != nullptr)
++			{
++				const ptrdiff_t from = GetBuffer()->GetCursorOffset();
++				const ptrdiff_t to = reinterpret_cast<const u8 *>(block->pBranchBlock->code)
++						- GetBuffer()->GetStartAddress<const u8 *>();
++				if (to - from >= -32768 && to - from < 32768)
++				{
++					auto *start = GetCursorAddress<Instruction *>();
++					Label target;
++					BindToOffset(&target, to);
++					if ((block->BlockType & 1) != 0)
++						Tbnz(condition, 0, &target);
++					else
++						Tbz(condition, 0, &target);
++					GenBranch((DynaCode *)block->pNextBlock->code);
++					// Keep the full patch site available if a successor is invalidated.
++					EnsureCodeSize(start, 9);
++					break;
++				}
++			}
++#endif
++			if ((block->BlockType & 1) != 0)
++				Tbz(condition, 0, &branch_not_taken);
++			else
++				Tbnz(condition, 0, &branch_not_taken);
++#else
++			if (block->has_jcond)
+ 					Ldr(w11, sh4_context_mem_operand(&sh4ctx.jdyn));
+ 				else
+ 					Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
+ 
+ 				Cmp(w11, block->BlockType & 1);
+ 
+-				Label branch_not_taken;
+-
+ 				B(ne, &branch_not_taken);
++#endif
+ #ifndef NO_BLOCK_LINKING
+ 				if (block->pBranchBlock != NULL)
+ 				{
+@@ -1285,6 +1441,9 @@ public:
+ 			// next_pc = *jdyn;
+ 
+ 			Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
++#ifdef FLYCAST_A35
++			GenBranch(!mmu_enabled() && sh4ctx.CpuRunning ? fastBlockDispatch : arm64_no_update);
++#else
+ 			if (!mmu_enabled() && sh4ctx.CpuRunning)
+ 			{
+ 				ptrdiff_t start = GetBuffer()->GetCursorOffset();
+@@ -1305,6 +1464,7 @@ public:
+ 				for (int i = 0 ; i < 5; i++)
+ 					Nop();
+ 			}
++#endif
+ 
+ 			break;
+ 
+@@ -1374,6 +1534,9 @@ public:
+ 
+ 	void GenMainloop()
+ 	{
++		const int callLinkOffset = 160;
++		const int extraFrameSize = usesCycleRegister() ? 16 : 0;
++		const int stackFrameSize = callLinkOffset + extraFrameSize;
+ 		Label no_update;
+ 		Label intc_sched;
+ 		Label end_mainloop;
+@@ -1407,37 +1570,37 @@ public:
+ 		unwinder.start(codeBuffer.getBase());
+ 
+ 		// Save registers
+-		Stp(x19, x20, MemOperand(sp, -160, PreIndex));
+-		unwinder.allocStack(0, 160);
+-		unwinder.saveReg(0, x19, 160);
+-		unwinder.saveReg(0, x20, 152);
++		Stp(x19, x20, MemOperand(sp, -stackFrameSize, PreIndex));
++		unwinder.allocStack(0, stackFrameSize);
++		unwinder.saveReg(0, x19, extraFrameSize + 160);
++		unwinder.saveReg(0, x20, extraFrameSize + 152);
+ 		Stp(x21, x22, MemOperand(sp, 16));
+-		unwinder.saveReg(0, x21, 144);
+-		unwinder.saveReg(0, x22, 136);
++		unwinder.saveReg(0, x21, extraFrameSize + 144);
++		unwinder.saveReg(0, x22, extraFrameSize + 136);
+ 		Stp(x23, x24, MemOperand(sp, 32));
+-		unwinder.saveReg(0, x23, 128);
+-		unwinder.saveReg(0, x24, 120);
++		unwinder.saveReg(0, x23, extraFrameSize + 128);
++		unwinder.saveReg(0, x24, extraFrameSize + 120);
+ 		Stp(x25, x26, MemOperand(sp, 48));
+-		unwinder.saveReg(0, x25, 112);
+-		unwinder.saveReg(0, x26, 104);
++		unwinder.saveReg(0, x25, extraFrameSize + 112);
++		unwinder.saveReg(0, x26, extraFrameSize + 104);
+ 		Stp(x27, x28, MemOperand(sp, 64));
+-		unwinder.saveReg(0, x27, 96);
+-		unwinder.saveReg(0, x28, 88);
++		unwinder.saveReg(0, x27, extraFrameSize + 96);
++		unwinder.saveReg(0, x28, extraFrameSize + 88);
+ 		Stp(d14, d15, MemOperand(sp, 80));
+-		unwinder.saveReg(0, d14, 80);
+-		unwinder.saveReg(0, d15, 72);
++		unwinder.saveReg(0, d14, extraFrameSize + 80);
++		unwinder.saveReg(0, d15, extraFrameSize + 72);
+ 		Stp(d8, d9, MemOperand(sp, 96));
+-		unwinder.saveReg(0, d8, 64);
+-		unwinder.saveReg(0, d9, 56);
++		unwinder.saveReg(0, d8, extraFrameSize + 64);
++		unwinder.saveReg(0, d9, extraFrameSize + 56);
+ 		Stp(d10, d11, MemOperand(sp, 112));
+-		unwinder.saveReg(0, d10, 48);
+-		unwinder.saveReg(0, d11, 40);
++		unwinder.saveReg(0, d10, extraFrameSize + 48);
++		unwinder.saveReg(0, d11, extraFrameSize + 40);
+ 		Stp(d12, d13, MemOperand(sp, 128));
+-		unwinder.saveReg(0, d12, 32);
+-		unwinder.saveReg(0, d13, 24);
++		unwinder.saveReg(0, d12, extraFrameSize + 32);
++		unwinder.saveReg(0, d13, extraFrameSize + 24);
+ 		Stp(x29, x30, MemOperand(sp, 144));
+-		unwinder.saveReg(0, x29, 16);
+-		unwinder.saveReg(0, x30, 8);
++		unwinder.saveReg(0, x29, extraFrameSize + 16);
++		unwinder.saveReg(0, x30, extraFrameSize + 8);
+ 
+ 		Sub(x0, x0, sizeof(Sh4Context));
+ 		Label reenterLabel;
+@@ -1459,6 +1622,11 @@ public:
+ 		{
+ 			// Use x28 as sh4 context pointer
+ 			Mov(x28, x0);
++#ifdef FLYCAST_A35
++			Add(x27, x28, sizeof(Sh4Context)); // base of the flat guest memory mapping
++#endif
++			if (usesCycleRegister())
++				LoadCycleCounter(w26);
+ 		}
+ 		Label do_interrupts;
+ 
+@@ -1472,9 +1640,16 @@ public:
+ 
+ 		Ldr(w0, MemOperand(x28, offsetof(Sh4Context, CpuRunning)));
+ 		Cbz(w0, &end_mainloop);
++#ifdef FLYCAST_A35
++		fastBlockDispatch = GetCursorAddress<DynaCode *>();
++#endif
+ 		if (!mmu_enabled())
+ 		{
++#ifdef FLYCAST_A35
++			Ldr(x2, reinterpret_cast<uintptr_t>(&sh4ctx) - offsetof(Sh4RCB, cntx));
++#else
+ 			Sub(x2, x28, offsetof(Sh4RCB, cntx));
++#endif
+ 			if (RAM_SIZE == 32_MB)
+ 				Ubfx(w1, w29, 1, 24);	// 24+1 bits: 32 MB
+ 			else if (RAM_SIZE == 16_MB)
+@@ -1491,6 +1666,8 @@ public:
+ 		Br(x0);
+ 
+ 		Bind(&end_mainloop);
++		if (usesCycleRegister())
++			StoreCycleCounter(w26);
+ 		if (mmu_enabled())
+ 			// Pop context
+ 			Add(sp, sp, 16);
+@@ -1504,7 +1681,7 @@ public:
+ 		Ldp(x25, x26, MemOperand(sp, 48));
+ 		Ldp(x23, x24, MemOperand(sp, 32));
+ 		Ldp(x21, x22, MemOperand(sp, 16));
+-		Ldp(x19, x20, MemOperand(sp, 160, PostIndex));
++		Ldp(x19, x20, MemOperand(sp, stackFrameSize, PostIndex));
+ 		Ret();
+ 
+ 		//
+@@ -1515,14 +1692,34 @@ public:
+ 		Str(w0, sh4_context_mem_operand(&sh4ctx.pc));
+ 		// Add timeslice to cycle counter
+ 		Add(w1, w1, SH4_TIMESLICE);
+-		Str(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
++		if (usesCycleRegister())
++			Mov(w26, w1);
++		else
++			StoreCycleCounter(w1);
+ 		Ldr(w0, sh4_context_mem_operand(&sh4ctx.CpuRunning));
+ 		Cbz(w0, &end_mainloop);
++#ifdef FLYCAST_A35
++		// Most slices have neither a due event nor a pending interrupt. In
++		// that case UpdateSystem_INTC only subtracts the slice from the timer.
++		Label updateInterrupts;
++		Ldr(w2, sh4_context_mem_operand(&sh4ctx.sh4_sched_next));
++		Subs(w2, w2, SH4_TIMESLICE);
++		B(mi, &updateInterrupts);
++		Ldr(w3, sh4_context_mem_operand(&sh4ctx.interrupt_pend));
++		Cbnz(w3, &updateInterrupts);
++		Str(w2, sh4_context_mem_operand(&sh4ctx.sh4_sched_next));
++		Mov(w0, w1);
++		Ret();
++		Bind(&updateInterrupts);
++#endif
+ 		Mov(x29, lr);				// Save link register in case we return
+ 		GenCallRuntime(UpdateSystem_INTC);
+ 		Cbnz(w0, &do_interrupts);
+ 		Mov(lr, x29);
+-		Ldr(w0, sh4_context_mem_operand(&sh4ctx.cycle_counter));
++		if (usesCycleRegister())
++			Mov(w0, w26);
++		else
++			LoadCycleCounter(w0);
+ 		Ret();
+ 
+ 		Bind(&do_interrupts);
+@@ -1599,11 +1796,16 @@ public:
+ 		Br(x0);
+ 
+ 		// Store Queue write handlers
++		Label writeMemory32;
++		Label writeMemory64;
+ 		Label writeStoreQueue32Label;
+ 		Bind(&writeStoreQueue32Label);
+ 		Lsr(x7, x0, 26);
+ 		Cmp(x7, 0x38);
+-		GenBranchRuntime(addrspace::write32, Condition::ne);
++		if (usesCycleRegister())
++			B(ne, &writeMemory32);
++		else
++			GenBranchRuntime(addrspace::write32, Condition::ne);
+ 		And(x0, x0, 0x3f);
+ 		Str(w1, MemOperand(x28, x0));
+ 		Ret();
+@@ -1612,11 +1814,63 @@ public:
+ 		Bind(&writeStoreQueue64Label);
+ 		Lsr(x7, x0, 26);
+ 		Cmp(x7, 0x38);
+-		GenBranchRuntime(addrspace::write64, Condition::ne);
++		if (usesCycleRegister())
++			B(ne, &writeMemory64);
++		else
++			GenBranchRuntime(addrspace::write64, Condition::ne);
+ 		And(x0, x0, 0x3f);
+ 		Str(x1, MemOperand(x28, x0));
+ 		Ret();
+ 
++#ifdef FLYCAST_A35
++		const auto memoryStub = [this, callLinkOffset](auto handler, u32 narrowTo = 0,
++			const Register& gpr = vixl::aarch64::NoReg, const VRegister& fpr = NoVReg)
++		{
++			auto *stub = GetCursorAddress<DynaCode *>();
++			if (narrowTo == 8)
++				Uxtb(w1, w1);
++			else if (narrowTo == 16)
++				Uxth(w1, w1);
++			if (usesCycleRegister())
++			{
++				Str(lr, MemOperand(sp, callLinkOffset));
++				GenCallRuntime(handler);
++				if (gpr.IsValid())
++					Mov(gpr, w0);
++				if (fpr.IsValid())
++					Fmov(fpr, w0);
++				Ldr(lr, MemOperand(sp, callLinkOffset));
++				Ret();
++			}
++			else
++				GenBranchRuntime(handler);
++			return stub;
++		};
++		slowReads[0] = memoryStub(addrspace::read8SX32);
++		slowReads[1] = memoryStub(addrspace::read16SX32);
++		slowReads[2] = memoryStub(addrspace::read32);
++		slowReads[3] = memoryStub(addrspace::read64);
++		slowWrites[0] = memoryStub(addrspace::write8, 8);
++		slowWrites[1] = memoryStub(addrspace::write16, 16);
++		Bind(&writeMemory32);
++		slowWrites[2] = memoryStub(addrspace::write32);
++		Bind(&writeMemory64);
++		slowWrites[3] = memoryStub(addrspace::write64);
++#ifdef FLYCAST_A35_FIGHT_JIT
++		if (usesCycleRegister())
++		{
++			for (unsigned i = 0; i < 7; ++i)
++			{
++				const Register result(19 + i, 32);
++				slowReadToGpr[0][i] = memoryStub(addrspace::read8SX32, 0, result);
++				slowReadToGpr[1][i] = memoryStub(addrspace::read16SX32, 0, result);
++				slowReadToGpr[2][i] = memoryStub(addrspace::read32, 0, result);
++			}
++			for (unsigned i = 0; i < 8; ++i)
++				slowReadToFpr[i] = memoryStub(addrspace::read32, 0, vixl::aarch64::NoReg, VRegister(8 + i, 32));
++		}
++#endif
++#endif
+ 		FinalizeCode();
+ 		codeBuffer.advance(GetBuffer()->GetSizeInBytes());
+ 
+@@ -1647,12 +1901,24 @@ public:
+ 	}
+ 
+ private:
++	void LoadCycleCounter(const Register& to)
++	{
++		Ldr(to, sh4_context_mem_operand(&sh4ctx.cycle_counter));
++	}
++
++	void StoreCycleCounter(const Register& from)
++	{
++		Str(from, sh4_context_mem_operand(&sh4ctx.cycle_counter));
++	}
++
+ 	// Runtime branches/calls need to be adjusted if rx space is different to rw space.
+ 	// Therefore can't mix GenBranch with GenBranchRuntime!
+ 
+ 	template <typename R, typename... P>
+ 	void GenCallRuntime(R (*function)(P...))
+ 	{
++		if (usesCycleRegister())
++			StoreCycleCounter(w26);
+ 		ptrdiff_t offset = reinterpret_cast<uintptr_t>(function) - reinterpret_cast<uintptr_t>(CC_RW2RX(GetBuffer()->GetStartAddress<void*>()));
+ 		verify((offset & 3) == 0);
+ 		if (offset < -128 * 1024 * 1024 || offset > 128 * 1024 * 1024)
+@@ -1666,6 +1932,8 @@ private:
+ 			BindToOffset(&function_label, offset);
+ 			Bl(&function_label);
+ 		}
++		if (usesCycleRegister())
++			LoadCycleCounter(w26);
+ 	}
+ 
+ 	void GenCall(DynaCode *function)
+@@ -1751,11 +2019,33 @@ private:
+ 		if (GenReadMemoryImmediate(op))
+ 			return;
+ 
+-		GenMemAddr(op, &w0);
+-		genMmuLookup(op, 0);
+-
+-		if (!optimise || !GenReadMemoryFast(op, opid))
+-			GenReadMemorySlow(op.size);
++#ifdef FLYCAST_A35
++		if (optimise && !mmu_enabled() && addrspace::virtmemEnabled())
++		{
++			// A register-only address can feed the fastmem mask directly.
++			const Register& address = GenMemAddr(op);
++#ifdef FLYCAST_A35_FIGHT_JIT
++			if (usesCycleRegister() && op.size < 8 && regalloc.IsAllocg(op.rd))
++			{
++				GenReadMemoryFast(op, opid, address.X(), regalloc.MapRegister(op.rd));
++				return;
++			}
++			if (usesCycleRegister() && op.size == 4 && regalloc.IsAllocf(op.rd))
++			{
++				GenReadMemoryFast(op, opid, address.X(), w0, regalloc.MapVRegister(op.rd));
++				return;
++			}
++#endif
++			GenReadMemoryFast(op, opid, address.X());
++		}
++		else
++#endif
++		{
++			GenMemAddr(op, &w0);
++			genMmuLookup(op, 0);
++			if (!optimise || !GenReadMemoryFast(op, opid))
++				GenReadMemorySlow(op.size);
++		}
+ 
+ 		if (op.size < 8)
+ 			host_reg_to_shil_param(op.rd, w0);
+@@ -1892,7 +2182,8 @@ private:
+ 		return true;
+ 	}
+ 
+-	bool GenReadMemoryFast(const shil_opcode& op, size_t opid)
++	bool GenReadMemoryFast(const shil_opcode& op, size_t opid, const Register& guestAddress = x0,
++			const Register& result = w0, const VRegister& floatResult = NoVReg)
+ 	{
+ 		// Direct memory access. Need to handle SIGSEGV and rewrite block as needed. See rewrite()
+ 		if (!addrspace::virtmemEnabled())
+@@ -1900,30 +2191,31 @@ private:
+ 
+ 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
+ 
+-		// WARNING: the rewrite code relies on having 2 ops before the memory access
+-		// Update rewrite (and perhaps read_memory_rewrite_size) if adding or removing code
+-		Ubfx(x1, x0, 0, 29);
+-		Add(x1, x1, sizeof(Sh4Context), LeaveFlags);
++		const auto address = GenFastMemoryAddress(x1, guestAddress);
+ 
+ 		switch (op.size)
+ 		{
+ 		case 1:
+-			Ldrsb(w0, MemOperand(x28, x1));
++			Ldrsb(result, address);
+ 			break;
+ 
+ 		case 2:
+-			Ldrsh(w0, MemOperand(x28, x1));
++			Ldrsh(result, address);
+ 			break;
+ 
+ 		case 4:
+-			Ldr(w0, MemOperand(x28, x1));
++			if (floatResult.IsValid())
++				Ldr(floatResult, address);
++			else
++				Ldr(result, address);
+ 			break;
+ 
+ 		case 8:
+-			Ldr(x0, MemOperand(x28, x1));
++			Ldr(x0, address);
+ 			break;
+ 		}
+-		EnsureCodeSize(start_instruction, read_memory_rewrite_size);
++		if (!address.GetBaseRegister().Is(x27))
++			EnsureCodeSize(start_instruction, read_memory_rewrite_size);
+ 
+ 		return true;
+ 	}
+@@ -2042,34 +2334,45 @@ private:
+ 
+ 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
+ 
+-		// WARNING: the rewrite code relies on having 2 ops before the memory access
+-		// Update rewrite (and perhaps write_memory_rewrite_size) if adding or removing code
+-		Ubfx(x7, x0, 0, 29);
+-		Add(x7, x7, sizeof(Sh4Context), LeaveFlags);
++		const auto address = GenFastMemoryAddress(x7);
+ 
+ 		switch(op.size)
+ 		{
+ 		case 1:
+-			Strb(w1, MemOperand(x28, x7));
++			Strb(w1, address);
+ 			break;
+ 
+ 		case 2:
+-			Strh(w1, MemOperand(x28, x7));
++			Strh(w1, address);
+ 			break;
+ 
+ 		case 4:
+-			Str(w1, MemOperand(x28, x7));
++			Str(w1, address);
+ 			break;
+ 
+ 		case 8:
+-			Str(x1, MemOperand(x28, x7));
++			Str(x1, address);
+ 			break;
+ 		}
+-		EnsureCodeSize(start_instruction, write_memory_rewrite_size);
++		if (!address.GetBaseRegister().Is(x27))
++			EnsureCodeSize(start_instruction, write_memory_rewrite_size);
+ 
+ 		return true;
+ 	}
+ 
++	MemOperand GenFastMemoryAddress(const Register& offset, const Register& guestAddress = x0)
++	{
++		// The rewriter uses the faulting instruction's base register to find
++		// the beginning of the patch site. Keep this instruction count in sync.
++		Ubfx(offset, guestAddress, 0, 29);
++#ifdef FLYCAST_A35
++		if (!mmu_enabled())
++			return MemOperand(x27, offset);
++#endif
++		Add(offset, offset, sizeof(Sh4Context), LeaveFlags);
++		return MemOperand(x28, offset);
++	}
++
+ 	void EnsureCodeSize(Instruction *start_instruction, int code_size)
+ 	{
+ 		while (GetCursorAddress<Instruction *>() - start_instruction < code_size * kInstructionSize)
+@@ -2395,14 +2698,42 @@ public:
+ 				break;
+ 			}
+ 		}
++		const bool floatLoad = masked == 0xBC606800;
++#ifdef FLYCAST_A35_FIGHT_JIT
++		if (floatLoad)
++		{
++			found = true;
++			is_read = true;
++			size = 4;
++		}
++#endif
+ 		verify(found);
+ 
+-		// Skip the preceding ops (add, ubfx)
+-		u32 *code_rewrite = code_ptr - 2;
++#ifdef FLYCAST_A35_JIT_MAP
++		const uintptr_t flatBase = reinterpret_cast<uintptr_t>(sh4ctx) + sizeof(Sh4Context);
++		const uintptr_t offset = reinterpret_cast<uintptr_t>(faultAddress) - flatBase;
++		if (offset < (1u << 29))
++			++fastmemFaults[!is_read][offset >> 24];
++#endif
++		bool compact = false;
++#ifdef FLYCAST_A35
++		compact = reinterpret_cast<const Instruction *>(code_ptr)->GetRn() == x27.GetCode();
++#endif
++		u32 *code_rewrite = code_ptr - (compact ? 1 : 2);
+ 		Arm64Assembler *assembler = new Arm64Assembler(*sh4ctx, *codeBuffer, code_rewrite);
++		const bool storeQueue = !is_read && size >= 4 && (context.x0 >> 26) == 0x38;
++#ifdef FLYCAST_A35
++		if (compact)
++		{
++			const unsigned addressRegister = is_read ? reinterpret_cast<const Instruction *>(code_rewrite)->GetRn() : 0;
++			const unsigned resultRegister = reinterpret_cast<const Instruction *>(code_ptr)->GetRt();
++			assembler->RewriteCompactMemoryAccess(is_read, size, storeQueue, addressRegister, resultRegister, floatLoad);
++		}
++		else
++#endif
+ 		if (is_read)
+ 			assembler->GenReadMemorySlow(size);
+-		else if (!is_read && size >= 4 && (context.x0 >> 26) == 0x38)
++		else if (storeQueue)
+ 			assembler->GenWriteStoreQueue(size);
+ 		else
+ 			assembler->GenWriteMemorySlow(size);
+diff --git a/core/ui/settings_audio.cpp b/core/ui/settings_audio.cpp
+index a6d751f..a83bfaa 100644
+--- a/core/ui/settings_audio.cpp
++++ b/core/ui/settings_audio.cpp
+@@ -31,6 +31,11 @@ void gui_settings_audio()
+ 		config::AudioVolume.calcDbPower();
+ 	};
+ #ifdef __ANDROID__
++#ifdef FLYCAST_A35
++	if (config::AudioBackend.get() == "auto" || config::AudioBackend.get() == "oboe")
++		OptionCheckbox(T("Stretch Slow Audio"), config::StretchAudio,
++				T("Smooths audio when the emulator runs below full speed."));
++#endif
+ 	if (config::AudioBackend.get() == "auto" || config::AudioBackend.get() == "android")
+ 		OptionCheckbox(T("Automatic Latency"), config::AutoLatency,
+ 				T("Automatically set audio latency. Recommended"));
+diff --git a/shell/android-studio/flycast/build.gradle.kts b/shell/android-studio/flycast/build.gradle.kts
+index a406596..35e9b53 100644
+--- a/shell/android-studio/flycast/build.gradle.kts
++++ b/shell/android-studio/flycast/build.gradle.kts
+@@ -8,47 +8,49 @@ fun gitVersionName(): String {
+     }.standardOutput.asText.get().trim()
+ }
+ 
++providers.gradleProperty("flycastBuildDir").orNull?.let {
++    layout.buildDirectory.set(file(it))
++}
++
+ android {
+     namespace = "com.flycast.emulator"
+-    ndkVersion = "29.0.14206865"
+-    compileSdk {
+-        version = release(36) {
+-            minorApiLevel = 1
+-        }
+-    }
++    ndkVersion = "28.2.13676358"
++    compileSdk = 36
+ 
+     defaultConfig {
+         applicationId = "com.flycast.emulator"
+         minSdk = 21
+         targetSdk = 35
+-        versionCode = 8
+-        versionName = gitVersionName()
++        versionCode = 3303
++        versionName = "${gitVersionName()}-andr36oid"
+         vectorDrawables.useSupportLibrary = true
++        ndk {
++            abiFilters += "arm64-v8a"
++        }
+ 
+         externalNativeBuild {
+             cmake {
+                 arguments += "-DANDROID_ARM_MODE=arm"
+-                arguments += "-DSENTRY_UPLOAD_URL=" + (System.getenv("SENTRY_UPLOAD_URL") ?: "")
++                arguments += "-DSENTRY_UPLOAD_URL="
+                 arguments += "-DUSE_OPENMP=OFF"
+                 arguments += "-DANDROID_WEAK_API_DEFS=ON"
++                arguments += "-DFLYCAST_A35=ON"
++                arguments += "-DFLYCAST_PGO=" + providers.gradleProperty("flycastPgo").getOrElse("")
++                arguments += "-DFLYCAST_A35_LTO=" + providers.gradleProperty("flycastThinLto").getOrElse("OFF")
++                arguments += "-DFLYCAST_A35_JIT_MAP=" + providers.gradleProperty("flycastJitMap").getOrElse("OFF")
++                arguments += "-DFLYCAST_A35_REGISTER_CYCLES=" + providers.gradleProperty("flycastRegisterCycles").getOrElse("OFF")
++                arguments += "-DFLYCAST_A35_AICA_WORKER=" + providers.gradleProperty("flycastAicaWorker").getOrElse("OFF")
++                arguments += "-DFLYCAST_A35_AICA_PROBE=" + providers.gradleProperty("flycastAicaProbe").getOrElse("OFF")
++                arguments += "-DFLYCAST_A35_AICA_BATCHED=" + providers.gradleProperty("flycastAicaBatched").getOrElse("OFF")
++                arguments += "-DFLYCAST_A35_AICA_BATCH_SIZE=" + providers.gradleProperty("flycastAicaBatchSize").getOrElse("44")
++                arguments += "-DFLYCAST_A35_AICA_DEFERRED=" + providers.gradleProperty("flycastAicaDeferred").getOrElse("OFF")
++                arguments += "-DFLYCAST_A35_FIGHT_JIT=" + providers.gradleProperty("flycastFightJit").getOrElse("OFF")
+             }
+         }
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+ 
+-    signingConfigs {
+-        getByName("debug") {
+-            storeFile = file("../debug.keystore")
+-        }
+-        create("release") {
+-            storeFile = file("../playstore.jks")
+-            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+-            keyAlias = "uploadkey"
+-            keyPassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+-        }
+-    }
+-
+     buildTypes {
+         release {
+             isMinifyEnabled = false
+@@ -56,7 +58,6 @@ android {
+                 getDefaultProguardFile("proguard-android-optimize.txt"),
+                 "proguard-rules.pro"
+             )
+-            signingConfig = signingConfigs.getByName("release")
+         }
+     }
+     compileOptions {
+@@ -67,6 +68,7 @@ android {
+         cmake {
+             path = file("../../../CMakeLists.txt")
+             version = "3.22.1"
++            buildStagingDirectory = layout.buildDirectory.dir("native").get().asFile
+         }
+     }
+     packaging {
+@@ -92,4 +94,4 @@ dependencies {
+     testImplementation(libs.junit)
+     androidTestImplementation(libs.espresso.core)
+     androidTestImplementation(libs.ext.junit)
+-}
+\ No newline at end of file
++}
+diff --git a/shell/android-studio/flycast/src/main/jni/src/Android.cpp b/shell/android-studio/flycast/src/main/jni/src/Android.cpp
+index 106d0ae..f6d2481 100644
+--- a/shell/android-studio/flycast/src/main/jni/src/Android.cpp
++++ b/shell/android-studio/flycast/src/main/jni/src/Android.cpp
+@@ -20,6 +20,9 @@
+ #include "http_client.h"
+ #include "achievements/achievements.h"
+ #include "android_locale.h"
++#ifdef FLYCAST_A35_JIT_MAP
++#include "hw/sh4/dyna/blockmanager.h"
++#endif
+ 
+ #include <android/log.h>
+ #include <android/native_window.h>
+@@ -33,6 +36,11 @@
+ #include <unistd.h>
+ #include <exception>
+ 
++#ifdef FLYCAST_PGO_GENERATE
++extern "C" void __llvm_profile_set_filename(const char *);
++extern "C" int __llvm_profile_write_file();
++#endif
++
+ JavaVM* g_jvm;
+ namespace jni
+ {
+@@ -164,6 +172,10 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_flycast_emulator_emu_JNIdc_initEnv
+ 
+     if (first_init)
+     {
++#ifdef FLYCAST_PGO_GENERATE
++		const std::string profilePath = jni::String(filesDirectory, false).to_string() + "/flycast-%p.profraw";
++		__llvm_profile_set_filename(profilePath.c_str());
++#endif
+         // Do one-time initialization
+     	EventManager::listen(Event::Pause, emuEventCallback);
+     	EventManager::listen(Event::Resume, emuEventCallback);
+@@ -279,11 +291,18 @@ extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_pause(JNIE
+ 	else if (game_started && stopEmu())
+ 	{
+ 		game_started = true; // restart when resumed
++#ifdef FLYCAST_A35_JIT_MAP
++		bm_WriteBlockMap(get_writable_data_path("jit-blocks.txt"));
++#endif
+ 		if (config::AutoSaveState) {
+ 			savestateThread.WaitToEnd();
+ 			savestateThread.Start();
+ 		}
+ 	}
++#ifdef FLYCAST_PGO_GENERATE
++	if (__llvm_profile_write_file() != 0)
++		__android_log_print(ANDROID_LOG_ERROR, "FlycastBench", "Failed to write PGO profile");
++#endif
+ }
+ 
+ extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_resume(JNIEnv *env,jobject obj)

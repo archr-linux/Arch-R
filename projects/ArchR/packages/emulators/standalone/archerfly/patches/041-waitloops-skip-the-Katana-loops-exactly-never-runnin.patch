@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 15:33:07 -0300
+Subject: [PATCH 41/41] waitloops: skip the Katana loops exactly, never running
+ the scheduler inside
+
+The wait loop skip ran the scheduler's events itself while skipping and
+left a pending interrupt to the next timeslice end, so interrupts came
+up to a timeslice late and the emulated state drifted from running the
+loop. Now the turns go on only across timeslice ends that run no event
+and take no interrupt, with the counters the main loop would leave
+there (a turn crosses one exactly when the counter at the next head,
+before its block's cycles, is negative); the turn whose timeslice end
+runs events runs for real. NBA 2K2's loop, whose turns are not all
+alike, keeps the old way and only with Dynarec.WaitLoopSkip 2.
+---
+ core/hw/sh4/dyna/waitloops.cpp | 107 +++++++++++++++++++++------------
+ 1 file changed, 69 insertions(+), 38 deletions(-)
+
+diff --git a/core/hw/sh4/dyna/waitloops.cpp b/core/hw/sh4/dyna/waitloops.cpp
+index b711c72..056586b 100644
+--- a/core/hw/sh4/dyna/waitloops.cpp
++++ b/core/hw/sh4/dyna/waitloops.cpp
+@@ -9,6 +9,8 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <unordered_map>
++#include "cfg/option.h"
+ 
+ namespace waitloops
+ {
+@@ -23,16 +25,61 @@ static bool codeIs(u32 addr, const u16 *code, size_t count)
+ 	return true;
+ }
+ 
+-// Lets the SH4's time go by as turns of a loop taking `turn` cycles each would, timeslice by timeslice
+-// as the main loop does it (its intc_sched), until an interrupt is pending, holds() no longer does, or
+-// maxTurns. The loop runs on by itself from there: an interrupt is taken at the next timeslice, as it
+-// would have been, a timeslice late at most. And no more than 10 ms of the SH4's time a call, so the
+-// emulator can stop meanwhile.
+-// holds() is asked again only after the scheduler ran its events: while the SH4 waits, nothing else
+-// writes main RAM (DMA and the rest land in those events, and interrupts stop the loop), so it could not
+-// have changed in between.
++// The cycles of the loop's head block, taken off before its hook runs (per hook address)
++static std::unordered_map<u32, u32> headCycles;
++
++// Lets the SH4's time go by as turns of a loop taking `turn` cycles each would, exactly as the main
++// loop would run them, while holds() does, up to maxTurns, and no more than 10 ms of the SH4's time a
++// call so the emulator can stop meanwhile. Called at the head, its block's cycles already taken off.
++// A block start sees the end of the timeslice when the counter is negative, before taking its own
++// cycles: the lowest counter a turn shows there is at the next head, `cycles - (turn - head)`, so a turn
++// crosses a timeslice end exactly when that is negative. A timeslice end that runs no scheduler event
++// and takes no interrupt only adds a timeslice to cycle_counter and takes it off sh4_sched_next: turns
++// go on across those with the counters the main loop would leave. The turn whose timeslice end runs
++// events (or an interrupt) is left to run for real, so events, interrupts and memory are at the same
++// emulated instants as without the skip. holds() is asked once: nothing but those events and
++// interrupts can change what a waiting loop reads.
+ template<typename Holds>
+-static u32 passTurns(u32 turn, u32 maxTurns, Holds holds)
++static u32 passTurns(u32 vaddr, u32 turn, u32 maxTurns, Holds holds)
++{
++	Sh4Context& ctx = Sh4cntx;
++	const auto it = headCycles.find(vaddr);
++	if (turn == 0 || turn >= SH4_TIMESLICE || it == headCycles.end() || it->second > turn
++			|| ctx.interrupt_pend || !holds())
++		return 0;
++	const int toNextHead = (int)(turn - it->second);
++	int cycles = ctx.cycle_counter;
++	int sched = ctx.sh4_sched_next;
++	u32 done = 0;
++	u32 spent = 0;
++	while (done < maxTurns && spent < SH4_MAIN_CLOCK / 100)
++	{
++		if (cycles - toNextHead >= 0)
++		{
++			// turns that see no timeslice end
++			const u32 n = std::min<u32>(maxTurns - done, (u32)((cycles - toNextHead) / (int)turn) + 1);
++			cycles -= (int)(n * turn);
++			spent += n * turn;
++			done += n;
++			continue;
++		}
++		if (sched - SH4_TIMESLICE < 0)
++			break;
++		sched -= SH4_TIMESLICE;
++		cycles += SH4_TIMESLICE - (int)turn;
++		spent += turn;
++		done++;
++	}
++	ctx.cycle_counter = cycles;
++	ctx.sh4_sched_next = sched;
++	turnsSkipped += done;
++	return done;
++}
++
++// NBA 2K2's turns are not all alike: only skipped with config::WaitLoopSkip 2 (timing may change), the
++// original way (Deadcast), timeslice by timeslice, running the scheduler's events itself.
++template<typename Holds>
++static u32 passTurnsApprox(u32 turn, u32 maxTurns, Holds holds)
+ {
+ 	Sh4Context& ctx = Sh4cntx;
+ 	u32 done = 0;
+@@ -57,30 +104,6 @@ static u32 passTurns(u32 turn, u32 maxTurns, Holds holds)
+ 			}
+ 			continue;
+ 		}
+-		// With short turns, every refill leaves a positive balance. Each
+-		// slice then consumes just enough whole turns to go strictly
+-		// negative. Combine refills only while the scheduler stays >= 0.
+-		// The first negative scheduler count still goes through tick above.
+-		if (turn < SH4_TIMESLICE && ctx.sh4_sched_next >= SH4_TIMESLICE)
+-		{
+-			const u32 advance = (ctx.sh4_sched_next / SH4_TIMESLICE) * SH4_TIMESLICE;
+-			const u32 available = ctx.cycle_counter + advance;
+-			// A turn or time cap could stop us before the last refill.
+-			// Fall back to the per-slice path near either limit.
+-			if (available < SH4_MAIN_CLOCK / 100 - cycles)
+-			{
+-				const u32 turns = available / turn + 1;
+-				if (turns <= maxTurns - done)
+-				{
+-					const u32 spent = turns * turn;
+-					done += turns;
+-					cycles += spent;
+-					ctx.cycle_counter = (int)available - (int)spent;
+-					ctx.sh4_sched_next -= advance;
+-					continue;
+-				}
+-			}
+-		}
+ 		u32 turns = std::min<u32>(maxTurns - done, ctx.cycle_counter / turn + 1);
+ 		done += turns;
+ 		cycles += turns * turn;
+@@ -170,7 +193,7 @@ static void DYNACALL katanaWaitSkip(u32 vaddr)
+ 	// short of the counter running out: the loop ends then by itself
+ 	if (counter > 1 && ReadMem32_nommu(flagAddr) == ctx.r[14])
+ 	{
+-		counter -= passTurns(katanaClock.turn, counter - 1, [&] { return ReadMem32_nommu(flagAddr) == ctx.r[14]; });
++		counter -= passTurns(vaddr, katanaClock.turn, counter - 1, [&] { return ReadMem32_nommu(flagAddr) == ctx.r[14]; });
+ 		WriteMem32_nommu(counterAddr, counter);
+ 		katanaClock.restart();
+ 	}
+@@ -233,7 +256,7 @@ static void DYNACALL katanaCallbackWaitSkip(u32 v)
+ 		return ReadMem32_nommu(flag) != 0
+ 				&& !(ReadMem32_nommu(now) > ReadMem32_nommu(start) + ReadMem32_nommu(limit) + 1);
+ 	};
+-	passTurns(katanaCallbackClock.turn, ~0u, waits);
++	passTurns(v, katanaCallbackClock.turn, ~0u, waits);
+ 	katanaCallbackClock.restart();
+ }
+ 
+@@ -299,15 +322,15 @@ static void DYNACALL nba2k2Skip(u32 vaddr)
+ 	nba2k2Last = now;
+ 	if (took > 100000 || Sh4cntx.interrupt_pend || !nba2k2Waits())
+ 		return;
+-	passTurns((u32)took, ~0u, nba2k2Waits);
++	passTurnsApprox((u32)took, ~0u, nba2k2Waits);
+ 	nba2k2Last = sh4Now();
+ }
+ 
+-Hook hookFor(const RuntimeBlockInfo *block)
++static Hook findHook(const RuntimeBlockInfo *block)
+ {
+ 	if (mmu_enabled())
+ 		return nullptr;
+-	if (block->vaddr == Nba2k2Head && codeIs(Nba2k2Head, Nba2k2Code.data(), Nba2k2Code.size())
++	if (config::WaitLoopSkip == 2 && block->vaddr == Nba2k2Head && codeIs(Nba2k2Head, Nba2k2Code.data(), Nba2k2Code.size())
+ 			&& codeIs(ReadMem32_nommu(Nba2k2Time), Nba2k2TimeCode.data(), Nba2k2TimeCode.size())
+ 			&& codeIs(ReadMem32_nommu(Nba2k2Convert), Nba2k2ConvertCode.data(), Nba2k2ConvertCode.size()))
+ 	{
+@@ -328,4 +351,12 @@ Hook hookFor(const RuntimeBlockInfo *block)
+ 	return nullptr;
+ }
+ 
++Hook hookFor(const RuntimeBlockInfo *block)
++{
++	Hook hook = findHook(block);
++	if (hook != nullptr)
++		headCycles[block->vaddr] = block->guest_cycles;
++	return hook;
++}
++
+ }

@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: itskenny0 <0@kenny.cat>
+Date: Thu, 10 Dec 2026 03:26:17 +0000
+Subject: [PATCH 09/41] libretro: the core links again, the standalone swap
+ interval option kept at upstream behaviour
+
+---
+ shell/libretro/option.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/shell/libretro/option.cpp b/shell/libretro/option.cpp
+index 6d317df..bb0c8bf 100644
+--- a/shell/libretro/option.cpp
++++ b/shell/libretro/option.cpp
+@@ -73,6 +73,8 @@ Option<bool> Fog(CORE_OPTION_NAME "_fog", true);
+ Option<bool> FloatVMUs("");
+ Option<bool> Rotate90("");
+ Option<bool> PerStripSorting("");
++// Standalone A35 option (Renderer_if.cpp): kept at upstream behaviour in the core
++Option<bool> NewSwapIntervalDetector("", false);
+ Option<bool> DelayFrameSwapping(CORE_OPTION_NAME "_delay_frame_swapping");
+ Option<bool> WidescreenGameHacks(CORE_OPTION_NAME "_widescreen_cheats");
+ std::array<Option<int>, 4> CrosshairColor {

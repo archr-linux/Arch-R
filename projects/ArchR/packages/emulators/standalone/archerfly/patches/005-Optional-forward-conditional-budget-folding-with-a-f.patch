@@ -1,0 +1,324 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: itskenny0 <0@kenny.cat>
+Date: Fri, 4 Dec 2026 23:37:59 +0000
+Subject: [PATCH 05/41] Optional forward-conditional budget folding with a
+ file-backed audit, off by default
+
+---
+ andr36oid/compare-geometry-audit.py |  44 ++++++---
+ core/cfg/option.cpp                 |   2 +
+ core/cfg/option.h                   |   1 +
+ core/rec-ARM64/rec_arm64.cpp        | 147 ++++++++++++++++++++++++++--
+ 4 files changed, 169 insertions(+), 25 deletions(-)
+
+diff --git a/andr36oid/compare-geometry-audit.py b/andr36oid/compare-geometry-audit.py
+index 3c73f4e..a27b422 100644
+--- a/andr36oid/compare-geometry-audit.py
++++ b/andr36oid/compare-geometry-audit.py
+@@ -1,43 +1,57 @@
+ #!/usr/bin/env python3
+-"""Compare SH4GeometryRegion=2 and =3 audit logs from the same saved scene."""
++"""Compare SH4 audit replays of the same saved scene."""
+ 
+ import argparse
+ from pathlib import Path
+ import re
+ 
+ 
+-CHECKPOINT = re.compile(r'SH4 geometry audit (\d+) pc=([0-9a-f]{8}) cycles=(-?\d+) state=([0-9a-f]{16})')
++GEOMETRY_CHECKPOINT = re.compile(r'SH4 geometry audit (\d+) pc=([0-9a-f]{8}) cycles=(-?\d+) state=([0-9a-f]{16})')
++PAIR_CHECKPOINT = re.compile(r'SH4 forward pair audit (\d+) pc=([0-9a-f]{8}) cycles=(-?\d+) state=([0-9a-f]{16}) paired=([01])')
+ 
+ 
+-def trace(path):
+-    checkpoints = [match.groups() for match in CHECKPOINT.finditer(path.read_text())]
++def trace(path, pattern):
++    checkpoints = [match.groups() for match in pattern.finditer(path.read_text())]
+     if not checkpoints:
+-        raise ValueError(f'No geometry audit checkpoints in {path}')
++        raise ValueError(f'No SH4 audit checkpoints in {path}')
+     if [int(checkpoint[0]) for checkpoint in checkpoints] != list(range(1, len(checkpoints) + 1)):
+-        raise ValueError(f'Incomplete or interleaved geometry audit log in {path}')
++        raise ValueError(f'Incomplete or interleaved SH4 audit log in {path}')
+     return checkpoints
+ 
+ 
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--forward-pairs', action='store_true', help='Compare Sh4ForwardPairs=2 and =3 instead of the geometry modes')
+     parser.add_argument('block_log', type=Path)
+-    parser.add_argument('region_log', type=Path)
++    parser.add_argument('optimized_log', type=Path)
+     args = parser.parse_args()
+ 
++    pattern = PAIR_CHECKPOINT if args.forward_pairs else GEOMETRY_CHECKPOINT
+     try:
+-        block = trace(args.block_log)
+-        region = trace(args.region_log)
++        block = trace(args.block_log, pattern)
++        optimized = trace(args.optimized_log, pattern)
+     except (OSError, ValueError) as error:
+         parser.exit(1, f'{error}\n')
+ 
+-    for expected, actual in zip(block, region):
+-        if actual != expected:
++    for expected, actual in zip(block, optimized):
++        if actual[:4] != expected[:4]:
+             parser.exit(1, f'Checkpoint {expected[0]} differs.\n'
+                         f'Block PC {expected[1]}, budget {expected[2]}, state {expected[3]}\n'
+-                        f'Region PC {actual[1]}, budget {actual[2]}, state {actual[3]}\n')
+-    if len(block) != len(region):
+-        parser.exit(1, f'Checkpoint counts differ: block {len(block)}, region {len(region)}.\n')
+-    print(f'Matched {len(block)} geometry checkpoints by PC, cycle budget and guest-state fingerprint.')
++                        f'Optimized PC {actual[1]}, budget {actual[2]}, state {actual[3]}\n')
++    if len(block) != len(optimized):
++        parser.exit(1, f'Checkpoint counts differ: block {len(block)}, optimized {len(optimized)}.\n')
++    name = 'geometry'
++    if args.forward_pairs:
++        if len(block) != 1024:
++            parser.exit(1, f'Expected 1024 forward-pair checkpoints, found {len(block)}.\n')
++        if any(row[4] != '0' for row in block):
++            parser.exit(1, 'The ordinary block compiler reported a paired entry.\n')
++        paired = [row for row in optimized if row[4] == '1']
++        if not paired or any(int(row[2]) < 0 for row in paired):
++            parser.exit(1, 'The optimized compiler missed the paired path or used it with a negative budget.\n')
++        print(f'{len(paired)} of {len(block)} block entries bypassed a successor budget test.')
++        name = 'forward-pair'
++    print(f'Matched {len(block)} {name} checkpoints by PC, cycle budget and guest-state fingerprint.')
+ 
+ 
+ if __name__ == '__main__':
+diff --git a/core/cfg/option.cpp b/core/cfg/option.cpp
+index 6013c29..d182b95 100644
+--- a/core/cfg/option.cpp
++++ b/core/cfg/option.cpp
+@@ -41,6 +41,8 @@ Option<bool, false> Sh4FollowBranches("Sh4FollowBranches", false);
+ Option<int, false> Sh4SelfLoops("Sh4SelfLoops", 0);
+ // 0 off, 1 compile the geometry region, 2 audit the block compiler, 3 audit the region.
+ Option<int, false> Sh4GeometryRegion("Sh4GeometryRegion", 0);
++// 0 off, 1 fold the successor budget check, 2 audit ordinary links, 3 audit folded links.
++Option<int, false> Sh4ForwardPairs("Sh4ForwardPairs", 0);
+ #endif
+ 
+ // General
+diff --git a/core/cfg/option.h b/core/cfg/option.h
+index 5d5a302..a4a35f8 100644
+--- a/core/cfg/option.h
++++ b/core/cfg/option.h
+@@ -366,6 +366,7 @@ extern Option<bool, false> Sh4TwoEntryDispatch;
+ extern Option<bool, false> Sh4FollowBranches;
+ extern Option<int, false> Sh4SelfLoops;
+ extern Option<int, false> Sh4GeometryRegion;
++extern Option<int, false> Sh4ForwardPairs;
+ #endif
+ #endif
+ 
+diff --git a/core/rec-ARM64/rec_arm64.cpp b/core/rec-ARM64/rec_arm64.cpp
+index 4164485..8497a4c 100644
+--- a/core/rec-ARM64/rec_arm64.cpp
++++ b/core/rec-ARM64/rec_arm64.cpp
+@@ -47,6 +47,7 @@ using namespace vixl::aarch64;
+ #include "hw/mem/addrspace.h"
+ #include "oslib/virtmem.h"
+ #include "emulator.h"
++#include "stdclass.h"
+ #ifdef FLYCAST_A35_FIGHT_JIT
+ #include "cfg/option.h"
+ #endif
+@@ -61,6 +62,7 @@ struct DynaRBI : RuntimeBlockInfo
+ 	bool dynamicLink = false;
+ 	bool inlineDispatch = false;
+ 	bool geometryRegion = false;
++	u32 forwardPairEntry = 0;
+ 	// Self-loop block: offsets from the start of the block's code.
+ 	// loopEdgeOffset is the one instruction that is patched when the block
+ 	// is linked to or unlinked from itself. 0 if not a self-loop block.
+@@ -190,16 +192,10 @@ GeometryBlocks decodeGeometryRegion(const RuntimeBlockInfo& entry)
+ 	return blocks;
+ }
+ 
+-// Record guest architectural state, plus the store queues, before each
+-// block. The ordinary and region audit modes use the same signature from
+-// separate savestate replays, so MMIO and FIFO writes are never replayed
+-// on a live machine to make the comparison.
+-void auditGeometryBlock(u32 pc, s32 cycles, const Sh4Context *ctx)
++// Fingerprint the architectural registers and store queues. The PC is
++// passed explicitly because ordinary links need not keep its memory copy.
++u64 guestStateFingerprint(const Sh4Context *ctx)
+ {
+-	constexpr unsigned maxSamples = 256;
+-	static unsigned sample = 0;
+-	if (sample == maxSamples || (sample == 0 && pc != geometryHead))
+-		return;
+ 	u64 hash = 14695981039346656037ull;
+ 	const auto mix = [&hash](const void *data, size_t size) {
+ 		const u8 *bytes = static_cast<const u8 *>(data);
+@@ -210,8 +206,63 @@ void auditGeometryBlock(u32 pc, s32 cycles, const Sh4Context *ctx)
+ 	const u32 sr = ctx->sr.getFull();
+ 	mix(&sr, sizeof(sr));
+ 	mix(&ctx->fpscr, sizeof(ctx->fpscr));
++	return hash;
++}
++
++// Compare separate savestate replays so that each MMIO and FIFO operation
++// happens once. The first hot geometry PC is the trigger for both audits.
++void auditGeometryBlock(u32 pc, s32 cycles, const Sh4Context *ctx)
++{
++	constexpr unsigned maxSamples = 256;
++	static unsigned sample = 0;
++	if (sample == maxSamples || (sample == 0 && pc != geometryHead))
++		return;
+ 	NOTICE_LOG(DYNAREC, "SH4 geometry audit %u pc=%08x cycles=%d state=%016llx",
+-			++sample, pc, cycles, (unsigned long long)hash);
++			++sample, pc, cycles, (unsigned long long)guestStateFingerprint(ctx));
++}
++
++int forwardPairMode()
++{
++#ifndef NO_BLOCK_LINKING
++	if (usesCycleRegister() && !mmu_enabled() && config::Sh4SelfLoops == 0 && config::Sh4GeometryRegion == 0)
++		return config::Sh4ForwardPairs;
++#endif
++	return 0;
++}
++
++void auditForwardPairBlock(u32 pc, s32 cycles, const Sh4Context *ctx, unsigned paired)
++{
++	struct Checkpoint
++	{
++		u32 pc;
++		s32 cycles;
++		u64 state;
++		unsigned paired;
++	};
++	static std::array<Checkpoint, 1024> trace;
++	static size_t count = 0;
++	if (count == trace.size() || (count == 0 && pc != geometryHead))
++		return;
++	trace[count++] = { pc, cycles, guestStateFingerprint(ctx), paired };
++	if (count != trace.size())
++		return;
++
++	// A burst of per-block messages can overrun the Android log socket.
++	const std::string path = get_writable_data_path("forward-pair-audit.txt");
++	const std::string partial = path + ".part";
++	FILE *file = fopen(partial.c_str(), "w");
++	if (file != nullptr)
++	{
++		for (size_t i = 0; i < trace.size(); ++i)
++		{
++			const auto& row = trace[i];
++			fprintf(file, "SH4 forward pair audit %zu pc=%08x cycles=%d state=%016llx paired=%u\n",
++					i + 1, row.pc, row.cycles, (unsigned long long)row.state, row.paired);
++		}
++		if (fclose(file) == 0 && std::rename(partial.c_str(), path.c_str()) == 0)
++			return;
++	}
++	WARN_LOG(DYNAREC, "Could not save forward-pair audit to %s", path.c_str());
+ }
+ }
+ #endif
+@@ -1521,6 +1572,12 @@ public:
+ 		// Region audit also visits ordinary blocks after a cycle-budget exit.
+ 		if ((regionMode == 2 || regionMode == 3) && isGeometryPC(block->vaddr) && geometryOptionsAllowed())
+ 			emitGeometryAudit(block->vaddr);
++		const int pairMode = forwardPairMode();
++		const bool pairEntry = (pairMode == 1 || pairMode == 3) && !force_checks && optimise && !block->temp_block;
++		if (pairMode == 2 || pairMode == 3)
++			emitForwardPairAudit(*static_cast<DynaRBI *>(block), pairEntry);
++		else if (pairEntry)
++			static_cast<DynaRBI *>(block)->forwardPairEntry = GetBuffer()->GetCursorOffset();
+ #endif
+ 
+ 		Sub(cycles, cycles, block->guest_cycles);
+@@ -1600,6 +1657,23 @@ public:
+ 	}
+ 
+ #ifdef FLYCAST_A35_FIGHT_JIT
++	void emitForwardPairAudit(DynaRBI& block, bool pairEntry)
++	{
++		Mov(w3, 0);
++		if (pairEntry)
++		{
++			Label audit;
++			B(&audit);
++			block.forwardPairEntry = GetBuffer()->GetCursorOffset();
++			Mov(w3, 1);
++			Bind(&audit);
++		}
++		Mov(w0, block.vaddr);
++		Mov(w1, w26);
++		Mov(x2, x28);
++		GenCallRuntime(auditForwardPairBlock);
++	}
++
+ 	void emitGeometryAudit(u32 pc)
+ 	{
+ 		Mov(w0, pc);
+@@ -2042,6 +2116,57 @@ public:
+ 			Nop();
+ 	}
+ 
++#if defined(FLYCAST_A35_FIGHT_JIT) && !defined(NO_BLOCK_LINKING)
++	bool relinkForwardPair(RuntimeBlockInfo *block, const Register& condition, Condition exitFlags)
++	{
++		const int mode = forwardPairMode();
++		if ((mode != 1 && mode != 3) || block->temp_block || !block->read_only
++				|| block->BranchBlock <= block->vaddr)
++			return false;
++
++		// Use the T=0 edge, which is the common path in the profiled fight.
++		// The alternate edge and a depleted budget retain normal entry.
++		const bool takenWhenSet = (block->BlockType & 1) != 0;
++		const auto *zero = static_cast<const DynaRBI *>(takenWhenSet ? block->pNextBlock : block->pBranchBlock);
++		const auto *one = static_cast<const DynaRBI *>(takenWhenSet ? block->pBranchBlock : block->pNextBlock);
++		if (zero->forwardPairEntry == 0 || one->temp_block)
++			return false;
++		const auto *pairedEntry = reinterpret_cast<const u8 *>(zero->code) + zero->forwardPairEntry;
++		const auto *from = GetCursorAddress<const u8 *>();
++		// CBZ and B.cond reach ±1 MiB. Leave room for the guard instruction too.
++		const ptrdiff_t distance = pairedEntry - from;
++		if (distance <= -1024 * 1024 + 8 || distance >= 1024 * 1024 - 8)
++			return false;
++
++		auto *start = GetCursorAddress<Instruction *>();
++		Label paired, tOne;
++		BindToOffset(&paired, pairedEntry - GetBuffer()->GetStartAddress<const u8 *>());
++		if (exitFlags == al)
++		{
++			// Shift the live counter's sign into bit zero and fold it into T.
++			// Only T=0 with nonnegative remaining cycles can take the shortcut.
++			Orr(w9, condition, Operand(w26, LSR, 31));
++			Cbz(w9, &paired);
++			Tbnz(condition, 0, &tOne);
++		}
++		else
++		{
++			// If T was clear, compare the live budget with zero. Otherwise
++			// the injected N flag prevents the branch around the scheduler.
++			Ccmp(w26, 0, NFlag, InvertCondition(exitFlags));
++			B(&paired, pl);
++			Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
++			Tbnz(w11, 0, &tOne);
++		}
++		GenBranch((DynaCode *)zero->code);
++		Bind(&tOne);
++		GenBranch((DynaCode *)one->code);
++		// Preserve the patch slot and its normal block invalidation protocol.
++		EnsureCodeSize(start, 9);
++		return true;
++	}
++#endif
++
+ 	u32 RelinkBlock(RuntimeBlockInfo *block)
+ 	{
+ 		ptrdiff_t start_offset = GetBuffer()->GetCursorOffset();
+@@ -2110,6 +2235,8 @@ public:
+ #if defined(FLYCAST_A35_FIGHT_JIT) && !defined(NO_BLOCK_LINKING)
+ 			if (block->pBranchBlock != nullptr && block->pNextBlock != nullptr)
+ 			{
++				if (relinkForwardPair(block, condition, exitFlags))
++					break;
+ 				const ptrdiff_t from = GetBuffer()->GetCursorOffset();
+ 				const ptrdiff_t to = reinterpret_cast<const u8 *>(block->pBranchBlock->code)
+ 						- GetBuffer()->GetStartAddress<const u8 *>();

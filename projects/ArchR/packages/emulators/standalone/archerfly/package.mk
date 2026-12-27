@@ -2,19 +2,20 @@
 # Copyright (C) 2021-present Shanti Gilbert (https://github.com/shantigilbert)
 # Copyright (C) 2022-present JELOS (https://github.com/JustEnoughLinuxOS)
 
-# ArcherFly: Flycast v2.7 with the ArcherOS speed work (Davcast's
-# improvements ported, threaded sound made deterministic, the SDK wait loop
-# skipped exactly, frame pacing on the host clock). Beta, next to flycast-sa:
-# measured on the RK3326 at 93-97 % of a Dreamcast's speed with a P95 frame
-# time of 37-43 ms in Crazy Taxi 2, Demolish Fist and Faster Than Speed.
-# The patches come from archr-linux/flycast-archr, branch archeros/2.7.
-# Rev 2: Dreamcast triggers on L1/R1 on pads with digital L2/R2 (035),
-# Naomi/Atomiswave ROM and BIOS files found loose or in other archives (036),
-# SDK wait loop skip across timeslice ends without events (037).
+# ArcherFly: Flycast v2.7 on andr36oid's Cortex-A35 work (faster SH4 and
+# ARM7 translators, sound synthesis, wait loop skip, Mali paths; GPL-2.0,
+# github.com/andr36oid/flycast 5cb7eeb, patches 0001-0017 by itskenny0) with
+# the ArcherOS work on top: threaded sound made deterministic, the wait loop
+# skip made exact, frame pacing on the host clock, Naomi files found in
+# more places, L1/R1 triggers. Beta, next to flycast-sa. Crazy Taxi 2 in a
+# race at 640x480: 95-99 % of a Dreamcast's speed (rev 2: 79-84 %,
+# andr36oid's own build: 88-92 %), emulated state identical to rev 2.
+# The patches come from archr-linux/flycast-archr, branch
+# archeros/2.7-andr36oid.
 
 PKG_NAME="archerfly"
 PKG_VERSION="5aa091fde632fb332c8d8c34e280d62dc951954c" # Flycast v2.7
-PKG_REV="2"
+PKG_REV="3"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://github.com/flyinghead/flycast"
 PKG_URL="${PKG_SITE}.git"
@@ -45,6 +46,10 @@ fi
 pre_configure_target() {
   export CXXFLAGS="${CXXFLAGS} -Wno-error=array-bounds"
   PKG_CMAKE_OPTS_TARGET+=" -DUSE_OPENMP=ON"
+  # andr36oid's Cortex-A35 build (the options of its andr36oid/build.sh
+  # but the sound worker: ArcherFly runs its own deterministic sound thread)
+  PKG_CMAKE_OPTS_TARGET+=" -DFLYCAST_A35=ON -DFLYCAST_A35_FIGHT_JIT=ON -DFLYCAST_A35_TA_WORKER=ON \
+                          -DFLYCAST_A35_MALI=ON -DFLYCAST_A35_REGISTER_CYCLES=ON"
 }
 
 makeinstall_target() {

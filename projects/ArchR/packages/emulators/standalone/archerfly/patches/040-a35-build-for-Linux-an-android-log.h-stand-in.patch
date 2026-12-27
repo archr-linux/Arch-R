@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 15:19:37 -0300
+Subject: [PATCH 40/41] a35: build for Linux (an <android/log.h> stand-in)
+
+The Cortex-A35 build (FLYCAST_A35) logs its counters and probes with
+__android_log_print. Outside Android a stand-in header sends them to
+stderr, so the A35 options build on ArcherOS.
+---
+ CMakeLists.txt                    |  3 +++
+ core/linux-dist/a35/android/log.h | 29 +++++++++++++++++++++++++++++
+ 2 files changed, 32 insertions(+)
+ create mode 100644 core/linux-dist/a35/android/log.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 96eabc4..25d5981 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -302,6 +302,9 @@ if(FLYCAST_A35 AND (CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a" OR (NOT ANDROID
+ 	if(ANDROID)
+ 		# the A35 counters and probes log with __android_log_print
+ 		target_link_libraries(${PROJECT_NAME} PRIVATE log)
++	else()
++		# Linux: <android/log.h> stand-in that logs to stderr
++		target_include_directories(${PROJECT_NAME} PRIVATE core/linux-dist/a35)
+ 	endif()
+ 	if(FLYCAST_A35_JIT_MAP)
+ 		target_compile_definitions(${PROJECT_NAME} PRIVATE FLYCAST_A35_JIT_MAP)
+diff --git a/core/linux-dist/a35/android/log.h b/core/linux-dist/a35/android/log.h
+new file mode 100644
+index 0000000..3b60778
+--- /dev/null
++++ b/core/linux-dist/a35/android/log.h
+@@ -0,0 +1,29 @@
++/*
++	Linux stand-in for Android's <android/log.h>, for the Cortex-A35 build
++	(FLYCAST_A35) outside Android: its counters and probes log to stderr.
++ */
++#pragma once
++#include <stdio.h>
++#include <stdarg.h>
++#include <stdlib.h>
++enum {
++	ANDROID_LOG_UNKNOWN = 0, ANDROID_LOG_DEFAULT, ANDROID_LOG_VERBOSE, ANDROID_LOG_DEBUG,
++	ANDROID_LOG_INFO, ANDROID_LOG_WARN, ANDROID_LOG_ERROR, ANDROID_LOG_FATAL, ANDROID_LOG_SILENT
++};
++static inline int __android_log_print(int prio, const char *tag, const char *fmt, ...)
++{
++	if (prio < ANDROID_LOG_INFO)
++		return 0;
++	va_list ap;
++	va_start(ap, fmt);
++	fprintf(stderr, "[%s] ", tag);
++	int r = vfprintf(stderr, fmt, ap);
++	fputc('\n', stderr);
++	va_end(ap);
++	return r;
++}
++static inline int __android_log_write(int prio, const char *tag, const char *text)
++{
++	return prio < ANDROID_LOG_INFO ? 0 : fprintf(stderr, "[%s] %s\n", tag, text);
++}
++#define __android_log_assert(cond, tag, ...) do { __android_log_print(ANDROID_LOG_FATAL, tag, __VA_ARGS__); abort(); } while (0)

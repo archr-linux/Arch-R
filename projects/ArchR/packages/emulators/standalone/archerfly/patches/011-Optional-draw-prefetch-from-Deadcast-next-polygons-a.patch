@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: itskenny0 <0@kenny.cat>
+Date: Thu, 10 Dec 2026 03:28:15 +0000
+Subject: [PATCH 11/41] Optional draw prefetch from Deadcast: next polygons and
+ their textures loaded ahead in the OpenGL and Vulkan draw loops, off by
+ default
+
+---
+ core/cfg/option.cpp                    |  1 +
+ core/cfg/option.h                      |  2 ++
+ core/rend/gles/gldraw.cpp              | 15 +++++++++++++++
+ core/rend/vulkan/drawer.cpp            | 15 +++++++++++++++
+ core/rend/vulkan/texture.h             |  6 ++++++
+ shell/libretro/libretro_core_options.h | 14 ++++++++++++++
+ shell/libretro/option.cpp              |  1 +
+ 7 files changed, 54 insertions(+)
+
+diff --git a/core/cfg/option.cpp b/core/cfg/option.cpp
+index 6c611cf..2405fc1 100644
+--- a/core/cfg/option.cpp
++++ b/core/cfg/option.cpp
+@@ -122,6 +122,7 @@ Option<bool> FloatVMUs("rend.FloatVMUs");
+ Option<bool> Rotate90("rend.Rotate90");
+ Option<bool> PerStripSorting("rend.PerStripSorting");
+ Option<bool> TranslucentRegroup("rend.TranslucentRegroup", false);
++Option<bool> DrawPrefetch("rend.DrawPrefetch", false);
+ // Do not block the SH4 at RENDER_DONE until the render thread has parsed the frame;
+ // wait at the next StartRender instead. Screen renders only.
+ OptionString DeferRenderDoneWait("pvr.DeferRenderDoneWait", "-1");
+diff --git a/core/cfg/option.h b/core/cfg/option.h
+index 7429cc1..6218dc6 100644
+--- a/core/cfg/option.h
++++ b/core/cfg/option.h
+@@ -488,6 +488,8 @@ extern Option<bool> Rotate90;
+ extern Option<bool> PerStripSorting;
+ // Translucent polygons apart on screen drawn together (ta_util.cpp regroupTranslucent, from Deadcast)
+ extern Option<bool> TranslucentRegroup;
++// Prefetch the next polygons and their textures in the draw loops (OpenGL and Vulkan, from Deadcast)
++extern Option<bool> DrawPrefetch;
+ #ifndef LIBRETRO
+ extern OptionString DeferRenderDoneWait;
+ bool deferRenderDoneWaitEnabled();
+diff --git a/core/rend/gles/gldraw.cpp b/core/rend/gles/gldraw.cpp
+index 76bb580..516fb9c 100644
+--- a/core/rend/gles/gldraw.cpp
++++ b/core/rend/gles/gldraw.cpp
+@@ -293,8 +293,23 @@ void DrawList(const std::vector<PolyParam>& gply, int first, int count)
+ 	glcache.StencilFunc(GL_ALWAYS,0,0);
+ 	glcache.StencilOp(GL_KEEP,GL_KEEP,GL_REPLACE);
+ 
++	const bool prefetch = config::DrawPrefetch;
+ 	for (; count > 0; count--, params++)
+ 	{
++		if (prefetch)
++		{
++			// The polygon after next, and what the next one's state reads of its texture, fetched
++			// while this one is set up and drawn (Deadcast's Vulkan draw loop, here for OpenGL)
++			__builtin_prefetch(params + 2);
++			__builtin_prefetch((const char *)(params + 3) - 1);
++			if (count > 1 && params[1].texture != nullptr)
++			{
++				const TextureCacheData *next = (const TextureCacheData *)params[1].texture;
++				__builtin_prefetch(&next->texID);
++				__builtin_prefetch(&next->gpuPalette);
++				__builtin_prefetch(&next->tcw);
++			}
++		}
+ 		if (params->count < 3)
+ 			continue;
+ 		if ((Type == ListType_Opaque || (Type == ListType_Translucent && !SortingEnabled))
+diff --git a/core/rend/vulkan/drawer.cpp b/core/rend/vulkan/drawer.cpp
+index 413495b..e435dc5 100644
+--- a/core/rend/vulkan/drawer.cpp
++++ b/core/rend/vulkan/drawer.cpp
+@@ -238,6 +238,21 @@ void Drawer::DrawList(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
+ 	CommandBufferDebugScope _(cmdBuffer, "DrawList", scopeColor);
+ 
+ 	const PolyParam *pp_end = polys.data() + last;
++	if (config::DrawPrefetch)
++	{
++		// The polygon after next, and what the next one's draw reads of its texture, fetched while
++		// this one's draw is recorded (from Deadcast)
++		for (const PolyParam *pp = &polys[first]; pp != pp_end; pp++)
++		{
++			__builtin_prefetch(pp + 2);
++			__builtin_prefetch((const char *)(pp + 3) - 1);
++			if (pp + 1 != pp_end && pp[1].texture != nullptr)
++				((const Texture *)pp[1].texture)->prefetchForDraw();
++			if (pp->count > 2)
++				DrawPoly(cmdBuffer, listType, sortTriangles, *pp, pp->first, pp->count);
++		}
++		return;
++	}
+ 	for (const PolyParam *pp = &polys[first]; pp != pp_end; pp++)
+ 		if (pp->count > 2)
+ 			DrawPoly(cmdBuffer, listType, sortTriangles, *pp, pp->first, pp->count);
+diff --git a/core/rend/vulkan/texture.h b/core/rend/vulkan/texture.h
+index 418c0ae..b2cc7d5 100644
+--- a/core/rend/vulkan/texture.h
++++ b/core/rend/vulkan/texture.h
+@@ -61,6 +61,12 @@ public:
+ 	vk::ImageView GetImageView() const { return *imageView; }
+ 	vk::Image GetImage() const { return *image; }
+ 	vk::ImageView GetReadOnlyImageView() const { return readOnlyImageView ? readOnlyImageView : *imageView; }
++	// the fields a polygon's draw reads, fetched ahead (Drawer::DrawList, config::DrawPrefetch, from Deadcast)
++	void prefetchForDraw() const {
++		__builtin_prefetch(&gpuPalette);
++		__builtin_prefetch(&imageView);
++		__builtin_prefetch(&readOnlyImageView);
++	}
+ 	void SetCommandBuffer(vk::CommandBuffer commandBuffer) { this->commandBuffer = commandBuffer; }
+ 	bool Force32BitTexture(TextureType type) const override { return !VulkanContext::Instance()->IsFormatSupported(type); }
+ 	vk::Extent2D getSize() const { return extent; }
+diff --git a/shell/libretro/libretro_core_options.h b/shell/libretro/libretro_core_options.h
+index 2762f19..8d14807 100644
+--- a/shell/libretro/libretro_core_options.h
++++ b/shell/libretro/libretro_core_options.h
+@@ -696,6 +696,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       },
+       "disabled",
+    },
++   {
++      CORE_OPTION_NAME "_draw_prefetch",
++      "Prefetch Draw Data",
++      NULL,
++      "While one polygon is drawn, loads the next polygons and their texture details into the CPU cache ahead of time. Saves CPU time on the render thread when there are many draws. Works with OpenGL and Vulkan, not with Per-Pixel sorting.",
++      NULL,
++      "performance",
++      {
++         { "disabled", NULL },
++         { "enabled",  NULL },
++         { NULL, NULL },
++      },
++      "disabled",
++   },
+    {
+       CORE_OPTION_NAME "_widescreen_cheats",
+       "Widescreen Cheats (Restart Required)",
+diff --git a/shell/libretro/option.cpp b/shell/libretro/option.cpp
+index 1ae09eb..55420e1 100644
+--- a/shell/libretro/option.cpp
++++ b/shell/libretro/option.cpp
+@@ -74,6 +74,7 @@ Option<bool> FloatVMUs("");
+ Option<bool> Rotate90("");
+ Option<bool> PerStripSorting("");
+ Option<bool> TranslucentRegroup(CORE_OPTION_NAME "_translucent_regroup", false);
++Option<bool> DrawPrefetch(CORE_OPTION_NAME "_draw_prefetch", false);
+ // Standalone A35 option (Renderer_if.cpp): kept at upstream behaviour in the core
+ Option<bool> NewSwapIntervalDetector("", false);
+ Option<bool> DelayFrameSwapping(CORE_OPTION_NAME "_delay_frame_swapping");
