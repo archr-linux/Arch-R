@@ -18,6 +18,6 @@ PKG_CONFIGURE_OPTS_TARGET="--disable-static --enable-shared --with-int=gmp --wit
 makeinstall_target() {
   make install DESTDIR=${PKG_BUILD}/.stage
   mkdir -p ${INSTALL}/usr/lib/compat
-  cp -a ${PKG_BUILD}/.stage/usr/lib/libisl.so.22* ${INSTALL}/usr/lib/compat/
+  cp -a ${PKG_BUILD}/.stage/usr/lib/libisl.so.22 ${PKG_BUILD}/.stage/usr/lib/libisl.so.22.0.1 ${INSTALL}/usr/lib/compat/
   ln -sf compat/libisl.so.22 ${INSTALL}/usr/lib/libisl.so.22
 }
