@@ -5,7 +5,8 @@
 # Host test for archr-perf-probe on a fake /proc and /sys: it measures only
 # the busiest process under the launch (never a busier one elsewhere),
 # samples its busiest thread each second, counts idle and saturated seconds,
-# publishes the summary on SIGTERM and leaves no process behind.
+# leaves out (and counts) the seconds of RetroArch's fast-forward, publishes
+# the summary on SIGTERM and leaves no process behind.
 #   bash projects/ArchR/packages/archr/tests/perf_probe_test.sh
 
 set -u
@@ -24,10 +25,11 @@ stat() { # dir pid name parent utime stime
 
 # runemu.sh is 5; under it the emulator 10 (main thread 10, audio 11) and a
 # helper 12; 20, outside the launch, runs flat out the whole time.
-# $1: the emulator main thread's ticks per 0.1 s (10 = 100 %).
+# $1: the emulator main thread's ticks per 0.1 s (10 = 100 %); $2, if
+# given, a command run alongside (it may raise the fast-forward mark).
 run() {
-  local busy=$1
-  rm -rf "${ROOT}/proc" "${ROOT}/run"
+  local busy=$1 side=${2:-}
+  rm -rf "${ROOT}/proc" "${ROOT}/run" "${ROOT}/ff"
   mkdir -p "${ROOT}/proc/5" "${ROOT}/proc/10/task/10" "${ROOT}/proc/10/task/11" \
     "${ROOT}/proc/12" "${ROOT}/proc/20/task/20" "${ROOT}/cpufreq/policy0" "${ROOT}/battery"
   echo 816000 >"${ROOT}/cpufreq/policy0/scaling_max_freq"
@@ -50,9 +52,10 @@ run() {
   TICKER=$!
   sleep 0.3
   ARCHR_PROC="${ROOT}/proc" CPUFREQ="${ROOT}/cpufreq" ARCHR_BATTERY="${ROOT}/battery" \
-    ARCHR_PERF_OUT="${ROOT}/run/perf-last.json" ARCHR_PERF_WARMUP=1 bash "${PROBE}" 5 &
+    ARCHR_PERF_OUT="${ROOT}/run/perf-last.json" ARCHR_PERF_WARMUP=1 \
+    ARCHR_FASTFORWARD_MARK="${ROOT}/ff" bash "${PROBE}" 5 &
   local probe=$!
-  sleep 4.5
+  if [ -n "${side}" ]; then "${side}"; else sleep 4.5; fi
   CHILDREN=$(pgrep -P "${probe}" | tr '\n' ' ')
   kill -TERM "${probe}"
   wait "${probe}"
@@ -86,6 +89,23 @@ check "its sleep is gone" 'sleep 0.2; gone'
 
 run 1
 check "waiting: every second idle" '[ "$(field idle_seconds)" = "$(field seconds)" ]'
+check "no fast-forward second" '[ "$(field fastforward_seconds)" = 0 ]'
+
+# Fast-forward on the whole time, the thread at 100 %: no second is a
+# sample, none is at the limit, all are counted as fast-forward.
+ff_on() { touch "${ROOT}/ff"; sleep 4.5; }
+run 10 ff_on
+check "fast-forward throughout: no sample" '[ "$(field seconds)" = 0 ] && [ "$(field limit_seconds)" = 0 ] && [ "$(field busy_p95)" = 0 ]'
+check "fast-forward throughout: counted" '[ "$(field fastforward_seconds)" -ge 2 ] && [ "$(field fastforward_seconds)" -le 4 ]'
+check "fast-forward throughout: no current from it" '[ "$(field current_ma)" = null ]'
+
+# On from the start of sampling for about 2 s, then off: those seconds and
+# the one after leave the measure, the rest still counts.
+ff_some() { touch "${ROOT}/ff"; sleep 2.5; rm -f "${ROOT}/ff"; sleep 3.5; }
+run 5 ff_some
+check "fast-forward for a while: those seconds out" '[ "$(field fastforward_seconds)" -ge 2 ] && [ "$(field fastforward_seconds)" -le 4 ]'
+check "fast-forward for a while: the rest measured" '[ "$(field seconds)" -ge 1 ] && [ "$(field busy_p95)" -ge 40 ] && [ "$(field busy_p95)" -le 60 ]'
+check "fast-forward for a while: total kept" 't=$(($(field seconds) + $(field fastforward_seconds))); [ "$t" -ge 4 ] && [ "$t" -le 6 ]'
 
 # The emulator ends (its /proc entry goes) before any TERM: the probe
 # publishes on its own and leaves nothing behind; so does a launch with

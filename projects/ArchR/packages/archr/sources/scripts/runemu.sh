@@ -1543,6 +1543,12 @@ if [ "$(get_setting game.memory_guard)" != 0 ]; then
   MEMORY_GUARD=$!
 fi
 
+# RetroArch keeps this file while fast-forward is on (patch 0016) and
+# archr-perf-probe leaves those seconds out. None is left from another run:
+# one that crashed while fast-forwarding would spoil this run's measure.
+FASTFORWARD_MARK=/run/archr/fastforward
+rm -f "${FASTFORWARD_MARK}"
+
 # If the rom is a shell script just execute it, useful for DOSBOX and ScummVM scan scripts
 if [[ "${ROMNAME}" == *".sh" ]] && [ ! "${PLATFORM}" = "ports" ] && [ ! "${PLATFORM}" = "windows" ]; then
         ${VERBOSE} && log $0 "Executing shell script ${ROMNAME}"
@@ -1570,6 +1576,7 @@ else
           wait "${PERF_PROBE}" 2>/dev/null
         fi
 fi
+rm -f "${FASTFORWARD_MARK}"
 
 [ -n "${MEMORY_GUARD}" ] && kill "${MEMORY_GUARD}" 2>/dev/null
 ### The exit shortcut (Select + Start, input_sense) closed the game: the
