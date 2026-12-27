@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 13:06:33 -0300
+Subject: [PATCH 17/63] Vulkan: Reuse the active game cache for helper
+ pipelines on Soysauce
+
+
+diff --git a/Common/GPU/Vulkan/VulkanContext.h b/Common/GPU/Vulkan/VulkanContext.h
+index 79aa23c875..ba52f1978d 100644
+--- a/Common/GPU/Vulkan/VulkanContext.h
++++ b/Common/GPU/Vulkan/VulkanContext.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <cstring>
+ #include <memory>
+@@ -257,6 +258,15 @@ class VulkanContext {
+ 	VkFence CreateFence(bool presignalled);
+ 	bool CreateShaderModule(const std::vector<uint32_t> &spirv, VkShaderModule *shaderModule, const char *tag);
+ 
++	// Borrowed by helper pipelines at compile time. The owner drains the worker
++	// queue and clears this handle before releasing its cache.
++	VkPipelineCache GetFallbackPipelineCache() const {
++		return fallbackPipelineCache_.load();
++	}
++	void SetFallbackPipelineCache(VkPipelineCache cache) {
++		fallbackPipelineCache_.store(cache);
++	}
++
+ 	// Hold the result while creating shader modules and pipelines. It only locks with Bugs::PVR_SHADER_COMPILE_RACE.
+ 	std::unique_lock<std::mutex> LockShaderCompile() {
+ 		return serializeShaderCompiles_ ? std::unique_lock<std::mutex>(shaderCompileMutex_) : std::unique_lock<std::mutex>();
+@@ -555,6 +565,7 @@ class VulkanContext {
+ 	bool ownsInstance_ = true;
+ 	bool ownsDevice_ = true;
+ 
++	std::atomic<VkPipelineCache> fallbackPipelineCache_{VK_NULL_HANDLE};
+ 	bool serializeShaderCompiles_ = false;
+ 	std::mutex shaderCompileMutex_;
+ 
+diff --git a/Common/GPU/Vulkan/VulkanRenderManager.cpp b/Common/GPU/Vulkan/VulkanRenderManager.cpp
+index 7a6719ef2f..3a164d2133 100644
+--- a/Common/GPU/Vulkan/VulkanRenderManager.cpp
++++ b/Common/GPU/Vulkan/VulkanRenderManager.cpp
+@@ -137,7 +137,9 @@ bool VKRGraphicsPipeline::Create(VulkanContext *vulkan, VkRenderPass compatibleR
+ 	std::unique_lock<std::mutex> compileLock = vulkan->LockShaderCompile();
+ 	double start = time_now_d();
+ 	VkPipeline vkpipeline;
+-	VkResult result = vkCreateGraphicsPipelines(vulkan->GetDevice(), desc->pipelineCache, 1, &pipe, nullptr, &vkpipeline);
++	// Helper pipelines can outlive a game. Don't store its cache in the descriptor.
++	VkPipelineCache cache = desc->pipelineCache ? desc->pipelineCache : vulkan->GetFallbackPipelineCache();
++	VkResult result = vkCreateGraphicsPipelines(vulkan->GetDevice(), cache, 1, &pipe, nullptr, &vkpipeline);
+ 	if (compileLock.owns_lock()) {
+ 		compileLock.unlock();
+ 	}
+diff --git a/GPU/Vulkan/PipelineManagerVulkan.cpp b/GPU/Vulkan/PipelineManagerVulkan.cpp
+index c5963f5180..3f75798710 100644
+--- a/GPU/Vulkan/PipelineManagerVulkan.cpp
++++ b/GPU/Vulkan/PipelineManagerVulkan.cpp
+@@ -1,12 +1,13 @@
+ #include <cstdlib>
+ #include <cstring>
+-#include "Common/TimeUtil.h"
+ #include <memory>
+ #include <set>
+ #include "Common/Profiler/Profiler.h"
+ 
+ #include "Common/Log.h"
+ #include "Common/StringUtils.h"
++#include "Common/TimeUtil.h"
++#include "Core/Config.h"
+ #include "Common/Data/Text/StringWriter.h"
+ #include "Common/GPU/Vulkan/VulkanContext.h"
+ #include "GPU/Vulkan/PipelineManagerVulkan.h"
+@@ -40,8 +41,7 @@ PipelineManagerVulkan::~PipelineManagerVulkan() {
+ 	});
+ 
+ 	Clear();
+-	if (pipelineCache_ != VK_NULL_HANDLE)
+-		vulkan_->Delete().QueueDeletePipelineCache(pipelineCache_);
++	ReleasePipelineCache();
+ 	vulkan_ = nullptr;
+ }
+ 
+@@ -65,11 +65,19 @@ void PipelineManagerVulkan::InvalidateMSAAPipelines() {
+ 	});
+ }
+ 
+-void PipelineManagerVulkan::DeviceLost() {
++void PipelineManagerVulkan::ReleasePipelineCache() {
++	if (pipelineCache_) {
++		if (vulkan_->GetFallbackPipelineCache() == pipelineCache_) {
++			vulkan_->SetFallbackPipelineCache(VK_NULL_HANDLE);
++		}
++		vulkan_->Delete().QueueDeletePipelineCache(pipelineCache_);
++	}
+ 	loadedDriverCache_ = false;
++}
++
++void PipelineManagerVulkan::DeviceLost() {
+ 	Clear();
+-	if (pipelineCache_ != VK_NULL_HANDLE)
+-		vulkan_->Delete().QueueDeletePipelineCache(pipelineCache_);
++	ReleasePipelineCache();
+ 	vulkan_ = nullptr;
+ }
+ 
+@@ -366,10 +374,8 @@ static VulkanPipeline *CreateVulkanPipeline(VulkanRenderManager *renderManager,
+ }
+ 
+ VulkanPipeline *PipelineManagerVulkan::GetOrCreatePipeline(VulkanRenderManager *renderManager, ShaderManagerVulkan *shaderManager, VKRPipelineLayout *layout, const VulkanPipelineRasterStateKey &rasterKey, const DecVtxFormat *decFmt, VShaderID vid, FShaderID fid, bool useHwTransform, u32 variantBitmask, int multiSampleLevel, bool cacheLoad) {
+-	if (!pipelineCache_) {
+-		VkPipelineCacheCreateInfo pc{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+-		VkResult res = vkCreatePipelineCache(vulkan_->GetDevice(), &pc, nullptr, &pipelineCache_);
+-		_assert_(VK_SUCCESS == res);
++	if (!pipelineCache_ && !InitPipelineCache(Path())) {
++		return nullptr;
+ 	}
+ 
+ 	VulkanPipelineKey key{};
+@@ -684,12 +690,14 @@ bool PipelineManagerVulkan::InitPipelineCache(const Path &filename) {
+ 
+ 	const auto &props = vulkan_->GetPhysicalDeviceProperties().properties;
+ 	VkPipelineCacheCreateInfo pc{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+-	if (DriverCacheEnabled(props)) {
++	const bool shareCache = DriverCacheEnabled(props) && g_Config.bShaderCache;
++	if (shareCache && filename.Valid()) {
+ 		auto data = ReadDriverCache(filename.WithExtraExtension(".driver"), props);
+ 		if (!data.empty()) {
+ 			pc.pInitialData = data.data();
+ 			pc.initialDataSize = data.size();
+ 			if (vkCreatePipelineCache(vulkan_->GetDevice(), &pc, nullptr, &pipelineCache_) == VK_SUCCESS) {
++				vulkan_->SetFallbackPipelineCache(pipelineCache_);
+ 				loadedDriverCache_ = true;
+ 				driverCacheChecksum_ = XXH3_64bits(data.data(), data.size());
+ 				INFO_LOG(Log::G3D, "Loaded Vulkan driver cache (%u bytes)", (uint32_t)data.size());
+@@ -707,6 +715,9 @@ bool PipelineManagerVulkan::InitPipelineCache(const Path &filename) {
+ 		WARN_LOG(Log::G3D, "vkCreatePipelineCache failed (%08x)", (u32)result);
+ 		return false;
+ 	}
++	if (shareCache) {
++		vulkan_->SetFallbackPipelineCache(pipelineCache_);
++	}
+ 	return true;
+ }
+ 
+diff --git a/GPU/Vulkan/PipelineManagerVulkan.h b/GPU/Vulkan/PipelineManagerVulkan.h
+index 01014e34fc..5999488de5 100644
+--- a/GPU/Vulkan/PipelineManagerVulkan.h
++++ b/GPU/Vulkan/PipelineManagerVulkan.h
+@@ -111,6 +111,7 @@ class PipelineManagerVulkan {
+ 
+ private:
+ 	bool InitPipelineCache(const Path &filename);
++	void ReleasePipelineCache();
+ 	bool loadedDriverCache_ = false;
+ 	uint64_t driverCacheChecksum_ = 0;
+ 	DenseHashMap<VulkanPipelineKey, VulkanPipeline *> pipelines_;

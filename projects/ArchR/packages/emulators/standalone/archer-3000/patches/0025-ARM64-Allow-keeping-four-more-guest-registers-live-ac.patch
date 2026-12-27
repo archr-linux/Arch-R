@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 16:26:21 -0300
+Subject: [PATCH 25/63] ARM64: Allow keeping four more guest registers live
+ across JIT blocks
+
+
+diff --git a/Core/MIPS/ARM64/Arm64IRAsm.cpp b/Core/MIPS/ARM64/Arm64IRAsm.cpp
+index 55731c4e9e..4400b401bf 100644
+--- a/Core/MIPS/ARM64/Arm64IRAsm.cpp
++++ b/Core/MIPS/ARM64/Arm64IRAsm.cpp
+@@ -217,7 +217,7 @@ void Arm64JitBackend::GenerateFixedCode(MIPSState *mipsState) {
+ 				MOV(W0, DOWNCOUNTREG);
+ 				MOV(X1, MEMBASEREG);
+ 				MOV(X2, JITBASEREG);
+-				QuickCallFunction(SCRATCH1_64, &ShowPC);
++				CallPreservingStaticGPRs(SCRATCH1_64, &ShowPC);
+ 			}
+ 
+ 			MovFromPC(SCRATCH1);
+@@ -232,13 +232,14 @@ void Arm64JitBackend::GenerateFixedCode(MIPSState *mipsState) {
+ 				BR(SCRATCH1_64);
+ 			SetJumpTarget(skipJump);
+ 
+-			// No block found, let's jit.  We don't need to save static regs, they're all callee saved.
++			// No block found. Keep guest registers live across compilation.
+ 			// A replacement hook's block shadow entry jumps here too (GetBlockShadowHookValue()). JitAt
+ 			// replaces it with the new block's entry, and destroying that block puts the hook value back.
+ 			hooks_.blockShadowHook = GetCodePtr();
+ 			RestoreRoundingMode(true);
+ 			WriteDebugProfilerStatus(IRProfilerStatus::COMPILING);
+-			QuickCallFunctionR(SCRATCH1_64, &MIPSComp::JitAt, CTXREG);
++			MOV(X0, CTXREG);
++			CallPreservingStaticGPRs(SCRATCH1_64, &MIPSComp::JitAt);
+ 			WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
+ 			ApplyRoundingMode(true);
+ 
+diff --git a/Core/MIPS/ARM64/Arm64IRCompFPU.cpp b/Core/MIPS/ARM64/Arm64IRCompFPU.cpp
+index b71363a076..3f495ba327 100644
+--- a/Core/MIPS/ARM64/Arm64IRCompFPU.cpp
++++ b/Core/MIPS/ARM64/Arm64IRCompFPU.cpp
+@@ -530,7 +530,7 @@ void Arm64JitBackend::CompIR_FSpecial(IRInst inst) {
+ 			int offset = offsetof(MIPSState, f) + inst.src1 * 4;
+ 			fp_.LDR(32, INDEX_UNSIGNED, S0, CTXREG, offset);
+ 		}
+-		QuickCallFunction(SCRATCH2_64, func);
++		CallPreservingStaticGPRs(SCRATCH2_64, func);
+ 
+ 		regs_.MapFPR(inst.dest, MIPSMap::NOINIT);
+ 		// If it's already F10, we're done - MapReg doesn't actually overwrite the reg in that case.
+@@ -591,7 +591,7 @@ void Arm64JitBackend::CompIR_FSpecial(IRInst inst) {
+ 		} else {
+ 			fp_.LDR(32, INDEX_UNSIGNED, S0, CTXREG, offsetof(MIPSState, f) + inst.src1 * 4);
+ 		}
+-		QuickCallFunction(SCRATCH2_64, &vfpu_sincos_packed);
++		CallPreservingStaticGPRs(SCRATCH2_64, &vfpu_sincos_packed);
+ 		regs_.MapVec2(inst.dest, MIPSMap::NOINIT);
+ 		fp_.FMOV(regs_.FD(inst.dest), D0);
+ 		WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
+diff --git a/Core/MIPS/ARM64/Arm64IRCompSystem.cpp b/Core/MIPS/ARM64/Arm64IRCompSystem.cpp
+index af74f36391..cf44faf0d5 100644
+--- a/Core/MIPS/ARM64/Arm64IRCompSystem.cpp
++++ b/Core/MIPS/ARM64/Arm64IRCompSystem.cpp
+@@ -90,9 +90,12 @@ void Arm64JitBackend::CompIR_Breakpoint(IRInst inst) {
+ 	case IROp::Breakpoint:
+ 	{
+ 		FlushAll();
++		// FlushAll leaves static values in host registers. Publish them for conditions.
+ 		// Note: the constant could be a delay slot.
+ 		MOVI2R(W0, inst.constant);
+-		QuickCallFunction(SCRATCH2_64, &IRRunBreakpoint);
++		if (regs_.HasExtraStaticGPRs())
++			SaveStaticRegisters();
++		CallPreservingStaticGPRs(SCRATCH2_64, &IRRunBreakpoint);
+ 
+ 		ptrdiff_t distance = dispatcherCheckCoreState_ - GetCodePointer();
+ 		if (distance >= -0x100000 && distance < 0x100000) {
+@@ -128,7 +131,9 @@ void Arm64JitBackend::CompIR_Breakpoint(IRInst inst) {
+ 
+ 				MOVI2R(W0, checkedPC);
+ 				MOVI2R(W1, iaddr);
+-				QuickCallFunction(SCRATCH2_64, &IRRunMemCheck);
++				if (regs_.HasExtraStaticGPRs())
++					SaveStaticRegisters();
++				CallPreservingStaticGPRs(SCRATCH2_64, &IRRunMemCheck);
+ 
+ 				ptrdiff_t distance = dispatcherCheckCoreState_ - GetCodePointer();
+ 				if (distance >= -0x100000 && distance < 0x100000) {
+@@ -183,7 +188,9 @@ void Arm64JitBackend::CompIR_Breakpoint(IRInst inst) {
+ 
+ 			MOVI2R(W0, checkedPC);
+ 			MOV(W1, SCRATCH1);
+-			QuickCallFunction(SCRATCH2_64, &IRRunMemCheck);
++			if (regs_.HasExtraStaticGPRs())
++				SaveStaticRegisters();
++			CallPreservingStaticGPRs(SCRATCH2_64, &IRRunMemCheck);
+ 
+ 			ptrdiff_t distance = dispatcherCheckCoreState_ - GetCodePointer();
+ 			if (distance >= -0x100000 && distance < 0x100000) {
+@@ -445,7 +452,9 @@ void Arm64JitBackend::CompIR_ValidateAddress(IRInst inst) {
+ 	MOVI2R(W1, alignment);
+ 	MOVI2R(W2, isWrite ? 1 : 0);
+ 	MOVP2R(X3, mips_);
+-	QuickCallFunction(SCRATCH2, &ReportBadAddress);
++	if (regs_.HasExtraStaticGPRs())
++		SaveStaticRegisters();
++	CallPreservingStaticGPRs(SCRATCH2_64, &ReportBadAddress);
+ 	// Nonzero when the core stopped. Otherwise the access was ignored, and goes ahead as with fast
+ 	// memory: returning to the dispatcher here would only run the block again, into the same access.
+ 	FixupBranch ignored = CBZ(W0);
+diff --git a/Core/MIPS/ARM64/Arm64IRJit.h b/Core/MIPS/ARM64/Arm64IRJit.h
+index 5f7f702359..857ff76556 100644
+--- a/Core/MIPS/ARM64/Arm64IRJit.h
++++ b/Core/MIPS/ARM64/Arm64IRJit.h
+@@ -74,6 +74,24 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
+ 
+ 	void SaveStaticRegisters();
+ 	void LoadStaticRegisters();
++
++	// For host calls that leave guest state live. Calls that can change
++	// MIPSState use SaveStaticRegisters and LoadStaticRegisters instead.
++	template <typename Func>
++	void CallPreservingStaticGPRs(Arm64Gen::ARM64Reg scratch, Func func) {
++		using namespace Arm64Gen;
++		if (regs_.HasExtraStaticGPRs()) {
++			// Keep all 64 bits, including any cached host pointer.
++			STP(INDEX_PRE, X12, X13, SP, -32);
++			STP(INDEX_SIGNED, X14, X15, SP, 16);
++		}
++		QuickCallFunction(scratch, func);
++		if (regs_.HasExtraStaticGPRs()) {
++			LDP(INDEX_SIGNED, X14, X15, SP, 16);
++			LDP(INDEX_POST, X12, X13, SP, 32);
++		}
++	}
++
+ 	// Calls the multi-dot routine for terms terms, keeping the guest state in the registers it clobbers.
+ 	void CallVfpuMultiDot(int terms);
+ 
+diff --git a/Core/MIPS/ARM64/Arm64IRRegCache.cpp b/Core/MIPS/ARM64/Arm64IRRegCache.cpp
+index 8c74b8cc61..d46432d841 100644
+--- a/Core/MIPS/ARM64/Arm64IRRegCache.cpp
++++ b/Core/MIPS/ARM64/Arm64IRRegCache.cpp
+@@ -19,6 +19,9 @@
+ // In other words, PPSSPP_ARCH(ARM64) || DISASM_ALL.
+ #if PPSSPP_ARCH(ARM64) || (PPSSPP_PLATFORM(WINDOWS) && !defined(__LIBRETRO__))
+ 
++#include <cstdlib>
++#include <cstring>
++
+ #ifndef offsetof
+ #include <cstddef>
+ #endif
+@@ -46,6 +49,10 @@ Arm64IRRegCache::Arm64IRRegCache(MIPSComp::JitOptions *jo)
+ void Arm64IRRegCache::Init(ARM64XEmitter *emitter, ARM64FloatEmitter *fp) {
+ 	emit_ = emitter;
+ 	fp_ = fp;
++#if PPSSPP_PLATFORM(LINUX) && PPSSPP_ARCH(ARM64) && !PPSSPP_PLATFORM(ANDROID)
++	const char *extra = std::getenv("PPSSPP_ARM64_EXTRA_GPRS");
++	extraStaticGPRs_ = jo_->useStaticAlloc && extra && !std::strcmp(extra, "1");
++#endif
+ }
+ 
+ const int *Arm64IRRegCache::GetAllocationOrder(MIPSLoc type, MIPSMap flags, int &count, int &base) const {
+@@ -53,8 +60,8 @@ const int *Arm64IRRegCache::GetAllocationOrder(MIPSLoc type, MIPSMap flags, int
+ 		// See register alloc remarks in Arm64Asm.cpp.
+ 		base = W0;
+ 
+-		// W19-W23 are most suitable for static allocation. Those that are chosen for static allocation
+-		// should be omitted here and added in GetStaticAllocations.
++		// W19-W24 are callee-saved. Keep W12-W15 last so they can be
++		// reserved together for the extra mappings in GetStaticAllocations.
+ 		static const int allocationOrder[] = {
+ 			W19, W20, W21, W22, W23, W24, W0, W1, W2, W3, W4, W5, W6, W7, W8, W9, W10, W11, W12, W13, W14, W15,
+ 		};
+@@ -63,7 +70,7 @@ const int *Arm64IRRegCache::GetAllocationOrder(MIPSLoc type, MIPSMap flags, int
+ 		};
+ 
+ 		if (jo_->useStaticAlloc) {
+-			count = ARRAY_SIZE(allocationOrderStaticAlloc);
++			count = ARRAY_SIZE(allocationOrderStaticAlloc) - (extraStaticGPRs_ ? EXTRA_GPRS : 0);
+ 			return allocationOrderStaticAlloc;
+ 		}
+ 		count = ARRAY_SIZE(allocationOrder);
+@@ -101,10 +108,15 @@ const Arm64IRRegCache::StaticAllocation *Arm64IRRegCache::GetStaticAllocations(i
+ 		{ MIPS_REG_A0, W22, MIPSLoc::REG },
+ 		{ MIPS_REG_A1, W23, MIPSLoc::REG },
+ 		{ MIPS_REG_RA, W24, MIPSLoc::REG },
++		// Caller-saved. CallPreservingStaticGPRs protects these across host calls.
++		{ MIPS_REG_A2, W12, MIPSLoc::REG },
++		{ MIPS_REG_A3, W13, MIPSLoc::REG },
++		{ MIPS_REG_S0, W14, MIPSLoc::REG },
++		{ MIPS_REG_S1, W15, MIPSLoc::REG },
+ 	};
+ 
+ 	if (jo_->useStaticAlloc) {
+-		count = ARRAY_SIZE(allocs);
++		count = ARRAY_SIZE(allocs) - (extraStaticGPRs_ ? 0 : EXTRA_GPRS);
+ 		return allocs;
+ 	}
+ 	return IRNativeRegCacheBase::GetStaticAllocations(count);
+@@ -220,6 +232,8 @@ void Arm64IRRegCache::FlushBeforeCall() {
+ 	
+ 	// Alright, now go through any that didn't get flushed with STP.
+ 	for (int i = 0; i < 19; ++i) {
++		if (extraStaticGPRs_ && i >= 12 && i <= 15)
++			continue;
+ 		FlushNativeReg(GPRToNativeReg(ARM64Reg(W0 + i)));
+ 	}
+ 	FlushNativeReg(GPRToNativeReg(W30));
+diff --git a/Core/MIPS/ARM64/Arm64IRRegCache.h b/Core/MIPS/ARM64/Arm64IRRegCache.h
+index a2dd8d2713..aa5c6b4367 100644
+--- a/Core/MIPS/ARM64/Arm64IRRegCache.h
++++ b/Core/MIPS/ARM64/Arm64IRRegCache.h
+@@ -86,6 +86,7 @@ class Arm64IRRegCache : public IRNativeRegCacheBase {
+ 
+ 	// These are called once on startup to generate functions, that you should then call.
+ 	void EmitLoadStaticRegisters();
++	bool HasExtraStaticGPRs() const { return extraStaticGPRs_; }
+ 	void EmitSaveStaticRegisters();
+ 
+ protected:
+@@ -110,6 +111,8 @@ class Arm64IRRegCache : public IRNativeRegCacheBase {
+ 	Arm64Gen::ARM64Reg FromNativeReg(IRNativeReg r);
+ 	Arm64Gen::ARM64Reg FromNativeReg64(IRNativeReg r);
+ 
++	static constexpr int EXTRA_GPRS = 4;
++	bool extraStaticGPRs_ = false;
+ 	Arm64Gen::ARM64XEmitter *emit_ = nullptr;
+ 	Arm64Gen::ARM64FloatEmitter *fp_ = nullptr;
+ 

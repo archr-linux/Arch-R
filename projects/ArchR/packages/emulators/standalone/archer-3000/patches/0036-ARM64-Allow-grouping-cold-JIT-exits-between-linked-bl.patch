@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 00:56:01 -0300
+Subject: [PATCH 36/63] ARM64: Allow grouping cold JIT exits between linked
+ blocks on Linux
+
+
+diff --git a/Core/MIPS/ARM64/Arm64IRJit.cpp b/Core/MIPS/ARM64/Arm64IRJit.cpp
+index 7c8da1e253..7cedcd1612 100644
+--- a/Core/MIPS/ARM64/Arm64IRJit.cpp
++++ b/Core/MIPS/ARM64/Arm64IRJit.cpp
+@@ -20,6 +20,8 @@
+ #if PPSSPP_ARCH(ARM64) || (PPSSPP_PLATFORM(WINDOWS) && !defined(__LIBRETRO__))
+ 
+ #include <cstddef>
++#include <cstdlib>
++#include <cstring>
+ #include <map>
+ #include "Core/MemMap.h"
+ #include "Core/MIPS/MIPSTables.h"
+@@ -46,6 +48,12 @@ static constexpr int MIN_BLOCK_NORMAL_LEN = 12;
+ // As long as we can fit a B, we should be fine.
+ static constexpr int MIN_BLOCK_EXIT_LEN = 4;
+ 
++// Two moves for the guest PC and one branch. Keep enough headroom for
++// WriteDebugPC before the signed 14-bit word offset of TBNZ runs out.
++static constexpr int STUB_BYTES = 12;
++static constexpr int STUB_POOL_BYTES = 128 * STUB_BYTES;
++static constexpr int STUB_MAX_DISTANCE = 32000;
++
+ Arm64JitBackend::Arm64JitBackend(JitOptions &jitopt)
+ 	: jo(jitopt), regs_(&jo), fp_(this) {
+ 	// Automatically disable incompatible options. Pointerify also depends on the CPU's memory base,
+@@ -59,6 +67,11 @@ Arm64JitBackend::Arm64JitBackend(JitOptions &jitopt)
+ 	AllocCodeSpace(NATIVE_CODE_SPACE_SIZE);
+ 
+ 	regs_.Init(this, &fp_);
++#if PPSSPP_PLATFORM(LINUX) && PPSSPP_ARCH(ARM64) && !PPSSPP_PLATFORM(ANDROID)
++	// Stubs are filled after earlier blocks on the same page have been finalized.
++	const char *stubs = std::getenv("PPSSPP_ARM64_COLD_STUBS");
++	useColdStubs_ = stubs && std::strcmp(stubs, "1") == 0 && !PlatformIsWXExclusive();
++#endif
+ }
+ 
+ Arm64JitBackend::~Arm64JitBackend() {
+@@ -172,11 +185,25 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
+ 	if (jo.enableBlocklink && !jo.useBackJump) {
+ 		// Keep the timeout stub close enough for a single TBNZ even on large blocks.
+ 		// Linked branches enter below it and normally fall through into the block.
+-		const u8 *expired = GetCodePointer();
+-		MOVI2R(SCRATCH1, startPC);
+-		B(outerLoopPCInSCRATCH1_);
++		const u8 *expired = nullptr;
++		u16 prefixSize = 0;
++		if (useColdStubs_ && GetSpaceLeft() > 0x2000) {
++			// Only reserve space between blocks. Exits can use leftover slots.
++			const int here = (int)GetOffset(GetCodePointer());
++			if (nextStubOffset_ == stubEndOffset_ || here - nextStubOffset_ >= STUB_MAX_DISTANCE) {
++				nextStubOffset_ = here;
++				stubEndOffset_ = here + STUB_POOL_BYTES;
++				ReserveCodeSpace(STUB_POOL_BYTES);
++			}
++			expired = WriteColdStub(startPC, outerLoopPCInSCRATCH1_);
++		} else {
++			expired = GetCodePointer();
++			MOVI2R(SCRATCH1, startPC);
++			B(outerLoopPCInSCRATCH1_);
++			prefixSize = (u16)(GetCodePointer() - expired);
++		}
+ 
+-		SetBlockCheckedOffset(block_num, (int)GetOffset(GetCodePointer()), (u16)(GetCodePointer() - expired));
++		SetBlockCheckedOffset(block_num, (int)GetOffset(GetCodePointer()), prefixSize);
+ 		wroteCheckedOffset = true;
+ 
+ 		WriteDebugPC(startPC);
+@@ -311,6 +338,18 @@ void Arm64JitBackend::FlushPendingIcache() {
+ 	numPendingFlushes_ = 0;
+ }
+ 
++const u8 *Arm64JitBackend::WriteColdStub(u32 pc, const u8 *target) {
++	_dbg_assert_(nextStubOffset_ + STUB_BYTES <= stubEndOffset_);
++	const u8 *stub = GetBasePtr() + nextStubOffset_;
++	nextStubOffset_ += STUB_BYTES;
++	ARM64XEmitter writer(stub, GetWritablePtrFromCodePtr(stub));
++	writer.MOVI2R(SCRATCH1, pc);
++	writer.B(target);
++	_dbg_assert_(writer.GetCodePointer() <= stub + STUB_BYTES);
++	AddPendingIcacheFlush(stub, writer.GetCodePointer());
++	return stub;
++}
++
+ void Arm64JitBackend::WriteConstExit(uint32_t pc) {
+ 	int block_num = FindBlockByStart(pc);
+ 	const IRNativeBlock *nativeBlock = GetNativeBlock(block_num);
+@@ -318,6 +357,9 @@ void Arm64JitBackend::WriteConstExit(uint32_t pc) {
+ 	int exitStart = (int)GetOffset(GetCodePointer());
+ 	if (block_num >= 0 && jo.enableBlocklink && nativeBlock && nativeBlock->checkedOffset != 0) {
+ 		B(GetBasePtr() + nativeBlock->checkedOffset);
++	} else if (useColdStubs_ && jo.enableBlocklink && !jo.useBackJump && nextStubOffset_ < stubEndOffset_) {
++		// Once linked, OverwriteExit replaces this one branch in place.
++		B(WriteColdStub(pc, dispatcherPCInSCRATCH1_));
+ 	} else {
+ 		MOVI2R(SCRATCH1, pc);
+ 		B(dispatcherPCInSCRATCH1_);
+@@ -445,6 +487,8 @@ bool Arm64JitBackend::DescribeCodePtr(const u8 *ptr, std::string &name) const {
+ }
+ 
+ void Arm64JitBackend::ClearAllBlocks() {
++	nextStubOffset_ = 0;
++	stubEndOffset_ = 0;
+ 	const size_t end = ClearCodeSpace(jitStartOffset_);
+ 	// Whatever was pending is in there.
+ 	numPendingFlushes_ = 0;
+diff --git a/Core/MIPS/ARM64/Arm64IRJit.h b/Core/MIPS/ARM64/Arm64IRJit.h
+index 857ff76556..616d10f1ac 100644
+--- a/Core/MIPS/ARM64/Arm64IRJit.h
++++ b/Core/MIPS/ARM64/Arm64IRJit.h
+@@ -99,6 +99,7 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
+ 	void FlushAll();
+ 
+ 	void WriteConstExit(uint32_t pc);
++	const u8 *WriteColdStub(u32 pc, const u8 *target);
+ 	void OverwriteExit(int srcOffset, int len, int block_num) override;
+ 
+ 	void CompIR_Arith(IRInst inst) override;
+@@ -203,6 +204,9 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
+ 	void *unwindTable_ = nullptr;
+ 
+ 	int jitStartOffset_ = 0;
++	bool useColdStubs_ = false;
++	int nextStubOffset_ = 0;
++	int stubEndOffset_ = 0;
+ 	int compilingBlockNum_ = -1;
+ 	// The block's instructions while compiling, for looking at the next one.
+ 	const IRInst *compilingInsts_ = nullptr;

@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 14:31:31 -0300
+Subject: [PATCH 21/63] SAS: Keep stereo mix buffers and grain length local to
+ the voice loop
+
+
+diff --git a/Core/HW/SasAudio.cpp b/Core/HW/SasAudio.cpp
+index 535b255752..f982ac45b2 100644
+--- a/Core/HW/SasAudio.cpp
++++ b/Core/HW/SasAudio.cpp
+@@ -646,7 +646,11 @@ void SasInstance::MixVoice(SasVoice &voice) {
+ 		const int volumeRight = voice.volumeRight;
+ 		const int effectLeft = voice.effectLeft;
+ 		const int effectRight = voice.effectRight;
+-		for (int i = delay; i < grainSize; i++) {
++		// Keep the buffer addresses and loop bound in registers across stereo writes.
++		int *const mix = mixBuffer;
++		int *const send = sendBuffer;
++		const int end = grainSize;
++		for (int i = delay; i < end; i++) {
+ 			const int16_t *s = mixTemp_ + (sampleFrac >> PSP_SAS_PITCH_BASE_SHIFT);
+ 
+ 			// Two-tap linear interpolation. The hardware does the same, unlike the PSX there's no bicubic lookup table etc.
+@@ -670,10 +674,10 @@ void SasInstance::MixVoice(SasVoice &voice) {
+ 			// We mix into this 32-bit temp buffer and clip in a second loop
+ 			// Ideally, the shift right should be there too but for now I'm concerned about
+ 			// not overflowing.
+-			mixBuffer[i * 2] += (sample * volumeLeft) >> 12;
+-			mixBuffer[i * 2 + 1] += (sample * volumeRight) >> 12;
+-			sendBuffer[i * 2] += sample * effectLeft >> 12;
+-			sendBuffer[i * 2 + 1] += sample * effectRight >> 12;
++			mix[i * 2] += (sample * volumeLeft) >> 12;
++			mix[i * 2 + 1] += (sample * volumeRight) >> 12;
++			send[i * 2] += sample * effectLeft >> 12;
++			send[i * 2 + 1] += sample * effectRight >> 12;
+ 		}
+ 
+ 		voice.resampleHist[0] = mixTemp_[tempPos - 2];

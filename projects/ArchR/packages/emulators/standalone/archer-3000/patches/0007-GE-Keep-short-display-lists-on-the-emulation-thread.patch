@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 09:00:20 -0300
+Subject: [PATCH 07/63] GE: Keep short display lists on the emulation thread
+
+
+diff --git a/GPU/GPUCommon.cpp b/GPU/GPUCommon.cpp
+index 6e9e152d0b..48a12b7095 100644
+--- a/GPU/GPUCommon.cpp
++++ b/GPU/GPUCommon.cpp
+@@ -179,6 +179,28 @@ void GPUCommon::WorkerService() {
+ 		ProcessDLQueue();
+ }
+ 
++// How many commands can run from pc: up to the stall, and never past the end of memory.
++static int ListDowncount(u32 pc, u32 stall) {
++	const u32 toStall = stall == 0 ? 0x0FFFFFFF : (stall - pc) / 4;
++	return (int)std::min(toStall, std::min(Memory::MaxSizeAtAddress(pc) / 4, (u32)0x0FFFFFFF));
++}
++
++// At two cycles per instruction, a short list can reach END within the cost of
++// sceGeListEnQueue itself. Keep such work local so the interrupt is scheduled
++// before the CPU returns to the game. Bound the lookahead by the stall and
++// memory range, and stop at branches instead of speculating about their targets.
++static bool IsShortList(const DisplayList &list) {
++	constexpr int lookahead = 256;
++	if (!Memory::IsValidAddress(list.pc) || ListDowncount(list.pc, list.stall) <= lookahead)
++		return true;
++	for (int i = 0; i < lookahead; ++i) {
++		const u32 cmd = Memory::ReadUnchecked_U32(list.pc + i * 4) >> 24;
++		if (cmd >= GE_CMD_JUMP && cmd <= GE_CMD_END)
++			return cmd == GE_CMD_END;
++	}
++	return false;
++}
++
+ void GPUCommon::WorkerKick() {
+ 	if (workerMode_ == 0) {
+ 		ProcessDLQueue();
+@@ -186,7 +208,8 @@ void GPUCommon::WorkerKick() {
+ 	}
+ 	emuThreadId_ = std::this_thread::get_id();
+ 	const bool fast = !(dumpThisFrame_ || recorder_.IsActive() || NeedsSlowInterpreter() || breakpoints_.HasBreakpoints());
+-	if (!fast || workerYielded_) {
++	// Mode 2 always measures the handoff, even for a tiny list.
++	if (!fast || workerYielded_ || (workerMode_ != 2 && !dlQueue.empty() && IsShortList(dls[dlQueue.front()]))) {
+ 		ProcessDLQueue();
+ 		return;
+ 	}
+@@ -1036,12 +1059,6 @@ bool GPUCommon::SlowRunLoop(DisplayList &list) {
+ 	return true;
+ }
+ 
+-// How many commands can run from pc: up to the stall, and never past the end of memory.
+-static int ListDowncount(u32 pc, u32 stall) {
+-	const u32 toStall = stall == 0 ? 0x0FFFFFFF : (stall - pc) / 4;
+-	return (int)std::min(toStall, std::min(Memory::MaxSizeAtAddress(pc) / 4, (u32)0x0FFFFFFF));
+-}
+-
+ // The newPC parameter is used for jumps, we don't count cycles between.
+ void GPUCommon::UpdatePC(u32 currentPC, u32 newPC) {
+ 	// Rough estimate, 2 CPU ticks (it's double the clock rate) per GPU instruction.

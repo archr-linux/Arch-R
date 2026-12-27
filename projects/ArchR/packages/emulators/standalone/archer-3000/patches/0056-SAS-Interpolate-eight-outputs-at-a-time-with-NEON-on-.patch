@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 16:29:06 -0300
+Subject: [PATCH 56/63] SAS: Interpolate eight outputs at a time with NEON on
+ Linux ARM64
+
+
+diff --git a/Core/HW/SasAudio.cpp b/Core/HW/SasAudio.cpp
+index e701b12621..b2ab886521 100644
+--- a/Core/HW/SasAudio.cpp
++++ b/Core/HW/SasAudio.cpp
+@@ -626,7 +626,56 @@ u32 SasInstance::MixSamples(SasVoice &voice, int delay, int voicePitch, u32 samp
+ 
+ 		const int32x4_t volume = {volumeLeft, volumeRight, volumeLeft, volumeRight};
+ 		const int32x4_t effect = {effectLeft, effectRight, effectLeft, effectRight};
++		auto accumulate = [](int *buf, int32x4_t stereo, int32x4_t gains) {
++			vst1q_s32(buf, vsraq_n_s32(vld1q_s32(buf), vmulq_s32(stereo, gains), 12));
++		};
++		auto mixFour = [&](int index, int32x4_t samples) {
++			const int32x4_t levels = constant ? vdupq_n_s32(initialGain) : vld1q_s32(envelopeGains + (index - delay));
++			const int32x4_t scaled = vrshrq_n_s32(vmulq_s32(samples, levels), 15);
++			const int32x4_t lo = vzip1q_s32(scaled, scaled);
++			const int32x4_t hi = vzip2q_s32(scaled, scaled);
++			accumulate(mix + index * 2, lo, volume);
++			accumulate(mix + index * 2 + 4, hi, volume);
++			if constexpr (mixSend) {
++				accumulate(send + index * 2, lo, effect);
++				accumulate(send + index * 2 + 4, hi, effect);
++			}
++		};
++
++		// When pitch is at most 1x, eight outputs span at most eight input
++		// positions, each needing its right neighbor. Keep both loads within
++		// the samples filled by MixVoice, including the two history samples.
+ 		const u32 pitch = voicePitch;
++		const u32 steps = (sampleFrac + pitch * (end - i)) >> PSP_SAS_PITCH_BASE_SHIFT;
++		if (pitch <= PSP_SAS_PITCH_BASE && vectorCount >= 8 && steps >= 7) {
++			const uint16x8_t lanes = {0, 1, 2, 3, 4, 5, 6, 7};
++			const uint16x8_t offsets = vmulq_n_u16(lanes, pitch);
++			const uint16x8_t mask = vdupq_n_u16(PSP_SAS_PITCH_MASK);
++			const int16x8_t one = vdupq_n_s16(PSP_SAS_PITCH_BASE);
++			for (; i + 7 < end; i += 8) {
++				// Slide back near the end. Every relative index still fits in 0..7.
++				const u32 base = std::min(sampleFrac >> PSP_SAS_PITCH_BASE_SHIFT, steps - 7);
++				const u32 relative = sampleFrac - (base << PSP_SAS_PITCH_BASE_SHIFT);
++				const uint16x8_t positions = vaddq_u16(offsets, vdupq_n_u16(relative));
++				const uint16x8_t indices = vshrq_n_u16(positions, PSP_SAS_PITCH_BASE_SHIFT);
++				// Byte indices 2*j and 2*j+1 select one little-endian sample.
++				const uint8x16_t bytes = vreinterpretq_u8_u16(vmlaq_n_u16(vdupq_n_u16(0x0100), indices, 0x0202));
++				const int16x8_t a = vreinterpretq_s16_u8(vqtbl1q_u8(vreinterpretq_u8_s16(vld1q_s16(mixTemp_ + base)), bytes));
++				const int16x8_t b = vreinterpretq_s16_u8(vqtbl1q_u8(vreinterpretq_u8_s16(vld1q_s16(mixTemp_ + base + 1)), bytes));
++				sampleFrac += 8 * pitch;
++
++				// a - floor((a - b) * f / 4096) rounds the weighted sum up,
++				// including for negative samples. Widen before multiplying.
++				const int16x8_t f = vreinterpretq_s16_u16(vandq_u16(positions, mask));
++				const int16x8_t inv = vsubq_s16(one, f);
++				const int32x4_t low = vmlal_s16(vmull_s16(vget_low_s16(a), vget_low_s16(inv)), vget_low_s16(b), vget_low_s16(f));
++				const int32x4_t high = vmlal_high_s16(vmull_high_s16(a, inv), b, f);
++				const int32x4_t bias = vdupq_n_s32(PSP_SAS_PITCH_MASK);
++				mixFour(i, vshrq_n_s32(vaddq_s32(low, bias), PSP_SAS_PITCH_BASE_SHIFT));
++				mixFour(i + 4, vshrq_n_s32(vaddq_s32(high, bias), PSP_SAS_PITCH_BASE_SHIFT));
++			}
++		}
++
+ 		const uint32x4_t start = {sampleFrac, sampleFrac + pitch, sampleFrac + 2 * pitch, sampleFrac + 3 * pitch};
+ 		const uint32x4_t mask = vdupq_n_u32(PSP_SAS_PITCH_MASK);
+ 		uint32x4_t fractions = vandq_u32(start, mask);
+@@ -638,9 +687,6 @@ u32 SasInstance::MixSamples(SasVoice &voice, int delay, int voicePitch, u32 samp
+ 			memcpy(&pair, mixTemp_ + (pos >> PSP_SAS_PITCH_BASE_SHIFT), sizeof(pair));
+ 			return pair;
+ 		};
+-		auto accumulate = [](int *buf, int32x4_t stereo, int32x4_t gains) {
+-			vst1q_s32(buf, vsraq_n_s32(vld1q_s32(buf), vmulq_s32(stereo, gains), 12));
+-		};
+ 		for (; i + 3 < end; i += 4) {
+ 			const int32x4_t pairs = {
+ 				loadPair(sampleFrac), loadPair(sampleFrac + pitch),
+@@ -654,16 +700,7 @@ u32 SasInstance::MixSamples(SasVoice &voice, int delay, int voicePitch, u32 samp
+ 			const int32x4_t delta = vmulq_s32(vsubq_s32(a, b), vreinterpretq_s32_u32(fractions));
+ 			const int32x4_t samples = vsubq_s32(a, vshrq_n_s32(delta, PSP_SAS_PITCH_BASE_SHIFT));
+ 			fractions = vandq_u32(vaddq_u32(fractions, vdupq_n_u32(4 * pitch)), mask);
+-			const int32x4_t levels = constant ? vdupq_n_s32(initialGain) : vld1q_s32(envelopeGains + (i - delay));
+-			const int32x4_t scaled = vrshrq_n_s32(vmulq_s32(samples, levels), 15);
+-			const int32x4_t lo = vzip1q_s32(scaled, scaled);
+-			const int32x4_t hi = vzip2q_s32(scaled, scaled);
+-			accumulate(mix + i * 2, lo, volume);
+-			accumulate(mix + i * 2 + 4, hi, volume);
+-			if constexpr (mixSend) {
+-				accumulate(send + i * 2, lo, effect);
+-				accumulate(send + i * 2 + 4, hi, effect);
+-			}
++			mixFour(i, samples);
+ 		}
+ 	}
+ #endif

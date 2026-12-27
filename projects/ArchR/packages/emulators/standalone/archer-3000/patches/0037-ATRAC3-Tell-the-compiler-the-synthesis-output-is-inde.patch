@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 01:20:49 -0300
+Subject: [PATCH 37/63] ATRAC3+: Tell the compiler the synthesis output is
+ independent
+
+
+diff --git a/ext/at3_standalone/atrac3plusdsp.cpp b/ext/at3_standalone/atrac3plusdsp.cpp
+index cceb6f86a8..5ed2d4786c 100644
+--- a/ext/at3_standalone/atrac3plusdsp.cpp
++++ b/ext/at3_standalone/atrac3plusdsp.cpp
+@@ -633,8 +633,9 @@ static const float ipqf_coeffs2[ATRAC3P_PQF_FIR_LEN][16] = {
+       -4.4400572e-8,    -4.2005411e-7,    -8.0604229e-7,    -5.8336207e-7 }
+ };
+ 
++// The decoder writes to outp_buf, separate from time_buf and the channel history.
+ void ff_atrac3p_ipqf(FFTContext *dct_ctx, Atrac3pIPQFChannelCtx *hist,
+-                     const float *in, float *out)
++                     const float *in, float *av_restrict out)
+ {
+     int i, s, sb, t, pos_now, pos_next;
+     float idct_in [ATRAC3P_SUBBANDS];

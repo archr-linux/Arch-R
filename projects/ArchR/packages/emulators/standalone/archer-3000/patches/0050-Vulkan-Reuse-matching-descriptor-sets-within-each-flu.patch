@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 23:49:17 -0300
+Subject: [PATCH 50/63] Vulkan: Reuse matching descriptor sets within each
+ flush and batch writes
+
+
+diff --git a/Common/CMakeLists.txt b/Common/CMakeLists.txt
+index 3642885885..6b51261269 100644
+--- a/Common/CMakeLists.txt
++++ b/Common/CMakeLists.txt
+@@ -208,6 +208,7 @@ add_library(Common STATIC
+ 	GPU/Vulkan/FixedSPIRVCache.h
+ 	GPU/Vulkan/VulkanDescSet.cpp
+ 	GPU/Vulkan/VulkanDescSet.h
++	GPU/Vulkan/VulkanDescriptorData.h
+ 	GPU/Vulkan/VulkanFramebuffer.cpp
+ 	GPU/Vulkan/VulkanFramebuffer.h
+ 	GPU/Vulkan/VulkanImage.cpp
+diff --git a/Common/GPU/Vulkan/VulkanDescriptorData.h b/Common/GPU/Vulkan/VulkanDescriptorData.h
+new file mode 100644
+index 0000000000..40b2a83ce0
+--- /dev/null
++++ b/Common/GPU/Vulkan/VulkanDescriptorData.h
+@@ -0,0 +1,67 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#include "Common/CommonTypes.h"
++#include "ext/vulkan/vulkan_core.h"
++
++struct PendingDescSet {
++	int offset;  // In PackedDescriptors.
++	u8 count;
++	VkDescriptorSet set;
++};
++
++struct PackedDescriptor {
++	union {
++		struct {
++			VkImageView view;
++			VkSampler sampler;
++		} image;
++		struct {
++			VkBuffer buffer;
++			uint32_t range;
++			uint32_t offset;
++		} buffer;
++	};
++};
++
++static_assert(sizeof(PackedDescriptor) == 16, "PackedDescriptor should be exactly 16 bytes");
++static_assert(sizeof(PackedDescriptor::image) == 16, "PackedDescriptor should be exactly 16 bytes");
++static_assert(sizeof(PackedDescriptor::buffer) == 16, "PackedDescriptor should be exactly 16 bytes");
++
++// One layout and one flush only. The index is relative to the first new set.
++// A collision evicts one entry. Reuse requires an exact match of every binding.
++class VulkanDescriptorHistory {
++public:
++	VkDescriptorSet FindOrInsert(const PendingDescSet *sets, const PackedDescriptor *data, size_t index) {
++		const PendingDescSet &current = sets[index];
++		if (current.count == 0) {
++			return VK_NULL_HANDLE;
++		}
++		const PackedDescriptor *bindings = data + current.offset;
++		auto matches = [&](const PendingDescSet &prior) {
++			return prior.count == current.count && !memcmp(bindings, data + prior.offset, current.count * sizeof(PackedDescriptor));
++		};
++		if (index > 0 && matches(sets[index - 1])) {
++			return sets[index - 1].set;
++		}
++
++		// The first binding usually identifies the texture. Read the handle
++		// bits without assuming the union holds an image or a buffer.
++		uint64_t first;
++		memcpy(&first, bindings, sizeof(first));
++		const uint32_t hash = (uint32_t)(first ^ (first >> 32)) * 2654435769u;
++		uint32_t &slot = slots_[hash >> (32 - SLOT_BITS)];
++		if (slot != 0 && matches(sets[slot - 1])) {
++			return sets[slot - 1].set;
++		}
++		slot = (uint32_t)index + 1;
++		return VK_NULL_HANDLE;
++	}
++
++private:
++	static constexpr int SLOT_BITS = 6;
++	uint32_t slots_[1 << SLOT_BITS]{};
++};
+diff --git a/Common/GPU/Vulkan/VulkanRenderManager.cpp b/Common/GPU/Vulkan/VulkanRenderManager.cpp
+index 3a164d2133..a16a8e1b19 100644
+--- a/Common/GPU/Vulkan/VulkanRenderManager.cpp
++++ b/Common/GPU/Vulkan/VulkanRenderManager.cpp
+@@ -2283,6 +2283,11 @@ void VKRPipelineLayout::FlushDescSets(VulkanContext *vulkan, int frame, QueuePro
+ 	_dbg_assert_(frame < VulkanContext::MAX_INFLIGHT_FRAMES);
+ 
+ 	FrameData &data = frameData[frame];
++	const size_t start = data.flushedDescriptors_;
++	const size_t pending = data.descSets_.size() - start;
++	if (!pending) {
++		return;
++	}
+ 
+ 	VulkanDescSetPool &pool = data.pool;
+ 	FastVec<PackedDescriptor> &descData = data.descData_;
+@@ -2295,19 +2300,16 @@ void VKRPipelineLayout::FlushDescSets(VulkanContext *vulkan, int frame, QueuePro
+ 	for (int i = 0; i < ARRAY_SIZE(setCache); i++) {
+ 		layoutsForAlloc[i] = descriptorSetLayout;
+ 	}
+-	int setsUsed = ARRAY_SIZE(setCache);  // To allocate immediately.
+-
+-	// This will write all descriptors.
+-	// Initially, we just do a simple look-back comparing to the previous descriptor to avoid sequential dupes.
+-	// In theory, we could multithread this. Gotta be a lot of descriptors for that to be worth it though.
+-
+-	// Initially, let's do naive single desc set writes.
+-	VkWriteDescriptorSet writes[MAX_DESC_SET_BINDINGS];
+-	VkDescriptorImageInfo imageInfo[MAX_DESC_SET_BINDINGS];  // just picked a practical number
+-	VkDescriptorBufferInfo bufferInfo[MAX_DESC_SET_BINDINGS];
++	int setsUsed = 0;
++	int setsAllocated = 0;
+ 
+-	// Preinitialize fields that won't change.
+-	for (size_t i = 0; i < ARRAY_SIZE(writes); i++) {
++	// Keep image and buffer pointers stable until the whole batch is submitted.
++	constexpr int batchSize = 8 * MAX_DESC_SET_BINDINGS;
++	VkWriteDescriptorSet writes[batchSize];
++	VkDescriptorImageInfo imageInfo[batchSize];
++	VkDescriptorBufferInfo bufferInfo[batchSize];
++	const size_t capacity = std::min<size_t>(batchSize, pending * MAX_DESC_SET_BINDINGS);
++	for (size_t i = 0; i < capacity; ++i) {
+ 		writes[i].descriptorCount = 1;
+ 		writes[i].dstArrayElement = 0;
+ 		writes[i].pTexelBufferView = nullptr;
+@@ -2315,40 +2317,38 @@ void VKRPipelineLayout::FlushDescSets(VulkanContext *vulkan, int frame, QueuePro
+ 		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+ 	}
+ 
+-	size_t start = data.flushedDescriptors_;
++	VulkanDescriptorHistory history;
+ 	int writeCount = 0, dedupCount = 0;
++	int numWrites = 0, numImages = 0, numBuffers = 0;
++	auto submit = [&]() {
++		vkUpdateDescriptorSets(vulkan->GetDevice(), numWrites, writes, 0, nullptr);
++		numWrites = numImages = numBuffers = 0;
++	};
+ 
+ 	for (size_t index = start; index < descSets.size(); index++) {
+ 		auto &d = descSets[index];
+-
+-		// This is where we look up to see if we already have an identical descriptor previously in the array.
+-		// We could do a simple custom hash map here that doesn't handle collisions, since those won't matter.
+-		// Instead, for now we just check history one item backwards. Good enough, it seems.
+-		if (index > start + 1) {
+-			if (descSets[index - 1].count == d.count) {
+-				if (!memcmp(descData.data() + d.offset, descData.data() + descSets[index - 1].offset, d.count * sizeof(PackedDescriptor))) {
+-					d.set = descSets[index - 1].set;
+-					dedupCount++;
+-					continue;
+-				}
+-			}
++		d.set = history.FindOrInsert(descSets.data() + start, descData.data(), index - start);
++		if (d.set != VK_NULL_HANDLE) {
++			dedupCount++;
++			continue;
+ 		}
+ 
+-		if (setsUsed < ARRAY_SIZE(setCache)) {
++		if (setsUsed < setsAllocated) {
+ 			d.set = setCache[setsUsed++];
+ 		} else {
+-			// Allocate in small batches.
+-			bool success = pool.Allocate(setCache, ARRAY_SIZE(setCache), layoutsForAlloc);
++			// Avoid reserving 16 sets for a short tail.
++			const int count = (int)std::min<size_t>(ARRAY_SIZE(setCache), descSets.size() - index);
++			bool success = pool.Allocate(setCache, count, layoutsForAlloc);
+ 			_dbg_assert_(success);
+ 			d.set = setCache[0];
+ 			setsUsed = 1;
++			setsAllocated = count;
+ 		}
+ 
+-		// TODO: Build up bigger batches of writes.
++		if (numWrites + d.count > batchSize) {
++			submit();
++		}
+ 		const PackedDescriptor *data = descData.begin() + d.offset;
+-		int numWrites = 0;
+-		int numBuffers = 0;
+-		int numImages = 0;
+ 		for (int i = 0; i < d.count; i++) {
+ 			if (!data[i].image.view) {  // This automatically also checks for an null buffer due to the union.
+ 				continue;
+@@ -2411,11 +2411,11 @@ void VKRPipelineLayout::FlushDescSets(VulkanContext *vulkan, int frame, QueuePro
+ 			writes[numWrites].dstSet = d.set;
+ 			numWrites++;
+ 		}
+-
+-		vkUpdateDescriptorSets(vulkan->GetDevice(), numWrites, writes, 0, nullptr);
+-
+ 		writeCount++;
+ 	}
++	if (numWrites) {
++		submit();
++	}
+ 
+ 	data.flushedDescriptors_ = (int)descSets.size();
+ 	profile->descriptorsWritten += writeCount;
+diff --git a/Common/GPU/Vulkan/VulkanRenderManager.h b/Common/GPU/Vulkan/VulkanRenderManager.h
+index 7e8a574901..cba344cebe 100644
+--- a/Common/GPU/Vulkan/VulkanRenderManager.h
++++ b/Common/GPU/Vulkan/VulkanRenderManager.h
+@@ -23,6 +23,7 @@
+ #include "Common/GPU/Vulkan/VulkanQueueRunner.h"
+ #include "Common/GPU/Vulkan/VulkanFramebuffer.h"
+ #include "Common/GPU/Vulkan/VulkanDescSet.h"
++#include "Common/GPU/Vulkan/VulkanDescriptorData.h"
+ #include "Common/GPU/thin3d.h"
+ 
+ // Forward declaration
+@@ -162,38 +163,6 @@ struct CompileQueueEntry {
+ 	VkSampleCountFlagBits sampleCount;
+ };
+ 
+-// Pending descriptor sets.
+-// TODO: Sort these by VKRPipelineLayout to avoid storing it for each element.
+-struct PendingDescSet {
+-	int offset;  // This is in whole PackedDescriptors, not bytes. probably enough with a u16.
+-	u8 count;
+-	VkDescriptorSet set;
+-};
+-
+-struct PackedDescriptor {
+-	union {
+-		struct {
+-			VkImageView view;
+-			VkSampler sampler;
+-		} image;
+-		struct {
+-			VkBuffer buffer;
+-			uint32_t range;
+-			uint32_t offset;
+-		} buffer;
+-#if false
+-		struct {
+-			VkBuffer buffer;
+-			uint64_t range;  // write range and a zero offset in one operation with this.
+-		} buffer_zero_offset;
+-#endif
+-	};
+-};
+-
+-static_assert(sizeof(PackedDescriptor) == 16, "PackedDescriptor should be exactly 16 bytes");
+-static_assert(sizeof(PackedDescriptor::image) == 16, "PackedDescriptor should be exactly 16 bytes");
+-static_assert(sizeof(PackedDescriptor::buffer) == 16, "PackedDescriptor should be exactly 16 bytes");
+-
+ // Note that we only support a single descriptor set due to compatibility with some ancient devices.
+ // We should probably eventually give that up eventually.
+ struct VKRPipelineLayout {

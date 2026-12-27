@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 14:49:21 -0300
+Subject: [PATCH 22/63] ARM64: Interleave UV and RGBA4444 decoding with
+ skinning
+
+
+diff --git a/GPU/Common/VertexDecoderArm64.cpp b/GPU/Common/VertexDecoderArm64.cpp
+index a553c76547..619015ce69 100644
+--- a/GPU/Common/VertexDecoderArm64.cpp
++++ b/GPU/Common/VertexDecoderArm64.cpp
+@@ -255,6 +255,50 @@ JittedVertexDecoder VertexDecoderJitCache::Compile(const VertexDecoder &dec, int
+ 
+ 	const u8 *loopStart = NopAlignCode16();
+ 	for (int i = 0; i < dec.numSteps_; i++) {
++		if (dec.skinInDecode && i + 3 < dec.numSteps_ &&
++			dec.steps_[i] == &VertexDecoder::Step_TcU8Prescale &&
++			dec.steps_[i + 1] == &VertexDecoder::Step_Color4444 &&
++			dec.steps_[i + 2] == &VertexDecoder::Step_NormalS8Skin &&
++			dec.steps_[i + 3] == &VertexDecoder::Step_PosFloatSkin && dec.posoff == dec.nrmoff + 4) {
++			// Interleave the two matrix products with UV prescaling and RGBA4444
++			// expansion. Keep the same arithmetic order within each attribute.
++			// Q10/Q11 are free after the last bone weight has been applied.
++			fp.LDUR(128, Q2, srcReg, dec.nrmoff);
++			fp.LDUR(16, D10, srcReg, dec.tcoff);
++			LDRH(INDEX_UNSIGNED, tempReg1, srcReg, dec.coloff);
++
++			fp.SXTL(8, D3, S2);
++			fp.FMUL(32, Q8, Q4, Q2, 1);
++			fp.UXTL(8, Q10, D10);
++			ORR(tempReg2, tempReg1, tempReg1, ArithOption(tempReg1, ST_LSL, 8));
++			fp.SXTL(16, Q3, D3);
++			ANDI2R(tempReg2, tempReg2, 0x00FF00FF, scratchReg);
++			fp.FMLA(32, Q8, Q5, Q2, 2);
++			fp.UXTL(16, Q10, D10);
++			ORR(tempReg2, tempReg2, tempReg2, ArithOption(tempReg2, ST_LSL, 4));
++
++			fp.SCVTF(32, Q3, Q3, 7);
++			ANDI2R(tempReg2, tempReg2, 0x0F0F0F0F, scratchReg);
++			fp.MOV(D11, neonUVOffsetReg);
++			fp.FMLA(32, Q8, Q6, Q2, 3);
++			fp.UCVTF(32, D10, D10, 7);
++			ORR(tempReg1, tempReg2, tempReg2, ArithOption(tempReg2, ST_LSL, 4));
++
++			fp.FMUL(32, Q9, Q4, Q3, 0);
++			ORN(alphaNonFullReg, alphaNonFullReg, tempReg1, ArithOption(tempReg1, ST_ASR, 24));
++			fp.FADD(32, Q8, Q8, Q7);
++			fp.FMLA(32, D11, D10, neonUVScaleReg);
++			STR(INDEX_UNSIGNED, tempReg1, dstReg, dec.decFmt.c0off);
++			fp.FMLA(32, Q9, Q5, Q3, 1);
++			fp.STUR(64, D11, dstReg, dec.decFmt.uvoff);
++			fp.FMLA(32, Q9, Q6, Q3, 2);
++
++			// The position overwrites the fourth normal lane.
++			fp.STUR(128, Q9, dstReg, dec.decFmt.nrmoff);
++			fp.STUR(128, Q8, dstReg, dec.decFmt.posoff);
++			i += 3;
++			continue;
++		}
+ 		if (dec.skinInDecode && i + 1 < dec.numSteps_ &&
+ 			dec.steps_[i] == &VertexDecoder::Step_NormalS8Skin &&
+ 			dec.steps_[i + 1] == &VertexDecoder::Step_PosFloatSkin && dec.posoff == dec.nrmoff + 4) {
+@@ -485,14 +529,11 @@ void VertexDecoderJitCache::Jit_Color8888() {
+ void VertexDecoderJitCache::Jit_Color4444() {
+ 	LDRH(INDEX_UNSIGNED, tempReg1, srcReg, dec_->coloff);
+ 
+-	// Spread out the components.
+-	ANDI2R(tempReg2, tempReg1, 0x000F, scratchReg);
+-	ANDI2R(tempReg3, tempReg1, 0x00F0, scratchReg);
+-	ORR(tempReg2, tempReg2, tempReg3, ArithOption(tempReg3, ST_LSL, 4));
+-	ANDI2R(tempReg3, tempReg1, 0x0F00, scratchReg);
+-	ORR(tempReg2, tempReg2, tempReg3, ArithOption(tempReg3, ST_LSL, 8));
+-	ANDI2R(tempReg3, tempReg1, 0xF000, scratchReg);
+-	ORR(tempReg2, tempReg2, tempReg3, ArithOption(tempReg3, ST_LSL, 12));
++	// Separate the two bytes, then spread each pair of nibbles.
++	ORR(tempReg2, tempReg1, tempReg1, ArithOption(tempReg1, ST_LSL, 8));
++	ANDI2R(tempReg2, tempReg2, 0x00FF00FF, scratchReg);
++	ORR(tempReg2, tempReg2, tempReg2, ArithOption(tempReg2, ST_LSL, 4));
++	ANDI2R(tempReg2, tempReg2, 0x0F0F0F0F, scratchReg);
+ 
+ 	// And expand to 8 bits.
+ 	ORR(tempReg1, tempReg2, tempReg2, ArithOption(tempReg2, ST_LSL, 4));

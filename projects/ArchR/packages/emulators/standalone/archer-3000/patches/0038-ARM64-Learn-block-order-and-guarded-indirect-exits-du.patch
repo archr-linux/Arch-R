@@ -1,0 +1,660 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 09:43:41 -0300
+Subject: [PATCH 38/63] ARM64: Learn block order and guarded indirect exits
+ during JIT warmup
+
+
+diff --git a/Core/Config.cpp b/Core/Config.cpp
+index b10c423113..22b2f41121 100644
+--- a/Core/Config.cpp
++++ b/Core/Config.cpp
+@@ -1613,6 +1613,7 @@ static constexpr ConfigSetting debuggerSettings[] = {
+ 
+ static constexpr ConfigSetting jitSettings[] = {
+ 	ConfigSetting("AutoWarmup", SETTING(g_Config, bJitWarmup), true, CfgFlag::PER_GAME),
++	ConfigSetting("AutoPGO", SETTING(g_Config, bJitAutoPGO), false, CfgFlag::PER_GAME),
+ 	ConfigSetting("DiscardRegsOnJRRA", SETTING(g_Config, bDiscardRegsOnJRRA), false, CfgFlag::DONT_SAVE | CfgFlag::REPORT),
+ };
+ 
+diff --git a/Core/Config.h b/Core/Config.h
+index 3d22a6388e..3a3898e5df 100644
+--- a/Core/Config.h
++++ b/Core/Config.h
+@@ -262,6 +262,7 @@ struct Config : public ConfigBlock {
+ 	bool bHideStateWarnings;
+ 	uint32_t uJitDisableFlags;
+ 	bool bJitWarmup;
++	bool bJitAutoPGO;
+ 
+ 	bool bDisableHTTPS;
+ 
+diff --git a/Core/MIPS/ARM64/Arm64IRCompBranch.cpp b/Core/MIPS/ARM64/Arm64IRCompBranch.cpp
+index 74182cea9f..25389719f3 100644
+--- a/Core/MIPS/ARM64/Arm64IRCompBranch.cpp
++++ b/Core/MIPS/ARM64/Arm64IRCompBranch.cpp
+@@ -52,6 +52,7 @@ void Arm64JitBackend::CompIR_Exit(IRInst inst) {
+ 		FlushAll();
+ 		// Store the full guest PC before masking the lookup address. Keep the
+ 		// common case (in time, compiled target) straight through to its own BR.
++		WriteFlowExit(exitReg);
+ 		MovToPC(exitReg);
+ 		{
+ 			FixupBranch outOfTime = TBNZ(DOWNCOUNTREG, 31);
+diff --git a/Core/MIPS/ARM64/Arm64IRJit.cpp b/Core/MIPS/ARM64/Arm64IRJit.cpp
+index 7cedcd1612..23ef2fb9dd 100644
+--- a/Core/MIPS/ARM64/Arm64IRJit.cpp
++++ b/Core/MIPS/ARM64/Arm64IRJit.cpp
+@@ -25,6 +25,8 @@
+ #include <map>
+ #include "Core/MemMap.h"
+ #include "Core/MIPS/MIPSTables.h"
++#include "Core/MIPS/IR/JitWarmup.h"
++#include "Core/HW/Display.h"
+ #include "Core/MIPS/ARM64/Arm64IRJit.h"
+ #include "Core/MIPS/ARM64/Arm64IRRegCache.h"
+ 
+@@ -54,8 +56,8 @@ static constexpr int STUB_BYTES = 12;
+ static constexpr int STUB_POOL_BYTES = 128 * STUB_BYTES;
+ static constexpr int STUB_MAX_DISTANCE = 32000;
+ 
+-Arm64JitBackend::Arm64JitBackend(JitOptions &jitopt)
+-	: jo(jitopt), regs_(&jo), fp_(this) {
++Arm64JitBackend::Arm64JitBackend(JitOptions &jitopt, const std::unique_ptr<JitWarmup> &warmup)
++	: jo(jitopt), warmup_(warmup), regs_(&jo), fp_(this) {
+ 	// Automatically disable incompatible options. Pointerify also depends on the CPU's memory base,
+ 	// checked in GenerateFixedCode().
+ 	jo.optimizeForInterpreter = false;
+@@ -181,6 +183,16 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
+ 	}
+ 	BeginWrite(std::min(GetSpaceLeft(), sizeEstimate));
+ 
++	// Store the probes separately so that a retired counter costs one
++	// instruction in the block, even in a long first session.
++	constexpr int poolSize = 64 * 1024;
++	if (warmup_ && warmup_->Flow() && warmup_->Flow()->Training() &&
++		(!counterPtr_ || counterEnd_ - counterPtr_ < count * 64) && GetSpaceLeft() > poolSize + 0x2000) {
++		counterPtr_ = GetCodePointer();
++		ReserveCodeSpace(poolSize);
++		counterEnd_ = GetCodePointer();
++	}
++
+ 	bool wroteCheckedOffset = false;
+ 	if (jo.enableBlocklink && !jo.useBackJump) {
+ 		// Keep the timeout stub close enough for a single TBNZ even on large blocks.
+@@ -350,7 +362,61 @@ const u8 *Arm64JitBackend::WriteColdStub(u32 pc, const u8 *target) {
+ 	return stub;
+ }
+ 
++void Arm64JitBackend::WriteFlowExit(ARM64Reg exitReg) {
++	JitFlow *flow = warmup_ ? warmup_->Flow() : nullptr;
++	if (!flow || !jo.enableBlocklink)
++		return;
++	const u32 pc = GetNativeBlock(compilingBlockNum_)->startPC;
++	if (auto *site = flow->IndirectCounter(pc)) {
++		// Keep the first samples and the total number of exits. The count
++		// must be checked before using it as an index into the sample array.
++		const u8 *start = GetCodePointer();
++		if (!counterPtr_ || counterEnd_ - counterPtr_ < 64)
++			return;
++		B(counterPtr_);
++		ARM64XEmitter writer(counterPtr_, GetWritablePtrFromCodePtr(counterPtr_));
++		writer.MOVP2R(SCRATCH1_64, site);
++		writer.LDR(INDEX_UNSIGNED, SCRATCH2_64, SCRATCH1_64, offsetof(JitFlow::Indirect, count));
++		writer.CMP(SCRATCH2_64, JitFlow::SAMPLES);
++		FixupBranch full = writer.B(CC_HS);
++		writer.ADDI2R(SCRATCH1_64, SCRATCH1_64, offsetof(JitFlow::Indirect, targets));
++		writer.STR(exitReg, SCRATCH1_64, ArithOption(SCRATCH2_64, true));
++		writer.SUBI2R(SCRATCH1_64, SCRATCH1_64, offsetof(JitFlow::Indirect, targets));
++		writer.SetJumpTarget(full);
++		writer.ADDI2R(SCRATCH2_64, SCRATCH2_64, 1);
++		writer.STR(INDEX_UNSIGNED, SCRATCH2_64, SCRATCH1_64, offsetof(JitFlow::Indirect, count));
++		writer.B(GetCodePointer());
++		AddPendingIcacheFlush(counterPtr_, writer.GetCodePointer());
++		counterPtr_ = writer.GetCodePointer();
++		counters_.push_back({compilingBlockNum_, (u32)__DisplayGetNumVblanks(), start, 0});
++	} else if (u32 target = flow->Prediction(pc)) {
++		// A stale hint must take the normal dispatcher path. The linked
++		// exit retains the timing check and normal block invalidation.
++		MOVI2R(SCRATCH1, target);
++		CMP(exitReg, SCRATCH1);
++		FixupBranch mismatch = B(CC_NEQ);
++		WriteConstExit(target);
++		SetJumpTarget(mismatch);
++	}
++}
++
+ void Arm64JitBackend::WriteConstExit(uint32_t pc) {
++	if (counterPtr_ && counterEnd_ - counterPtr_ >= 64 && warmup_ && warmup_->Flow() && jo.enableBlocklink) {
++		const u32 from = GetNativeBlock(compilingBlockNum_)->startPC;
++		if (u64 *count = warmup_->Flow()->DirectCounter(from, pc)) {
++			const u8 *start = GetCodePointer();
++			B(counterPtr_);
++			ARM64XEmitter writer(counterPtr_, GetWritablePtrFromCodePtr(counterPtr_));
++			writer.MOVP2R(SCRATCH1_64, count);
++			writer.LDR(INDEX_UNSIGNED, SCRATCH2_64, SCRATCH1_64, 0);
++			writer.ADDI2R(SCRATCH2_64, SCRATCH2_64, 1);
++			writer.STR(INDEX_UNSIGNED, SCRATCH2_64, SCRATCH1_64, 0);
++			writer.B(GetCodePointer());
++			AddPendingIcacheFlush(counterPtr_, writer.GetCodePointer());
++			counterPtr_ = writer.GetCodePointer();
++			counters_.push_back({compilingBlockNum_, (u32)__DisplayGetNumVblanks(), start, pc});
++		}
++	}
+ 	int block_num = FindBlockByStart(pc);
+ 	const IRNativeBlock *nativeBlock = GetNativeBlock(block_num);
+ 
+@@ -486,7 +552,45 @@ bool Arm64JitBackend::DescribeCodePtr(const u8 *ptr, std::string &name) const {
+ 	return true;
+ }
+ 
++// The dispatcher has returned to C++ on the CPU thread. Retire the
++// counters gradually so a large warmup doesn't cost an entire frame.
++// A counter belongs to one code allocation and must never outlive it.
++void Arm64JitBackend::RetireFlowCounters() {
++	if (retired_ == counters_.size())
++		return;
++	const u32 now = (u32)__DisplayGetNumVblanks();
++	const size_t end = std::min(counters_.size(), retired_ + 2048);
++	while (retired_ < end) {
++		const FlowCounter &c = counters_[retired_];
++		if (now - c.firstVblank < 16)
++			break;
++		++retired_;
++		const auto *src = GetNativeBlock(c.block);
++		if (!src || FindBlockByStart(src->startPC) != c.block)
++			continue;
++		// Reuse the checked entry just like a normal linked exit. For an
++		// indirect or unlinked exit, skip only the counter, keeping the
++		// original lookup and future linking intact.
++		const auto *dst = c.target ? GetNativeBlock(FindBlockByStart(c.target)) : nullptr;
++		ARM64XEmitter writer(c.start, GetWritablePtrFromCodePtr(c.start));
++		if (dst && dst->checkedOffset)
++			writer.B(GetBasePtr() + dst->checkedOffset);
++		else
++			writer.HINT(HINT_NOP);
++		AddPendingIcacheFlush(c.start, c.start + 4);
++	}
++	FlushPendingIcache();
++	if (retired_ == counters_.size()) {
++		counters_.clear();
++		retired_ = 0;
++	}
++}
++
+ void Arm64JitBackend::ClearAllBlocks() {
++	counterPtr_ = nullptr;
++	counterEnd_ = nullptr;
++	counters_.clear();
++	retired_ = 0;
+ 	nextStubOffset_ = 0;
+ 	stubEndOffset_ = 0;
+ 	const size_t end = ClearCodeSpace(jitStartOffset_);
+diff --git a/Core/MIPS/ARM64/Arm64IRJit.h b/Core/MIPS/ARM64/Arm64IRJit.h
+index 616d10f1ac..77db6ad3a1 100644
+--- a/Core/MIPS/ARM64/Arm64IRJit.h
++++ b/Core/MIPS/ARM64/Arm64IRJit.h
+@@ -34,7 +34,7 @@ namespace MIPSComp {
+ 
+ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend {
+ public:
+-	Arm64JitBackend(JitOptions &jo);
++	Arm64JitBackend(JitOptions &jo, const std::unique_ptr<JitWarmup> &warmup);
+ 	~Arm64JitBackend();
+ 
+ 	bool DescribeCodePtr(const u8 *ptr, std::string &name) const override;
+@@ -44,6 +44,7 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
+ 	void ClearAllBlocks() override;
+ 	void InvalidateBlock(int block_num) override;
+ 	void FlushPendingIcache() override;
++	void RetireFlowCounters();
+ 
+ 	void UpdateFCR31(MIPSState *mipsState) override;
+ 
+@@ -99,6 +100,7 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
+ 	void FlushAll();
+ 
+ 	void WriteConstExit(uint32_t pc);
++	void WriteFlowExit(Arm64Gen::ARM64Reg exitReg);
+ 	const u8 *WriteColdStub(u32 pc, const u8 *target);
+ 	void OverwriteExit(int srcOffset, int len, int block_num) override;
+ 
+@@ -159,6 +161,7 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
+ 	bool TryCompileLoadStorePair(IRInst inst);
+ 
+ 	JitOptions &jo;
++	const std::unique_ptr<JitWarmup> &warmup_;
+ 	Arm64IRRegCache regs_;
+ 	Arm64Gen::ARM64FloatEmitter fp_;
+ 
+@@ -197,6 +200,17 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
+ 	// Note: mutable state used at runtime.
+ 	const u8 *currentRoundingFunc_ = nullptr;
+ 
++	struct FlowCounter {
++		int block;
++		u32 firstVblank;
++		const u8 *start;
++		u32 target;
++	};
++	std::vector<FlowCounter> counters_;
++	size_t retired_ = 0;
++	const u8 *counterPtr_ = nullptr;
++	const u8 *counterEnd_ = nullptr;
++
+ 	// Functions in the fixed code that aren't leaves, in address order.
+ 	std::vector<Arm64Gen::Arm64UnwindInfo> unwind_;
+ 	// RUNTIME_FUNCTION entries: start and .xdata offsets from the base pointer.
+@@ -221,10 +235,15 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
+ class Arm64IRJit : public IRNativeJit {
+ public:
+ 	Arm64IRJit(MIPSState *mipsState)
+-		: IRNativeJit(mipsState), arm64Backend_(jo) {
++		: IRNativeJit(mipsState), arm64Backend_(jo, warmup_) {
+ 		Init(arm64Backend_);
+ 	}
+ 
++	void RunLoopUntil(u64 globalticks) override {
++		IRNativeJit::RunLoopUntil(globalticks);
++		arm64Backend_.RetireFlowCounters();
++	}
++
+ private:
+ 	Arm64JitBackend arm64Backend_;
+ };
+diff --git a/Core/MIPS/IR/IRJit.cpp b/Core/MIPS/IR/IRJit.cpp
+index b93107d166..6aed123b00 100644
+--- a/Core/MIPS/IR/IRJit.cpp
++++ b/Core/MIPS/IR/IRJit.cpp
+@@ -26,6 +26,7 @@
+ #include "Common/Profiler/Profiler.h"
+ 
+ #include "Common/Log.h"
++#include "Common/MemoryUtil.h"
+ #include "Common/Serialize/Serializer.h"
+ #include "Common/StringUtils.h"
+ #include "Common/File/FileUtil.h"
+@@ -405,6 +406,12 @@ void IRJit::Warmup(u32 address) {
+ 		return;
+ 	if (!warmup_)
+ 		warmup_ = std::make_unique<JitWarmup>(GetSysDirectory(DIRECTORY_CACHE) / "JIT", name, fromState_);
++#if PPSSPP_PLATFORM(LINUX) && PPSSPP_ARCH(ARM64) && !PPSSPP_PLATFORM(ANDROID)
++	const char *pgo = std::getenv("PPSSPP_ARM64_PGO");
++	const bool enableFlow = pgo ? std::strcmp(pgo, "1") == 0 : g_Config.bJitAutoPGO;
++	if (enableFlow && !PlatformIsWXExclusive())
++		warmup_->EnableFlow();
++#endif
+ 	// Retained code means this is an in-game transition, not a cold start.
+ 	// Keep learning, but don't interrupt play with a speculative compile pass.
+ 	if (warmup_->Hints().empty() || (fromState_ && blocks_.GetNumBlocks() != 0))
+@@ -438,7 +445,7 @@ void IRJit::Warmup(u32 address) {
+ 			break;
+ 	}
+ 	INFO_LOG(Log::JIT, "JIT warmup: built %u of %u hints in %.2f ms%s", built, (unsigned)hints.size(), start.ElapsedNanos() * 1e-6,
+-		scratch.empty() ? "" : " (guest address order)");
++		scratch.empty() ? "" : " (reordered)");
+ }
+ 
+ void IRJit::Compile(u32 em_address) {
+diff --git a/Core/MIPS/IR/JitFlow.h b/Core/MIPS/IR/JitFlow.h
+new file mode 100644
+index 0000000000..3d49c3a78c
+--- /dev/null
++++ b/Core/MIPS/IR/JitFlow.h
+@@ -0,0 +1,272 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdio>
++#include <unordered_map>
++#include <vector>
++
++#include "Common/CommonTypes.h"
++#include "Common/File/FileUtil.h"
++#include "Common/File/Path.h"
++#include "Common/Log.h"
++#include "Common/StringUtils.h"
++#include "Common/TimeUtil.h"
++#include "ext/xxhash.h"
++
++namespace MIPSComp {
++
++// Per-game training data for the native JIT. Only the final ranking and guarded
++// guest destinations go to disk. No native code, host pointers or run counters.
++class JitFlow {
++public:
++	static constexpr u32 SAMPLES = 32;
++	struct Indirect {
++		u64 count = 0;
++		std::array<u32, SAMPLES> targets{};
++	};
++
++	template <typename Hints>
++	JitFlow(const Path &path, u64 key, const Hints &hints) : path_(path), key_(key) {
++		if (!hints.empty())
++			Load(hints);
++		if (Training()) {
++			// Generated code embeds counter addresses. Never grow beyond these
++			// reservations, even across cache clears and invalidations.
++			direct_.reserve(MAX_DIRECT);
++			indirect_.reserve(MAX_INDIRECT);
++		}
++	}
++
++	bool Training() const { return rank_.empty(); }
++
++	u64 *DirectCounter(u32 from, u32 to) {
++		if (!Training() || direct_.size() >= MAX_DIRECT || from == to || !ValidPC(from) || !ValidPC(to))
++			return nullptr;
++		direct_.push_back({from, to, 0});
++		return &direct_.back().count;
++	}
++
++	Indirect *IndirectCounter(u32 from) {
++		if (!Training() || indirect_.size() >= MAX_INDIRECT || !ValidPC(from))
++			return nullptr;
++		indirect_.push_back({from, {}});
++		return &indirect_.back().data;
++	}
++
++	u32 Prediction(u32 pc) const {
++		auto it = rank_.find(pc);
++		return it == rank_.end() ? 0 : it->second;
++	}
++
++	template <typename Hints>
++	void Order(const Hints &hints, Hints &out) const {
++		out.clear();
++		out.reserve(hints.size());
++		for (u32 i : order_)
++			out.push_back(hints[i]);
++		for (const auto &h : hints) {
++			if (rank_.find(h.pc) == rank_.end())
++				out.push_back(h);
++		}
++	}
++
++	// Called at shutdown, when generated code can no longer run.
++	template <typename Hints>
++	void Save(const Hints &hints) const {
++		if (!Training() || hints.empty())
++			return;
++		std::unordered_map<u32, u32> index;
++		std::vector<Node> nodes(hints.size());
++		for (u32 i = 0; i < hints.size(); ++i) {
++			index.emplace(hints[i].pc, i);
++			nodes[i].head = nodes[i].tail = i;
++		}
++		std::vector<Edge> edges;
++		auto add = [&](u32 from, u32 to, u64 weight) {
++			if (!weight || from == to)
++				return;
++			auto a = index.find(from);
++			auto b = index.find(to);
++			if (a == index.end() || b == index.end())
++				return;
++			nodes[a->second].hits += weight;
++			nodes[b->second].hits += weight;
++			edges.push_back({a->second, b->second, weight});
++		};
++		for (const auto &e : direct_)
++			add(e.from, e.to, e.count);
++		u32 predicted = 0;
++		for (const auto &e : indirect_) {
++			auto src = index.find(e.from);
++			if (src == index.end() || e.data.count < 4)
++				continue;
++			auto sorted = e.data.targets;
++			const size_t n = std::min<u64>(e.data.count, SAMPLES);
++			std::sort(sorted.begin(), sorted.begin() + n);
++			for (size_t first = 0, end; first < n; first = end) {
++				end = first + 1;
++				while (end < n && sorted[end] == sorted[first])
++					++end;
++				const u32 target = sorted[first];
++				const size_t votes = end - first;
++				if (index.find(target) == index.end())
++					continue;
++				add(e.from, target, e.data.count * votes / n);
++				if (votes * 4 >= n * 3 && target != e.from && !nodes[src->second].target) {
++					nodes[src->second].target = target;
++					++predicted;
++				}
++			}
++		}
++		// Skip small traces from e.g. a failed load.
++		if (edges.size() < 128)
++			return;
++		auto order = Layout(nodes, edges);
++		std::vector<Entry> entries;
++		for (u32 i : order) {
++			const auto &h = hints[i];
++			if (nodes[i].hits)
++				entries.push_back({h.pc, nodes[i].target, h.hash});
++		}
++		if (entries.size() < 128)
++			return;
++		const size_t bytes = entries.size() * sizeof(Entry);
++		Header header{MAGIC, (u32)entries.size(), XXH3_64bits_withSeed(entries.data(), bytes, key_)};
++		std::string data((const char *)&header, sizeof(header));
++		data.append((const char *)entries.data(), bytes);
++		const Path tmp = path_.WithExtraExtension(StringFromFormat(".%016llx.tmp", (unsigned long long)time_now_fast_ticks()));
++		if (!File::WriteDataToNewFile(data.data(), data.size(), tmp) || !File::Rename(tmp, path_)) {
++			File::Delete(tmp);
++			WARN_LOG(Log::JIT, "JIT flow: could not save training data");
++			return;
++		}
++		INFO_LOG(Log::JIT, "JIT flow: saved %u blocks and %u predictions", header.count, predicted);
++	}
++
++private:
++	static constexpr u32 MAX_DIRECT = 32768;
++	static constexpr u32 MAX_INDIRECT = 4096;
++	static constexpr u32 MAGIC = 0x31464750;
++	static constexpr u32 NONE = ~0u;
++	struct Edge {
++		u32 from, to;
++		u64 count;
++	};
++	struct Site {
++		u32 from;
++		Indirect data;
++	};
++	struct Entry {
++		u32 pc, target;
++		u64 hash;
++	};
++	struct Header {
++		u32 magic, count;
++		u64 checksum;
++	};
++	static_assert(sizeof(Header) == 16 && sizeof(Entry) == 16);
++	struct Node {
++		u64 hits = 0;
++		u32 target = 0;
++		u32 head, tail;
++		u32 next = NONE;
++		u32 size = 1;
++	};
++
++	static bool ValidPC(u32 pc) {
++		return pc >= 0x08800000 && pc < 0x0C000000 && !(pc & 3);
++	}
++
++	// Join the hottest tail-to-head transitions first. Then group nearby
++	// chains into small clusters without breaking the established order.
++	static std::vector<u32> Layout(std::vector<Node> &nodes, std::vector<Edge> &edges) {
++		std::stable_sort(edges.begin(), edges.end(), [](const Edge &a, const Edge &b) { return a.count > b.count; });
++		auto root = [&](u32 i) {
++			while (nodes[i].head != i) {
++				nodes[i].head = nodes[nodes[i].head].head;
++				i = nodes[i].head;
++			}
++			return i;
++		};
++		for (u32 limit : {0, 12, 48, 180}) {
++			for (const auto &e : edges) {
++				u32 a = root(e.from), b = root(e.to);
++				if (a == b)
++					continue;
++				if (!limit && (nodes[a].tail != e.from || b != e.to))
++					continue;
++				if (limit && nodes[a].size + nodes[b].size > limit)
++					continue;
++				nodes[nodes[a].tail].next = b;
++				nodes[a].tail = nodes[b].tail;
++				nodes[a].size += nodes[b].size;
++				nodes[b].head = a;
++			}
++		}
++		std::vector<u32> heads;
++		std::vector<u64> total(nodes.size());
++		for (u32 i = 0; i < nodes.size(); ++i) {
++			u32 head = root(i);
++			total[head] += nodes[i].hits;
++			if (i == head)
++				heads.push_back(i);
++		}
++		std::stable_sort(heads.begin(), heads.end(), [&](u32 a, u32 b) {
++			return (double)total[a] / nodes[a].size > (double)total[b] / nodes[b].size;
++		});
++		std::vector<u32> result;
++		for (u32 i : heads) {
++			for (; i != NONE; i = nodes[i].next)
++				result.push_back(i);
++		}
++		return result;
++	}
++
++	template <typename Hints>
++	void Load(const Hints &hints) {
++		FILE *f = File::OpenCFile(path_, "rb");
++		if (!f)
++			return;
++		Header h{};
++		std::vector<Entry> entries;
++		bool ok = fread(&h, sizeof(h), 1, f) == 1 && h.magic == MAGIC && h.count >= 128 && h.count <= 16384;
++		if (ok) {
++			entries.resize(h.count);
++			ok = fread(entries.data(), sizeof(Entry), h.count, f) == h.count && fgetc(f) == EOF && !ferror(f) &&
++				XXH3_64bits_withSeed(entries.data(), entries.size() * sizeof(Entry), key_) == h.checksum;
++		}
++		fclose(f);
++		if (!ok)
++			return;
++		std::unordered_map<u32, u32> index;
++		for (u32 i = 0; i < hints.size(); ++i)
++			index.emplace(hints[i].pc, i);
++		for (const auto &e : entries) {
++			auto it = index.find(e.pc);
++			if (it == index.end() || hints[it->second].hash != e.hash)
++				continue;
++			if ((e.target && !ValidPC(e.target)) || !rank_.emplace(e.pc, e.target).second) {
++				order_.clear();
++				rank_.clear();
++				return;
++			}
++			order_.push_back(it->second);
++		}
++		if (order_.size() * 2 < entries.size()) {
++			order_.clear();
++			rank_.clear();
++		}
++		INFO_LOG(Log::JIT, "JIT flow: loaded %u matching blocks", (unsigned)order_.size());
++	}
++
++	Path path_;
++	u64 key_;
++	std::vector<Edge> direct_;
++	std::vector<Site> indirect_;
++	std::unordered_map<u32, u32> rank_;
++	std::vector<u32> order_;
++};
++
++}  // namespace MIPSComp
+diff --git a/Core/MIPS/IR/JitWarmup.h b/Core/MIPS/IR/JitWarmup.h
+index 681d881aca..65edb167e6 100644
+--- a/Core/MIPS/IR/JitWarmup.h
++++ b/Core/MIPS/IR/JitWarmup.h
+@@ -4,6 +4,7 @@
+ #include <algorithm>
+ #include <cstdio>
+ #include <cstring>
++#include <memory>
+ #include <string>
+ #include <unordered_set>
+ #include <vector>
+@@ -14,6 +15,7 @@
+ #include "Common/Log.h"
+ #include "Common/StringUtils.h"
+ #include "Common/TimeUtil.h"
++#include "Core/MIPS/IR/JitFlow.h"
+ #include "ext/xxhash.h"
+ 
+ namespace MIPSComp {
+@@ -95,6 +97,10 @@ class JitWarmup {
+ 	// only on request, since a partial warmup can miss high-priority blocks.
+ 	// Save() must still see the original ranking when merging observations.
+ 	const std::vector<Hint> &CompilationOrder(const char *order, std::vector<Hint> &scratch) const {
++		if (flow_ && !flow_->Training() && (!order || !*order)) {
++			flow_->Order(hints_, scratch);
++			return scratch;
++		}
+ 		if (!fromState_ || !order || std::strcmp(order, "address") != 0)
+ 			return hints_;
+ 
+@@ -117,11 +123,21 @@ class JitWarmup {
+ 		}
+ 	}
+ 
++	void EnableFlow() {
++		if (!flow_)
++			flow_ = std::make_unique<JitFlow>(file_.WithExtraExtension(".pgo"), key_, hints_);
++	}
++
++	JitFlow *Flow() const { return flow_.get(); }
++
+ 	bool NeedsRoundingChecks() const { return rounding_; }
+ 
+ 	void Save(bool rounding) {
+-		if (observed_.empty())
++		if (observed_.empty()) {
++			if (flow_)
++				flow_->Save(hints_);
+ 			return;
++		}
+ 		std::rotate(observed_.begin(), observed_.begin() + first_, observed_.end());
+ 		// Large one-frame bursts on a cold state load crowd out the following gameplay.
+ 		// Keep short sessions usable even when they never get past the load.
+@@ -164,8 +180,11 @@ class JitWarmup {
+ 
+ 		const size_t bytes = merged.size() * sizeof(Hint);
+ 		rounding |= rounding_;
+-		if (rounding == rounding_ && merged.size() == hints_.size() && !memcmp(merged.data(), hints_.data(), bytes))
++		if (rounding == rounding_ && merged.size() == hints_.size() && !memcmp(merged.data(), hints_.data(), bytes)) {
++			if (flow_)
++				flow_->Save(merged);
+ 			return;
++		}
+ 
+ 		Header header{MAGIC, (u16)merged.size(), (u16)rounding, XXH3_64bits_withSeed(merged.data(), bytes, key_ ^ rounding)};
+ 		std::string data((const char *)&header, sizeof(header));
+@@ -178,6 +197,8 @@ class JitWarmup {
+ 			WARN_LOG(Log::JIT, "JIT warmup: could not save profile");
+ 			return;
+ 		}
++		if (flow_)
++			flow_->Save(merged);
+ 		INFO_LOG(Log::JIT, "JIT warmup: saved %u hints", header.count);
+ 	}
+ 
+@@ -219,6 +240,7 @@ class JitWarmup {
+ 	const Path file_;
+ 	const u64 key_;
+ 	const size_t limit_;
++	std::unique_ptr<JitFlow> flow_;
+ 	std::vector<Hint> hints_;
+ 	std::vector<Observation> observed_;
+ 	size_t first_ = 0;

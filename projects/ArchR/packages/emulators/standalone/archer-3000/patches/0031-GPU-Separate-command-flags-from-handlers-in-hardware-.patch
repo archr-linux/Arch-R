@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 19:12:39 -0300
+Subject: [PATCH 31/63] GPU: Separate command flags from handlers in hardware
+ GE dispatch
+
+
+diff --git a/GPU/GPUCommonHW.cpp b/GPU/GPUCommonHW.cpp
+index 1bc0d1a797..1154222e3e 100644
+--- a/GPU/GPUCommonHW.cpp
++++ b/GPU/GPUCommonHW.cpp
+@@ -1,6 +1,8 @@
+ #include "Common/Profiler/Profiler.h"
+ 
++#include <algorithm>
+ #include <cstdlib>
++#include <iterator>
+ 
+ #include "Common/GPU/thin3d.h"
+ #include "Common/Serialize/Serializer.h"
+@@ -26,7 +28,6 @@ struct CommonCommandTableEntry {
+ 
+ struct CommandInfo {
+ 	uint64_t flags;
+-	GPUCommonHW::CmdFunc func;
+ 
+ 	// Dirty flags are mashed into the regular flags by a left shift of 8.
+ 	void AddDirty(u64 dirty) {
+@@ -37,7 +38,9 @@ struct CommandInfo {
+ 	}
+ };
+ 
++// Keep the flags packed. Every GE word needs them, even if it has no handler.
+ static CommandInfo cmdInfo_[256];
++static GPUCommonHW::CmdFunc cmdFuncs_[256];
+ 
+ const CommonCommandTableEntry commonCommandTable[] = {
+ 	// From Common. No flushing but definitely need execute.
+@@ -364,6 +367,7 @@ const CommonCommandTableEntry commonCommandTable[] = {
+ 
+ GPUCommonHW::GPUCommonHW(GraphicsContext *gfxCtx, Draw::DrawContext *draw) : GPUCommon(gfxCtx, draw) {
+ 	memset(cmdInfo_, 0, sizeof(cmdInfo_));
++	std::fill(std::begin(cmdFuncs_), std::end(cmdFuncs_), nullptr);
+ 
+ 	// Convert the command table to a faster format, and check for dupes.
+ 	std::set<u8> dupeCheck;
+@@ -375,8 +379,8 @@ GPUCommonHW::GPUCommonHW(GraphicsContext *gfxCtx, Draw::DrawContext *draw) : GPU
+ 			dupeCheck.insert(cmd);
+ 		}
+ 		cmdInfo_[cmd].flags |= (uint64_t)commonCommandTable[i].flags | (commonCommandTable[i].dirty << 8);
+-		cmdInfo_[cmd].func = commonCommandTable[i].func;
+-		if ((cmdInfo_[cmd].flags & (FLAG_EXECUTE | FLAG_EXECUTEONCHANGE)) && !cmdInfo_[cmd].func) {
++		cmdFuncs_[cmd] = commonCommandTable[i].func;
++		if ((cmdInfo_[cmd].flags & (FLAG_EXECUTE | FLAG_EXECUTEONCHANGE)) && !cmdFuncs_[cmd]) {
+ 			// Can't have FLAG_EXECUTE commands without a function pointer to execute.
+ 			Crash();
+ 		}
+@@ -808,7 +812,7 @@ void GPUCommonHW::ExecuteOp(u32 op, u32 diff) {
+ 	const CommandInfo info = cmdInfo_[cmd];
+ 	const u8 cmdFlags = info.flags;
+ 	if ((cmdFlags & FLAG_EXECUTE) || (diff && (cmdFlags & FLAG_EXECUTEONCHANGE))) {
+-		(this->*info.func)(op, diff);
++		(this->*cmdFuncs_[cmd])(op, diff);
+ 	} else if (diff) {
+ 		uint64_t dirty = info.flags >> 8;
+ 		if (dirty)
+@@ -818,23 +822,23 @@ void GPUCommonHW::ExecuteOp(u32 op, u32 diff) {
+ 
+ template <bool groupRepeats>
+ void GPUCommonHW::ExecuteCommands(DisplayList &list) {
+-	const CommandInfo *cmdInfo = cmdInfo_;
++	const u8 *const base = Memory::base;
+ 	int dc = downcount;
+ 	for (; dc > 0; --dc) {
+ 		// We know that display list PCs have the upper nibble == 0 - no need to mask the pointer
+-		const u32 op = *(const u32_le *)(Memory::base + list.pc);
++		const u32 op = *(const u32_le *)(base + list.pc);
+ 		const u32 cmd = op >> 24;
+-		const CommandInfo &info = cmdInfo[cmd];
++		const CommandInfo &info = cmdInfo_[cmd];
+ 		const u32 diff = op ^ gstate.cmdmem[cmd];
+ 		if (diff == 0) {
+ 			if (info.flags & FLAG_EXECUTE) {
+ 				downcount = dc;
+-				(this->*info.func)(op, diff);
++				(this->*cmdFuncs_[cmd])(op, diff);
+ 				dc = downcount;
+ 			} else if constexpr (groupRepeats) {
+ 				// Identical writes are inert only after the FLAG_EXECUTE check.
+ 				// dc includes this word and is bounded by the stall and memory.
+-				const u32_le *src = (const u32_le *)(Memory::base + list.pc);
++				const u32_le *src = (const u32_le *)(base + list.pc);
+ 				const int extra = CountGERepeats(src + 1, dc - 1, op);
+ 				list.pc += extra * 4;
+ 				dc -= extra;
+@@ -847,7 +851,7 @@ void GPUCommonHW::ExecuteCommands(DisplayList &list) {
+ 			gstate.cmdmem[cmd] = op;
+ 			if (flags & (FLAG_EXECUTE | FLAG_EXECUTEONCHANGE)) {
+ 				downcount = dc;
+-				(this->*info.func)(op, diff);
++				(this->*cmdFuncs_[cmd])(op, diff);
+ 				dc = downcount;
+ 			} else {
+ 				uint64_t dirty = flags >> 8;

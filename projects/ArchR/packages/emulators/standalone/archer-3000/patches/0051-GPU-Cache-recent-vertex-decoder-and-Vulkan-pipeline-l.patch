@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 01:43:39 -0300
+Subject: [PATCH 51/63] GPU: Cache recent vertex decoder and Vulkan pipeline
+ lookups
+
+
+diff --git a/GPU/CMakeLists.txt b/GPU/CMakeLists.txt
+index fa48ba8840..2c7bc6b9e2 100644
+--- a/GPU/CMakeLists.txt
++++ b/GPU/CMakeLists.txt
+@@ -134,6 +134,7 @@ set(GPU_SOURCES
+ 	Common/SoftwareLighting.h
+ 	Common/SoftwareTransformCommon.h
+ 	Common/VertexDecoderCommon.cpp
++	Common/GPUObjectCache.h
+ 	Common/VertexDecoderCommon.h
+ 	Common/VertexDecoderHandwritten.cpp
+ 	Common/VertexDecoderHandwritten.h
+diff --git a/GPU/Common/DrawEngineCommon.cpp b/GPU/Common/DrawEngineCommon.cpp
+index 4f5f9fb927..87dfc8e5ee 100644
+--- a/GPU/Common/DrawEngineCommon.cpp
++++ b/GPU/Common/DrawEngineCommon.cpp
+@@ -77,7 +77,7 @@ DrawEngineCommon::~DrawEngineCommon() {
+ 	FreeMemoryPages(transformedExpanded_, 3 * TRANSFORMED_VERTEX_BUFFER_SIZE);
+ 	ShutdownDepthRaster();
+ 	delete decJitCache_;
+-	decoderMap_.Iterate([&](const uint32_t vtype, VertexDecoder *decoder) {
++	decoderMap_.Entries().Iterate([&](const uint32_t vtype, VertexDecoder *decoder) {
+ 		delete decoder;
+ 	});
+ 	ClearSplineBezierWeights();
+@@ -89,7 +89,7 @@ void DrawEngineCommon::Init() {
+ 
+ std::vector<std::string> DrawEngineCommon::DebugGetVertexLoaderIDs() {
+ 	std::vector<std::string> ids;
+-	decoderMap_.Iterate([&](const uint32_t vtype, VertexDecoder *decoder) {
++	decoderMap_.Entries().Iterate([&](const uint32_t vtype, VertexDecoder *decoder) {
+ 		std::string id;
+ 		id.resize(sizeof(vtype));
+ 		memcpy(&id[0], &vtype, sizeof(vtype));
+@@ -105,7 +105,7 @@ std::string DrawEngineCommon::DebugGetVertexLoaderString(std::string_view id, De
+ 	u32 mapId;
+ 	memcpy(&mapId, &id[0], sizeof(mapId));
+ 	VertexDecoder *dec;
+-	if (decoderMap_.Get(mapId, &dec)) {
++	if (decoderMap_.Entries().Get(mapId, &dec)) {
+ 		return dec->GetString(stringType);
+ 	} else {
+ 		return "N/A";
+@@ -117,7 +117,7 @@ void DrawEngineCommon::NotifyConfigChanged() {
+ 		decJitCache_->Clear();
+ 	lastVType_ = -1;
+ 	dec_ = nullptr;
+-	decoderMap_.Iterate([&](const uint32_t vtype, VertexDecoder *decoder) {
++	decoderMap_.Entries().Iterate([&](const uint32_t vtype, VertexDecoder *decoder) {
+ 		delete decoder;
+ 	});
+ 	decoderMap_.Clear();
+@@ -1717,7 +1717,7 @@ bool DrawEngineCommon::DescribeCodePtr(const u8 *ptr, std::string &name) const {
+ 	VertexDecoder *found = nullptr;
+ 	u32 foundKey;
+ 
+-	decoderMap_.Iterate([&](u32 key, VertexDecoder *value) {
++	decoderMap_.Entries().Iterate([&](u32 key, VertexDecoder *value) {
+ 		if (!found) {
+ 			if (value->IsInSpace(ptr)) {
+ 				foundKey = key;
+diff --git a/GPU/Common/DrawEngineCommon.h b/GPU/Common/DrawEngineCommon.h
+index 0e641ed723..b08d874c3e 100644
+--- a/GPU/Common/DrawEngineCommon.h
++++ b/GPU/Common/DrawEngineCommon.h
+@@ -22,7 +22,7 @@
+ #include <cfloat>
+ 
+ #include "Common/CommonTypes.h"
+-#include "Common/Data/Collections/Hashmaps.h"
++#include "GPU/Common/GPUObjectCache.h"
+ 
+ #include "GPU/Math3D.h"
+ #include "GPU/GPUState.h"
+@@ -376,7 +376,7 @@ class DrawEngineCommon {
+ 	bool cpuLitStreamSupported_ = false;
+ 
+ 	// Cached vertex decoders
+-	DenseHashMap<u32, VertexDecoder *> decoderMap_;
++	GPUObjectCache<u32, VertexDecoder> decoderMap_;
+ 	VertexDecoderJitCache *decJitCache_ = nullptr;
+ 	VertexDecoderOptions decOptions_{};
+ 
+diff --git a/GPU/Common/GPUObjectCache.h b/GPU/Common/GPUObjectCache.h
+new file mode 100644
+index 0000000000..c588e9b643
+--- /dev/null
++++ b/GPU/Common/GPUObjectCache.h
+@@ -0,0 +1,81 @@
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++#include <type_traits>
++
++#include "Common/Data/Collections/Hashmaps.h"
++
++// Decoders and pipelines have stable addresses until the whole map is cleared.
++// The caller owns the objects. Only the creating thread uses the fast lookup.
++template<class Key, class Object>
++class GPUObjectCache {
++public:
++	explicit GPUObjectCache(int capacity) : entries_(capacity) {}
++
++	bool Get(const Key &key, Object **result) {
++		Slot &slot = recent_[Index(key)];
++		if (slot.object && KeyEquals(slot.key, key)) {
++			*result = slot.object;
++			return true;
++		}
++
++		// The map can contain null results for pipelines that failed to compile.
++		if (!entries_.Get(key, result)) {
++			return false;
++		}
++		Remember(slot, key, *result);
++		return true;
++	}
++
++	void Insert(const Key &key, Object *object) {
++		if (entries_.Insert(key, object)) {
++			Remember(recent_[Index(key)], key, object);
++		}
++	}
++
++	void Clear() {
++		for (Slot &slot : recent_) {
++			slot.object = nullptr;
++		}
++		entries_.Clear();
++	}
++
++	const DenseHashMap<Key, Object *> &Entries() const {
++		return entries_;
++	}
++
++private:
++	static_assert(std::is_trivially_copyable_v<Key>);
++	static_assert(sizeof(Key) % sizeof(uint32_t) == 0);
++	static constexpr int INDEX_BITS = 6;
++
++	struct Slot {
++		Key key;
++		Object *object = nullptr;
++	};
++
++	static uint32_t Index(const Key &key) {
++		// Fold the words for a cheap slot hint. Only a full key match can hit.
++		uint32_t words[sizeof(Key) / sizeof(uint32_t)];
++		memcpy(words, &key, sizeof(key));
++		uint32_t bits = 0;
++		for (uint32_t word : words) {
++			bits ^= word;
++		}
++		return (bits * 2654435769u) >> (32 - INDEX_BITS);
++	}
++
++	static void Remember(Slot &slot, const Key &key, Object *object) {
++		if constexpr (std::is_integral_v<Key>) {
++			slot.key = key;
++		} else {
++			// KeyEquals compares all bytes, including any padding.
++			memcpy(&slot.key, &key, sizeof(key));
++		}
++		slot.object = object;
++	}
++
++	DenseHashMap<Key, Object *> entries_;
++	Slot recent_[1 << INDEX_BITS];
++};
+diff --git a/GPU/Vulkan/PipelineManagerVulkan.cpp b/GPU/Vulkan/PipelineManagerVulkan.cpp
+index 3f75798710..2c7f3f9fd7 100644
+--- a/GPU/Vulkan/PipelineManagerVulkan.cpp
++++ b/GPU/Vulkan/PipelineManagerVulkan.cpp
+@@ -34,7 +34,7 @@ PipelineManagerVulkan::~PipelineManagerVulkan() {
+ 	// Block on all pipelines to make sure any background compiles are done.
+ 	// This is very important to do before we start trying to tear down the shaders - otherwise, we might
+ 	// be deleting shaders before queued pipeline creations that use them are performed.
+-	pipelines_.Iterate([](const VulkanPipelineKey &key, VulkanPipeline *value) {
++	pipelines_.Entries().Iterate([](const VulkanPipelineKey &key, VulkanPipeline *value) {
+ 		if (value->pipeline) {
+ 			value->pipeline->BlockUntilCompiled();
+ 		}
+@@ -46,7 +46,7 @@ PipelineManagerVulkan::~PipelineManagerVulkan() {
+ }
+ 
+ void PipelineManagerVulkan::Clear() {
+-	pipelines_.Iterate([&](const VulkanPipelineKey &key, VulkanPipeline *value) {
++	pipelines_.Entries().Iterate([&](const VulkanPipelineKey &key, VulkanPipeline *value) {
+ 		if (!value->pipeline) {
+ 			// Something went wrong.
+ 			ERROR_LOG(Log::G3D, "Null pipeline found in PipelineManagerVulkan::Clear - didn't wait for asyncs?");
+@@ -60,7 +60,7 @@ void PipelineManagerVulkan::Clear() {
+ }
+ 
+ void PipelineManagerVulkan::InvalidateMSAAPipelines() {
+-	pipelines_.Iterate([&](const VulkanPipelineKey &key, VulkanPipeline *value) {
++	pipelines_.Entries().Iterate([&](const VulkanPipelineKey &key, VulkanPipeline *value) {
+ 		value->pipeline->DestroyVariants(vulkan_, true);
+ 	});
+ }
+@@ -429,8 +429,8 @@ std::vector<std::string> PipelineManagerVulkan::DebugGetObjectIDs(DebugShaderTyp
+ 	switch (type) {
+ 	case SHADER_TYPE_PIPELINE:
+ 	{
+-		ids.reserve(pipelines_.size());
+-		pipelines_.Iterate([&](const VulkanPipelineKey &key, VulkanPipeline *value) {
++		ids.reserve(pipelines_.Entries().size());
++		pipelines_.Entries().Iterate([&](const VulkanPipelineKey &key, VulkanPipeline *value) {
+ 			std::string id;
+ 			key.ToString(&id);
+ 			ids.push_back(id);
+@@ -531,7 +531,7 @@ std::string PipelineManagerVulkan::DebugGetObjectString(const std::string &id, D
+ 	pipelineKey.FromString(id);
+ 
+ 	VulkanPipeline *pipeline;
+-	if (!pipelines_.Get(pipelineKey, &pipeline)) {
++	if (!pipelines_.Entries().Get(pipelineKey, &pipeline)) {
+ 		return "N/A (missing)";
+ 	}
+ 	_assert_(pipeline != nullptr);
+@@ -744,7 +744,7 @@ void PipelineManagerVulkan::SavePipelineCache(FILE *file) {
+ 	// Make sure the set of pipelines we write is "unique".
+ 	std::set<StoredVulkanPipelineKey> keys;
+ 
+-	pipelines_.Iterate([&keys](const VulkanPipelineKey &pkey, VulkanPipeline *value) {
++	pipelines_.Entries().Iterate([&keys](const VulkanPipelineKey &pkey, VulkanPipeline *value) {
+ 		_dbg_assert_(pkey.raster.topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST && pkey.raster.topology != VK_PRIMITIVE_TOPOLOGY_LINE_LIST);
+ 		StoredVulkanPipelineKey key{};
+ 		key.raster = pkey.raster;
+@@ -769,7 +769,7 @@ void PipelineManagerVulkan::SavePipelineCache(FILE *file) {
+ 		fwrite(&key, sizeof(key), 1, file);
+ 	}
+ 
+-	NOTICE_LOG(Log::G3D, "Saved Vulkan pipeline ID cache (%d unique pipelines/%d).", (int)keys.size(), (int)pipelines_.size());
++	NOTICE_LOG(Log::G3D, "Saved Vulkan pipeline ID cache (%d unique pipelines/%d).", (int)keys.size(), (int)pipelines_.Entries().size());
+ }
+ 
+ bool PipelineManagerVulkan::LoadPipelineCache(FILE *file, const Path &filename, ShaderManagerVulkan *shaderManager, Draw::DrawContext *drawContext, VKRPipelineLayout *layout, int multiSampleLevel) {
+diff --git a/GPU/Vulkan/PipelineManagerVulkan.h b/GPU/Vulkan/PipelineManagerVulkan.h
+index 5999488de5..910465c9e5 100644
+--- a/GPU/Vulkan/PipelineManagerVulkan.h
++++ b/GPU/Vulkan/PipelineManagerVulkan.h
+@@ -19,7 +19,7 @@
+ 
+ #include <cstring>
+ 
+-#include "Common/Data/Collections/Hashmaps.h"
++#include "GPU/Common/GPUObjectCache.h"
+ #include "Common/Thread/Promise.h"
+ 
+ #include "GPU/Common/VertexDecoderCommon.h"
+@@ -89,7 +89,7 @@ class PipelineManagerVulkan {
+ 	// variantMask is only used when loading pipelines from cache.
+ 	VulkanPipeline *GetOrCreatePipeline(VulkanRenderManager *renderManager, ShaderManagerVulkan *shaderManager, VKRPipelineLayout *layout, const VulkanPipelineRasterStateKey &rasterKey, const DecVtxFormat *decFmt,
+ 		VShaderID vid, FShaderID fid, bool useHwTransform, u32 variantMask, int multiSampleLevel, bool cacheLoad);
+-	int GetNumPipelines() const { return (int)pipelines_.size(); }
++	int GetNumPipelines() const { return (int)pipelines_.Entries().size(); }
+ 
+ 	void Clear();
+ 
+@@ -107,14 +107,14 @@ class PipelineManagerVulkan {
+ 	bool LoadPipelineCache(FILE *file, const Path &filename, ShaderManagerVulkan *shaderManager, Draw::DrawContext *drawContext, VKRPipelineLayout *layout, int multiSampleLevel);
+ 
+ 	// For analysis only.
+-	const DenseHashMap<VulkanPipelineKey, VulkanPipeline *> &GetPipelines() const { return pipelines_; }
++	const DenseHashMap<VulkanPipelineKey, VulkanPipeline *> &GetPipelines() const { return pipelines_.Entries(); }
+ 
+ private:
+ 	bool InitPipelineCache(const Path &filename);
+ 	void ReleasePipelineCache();
+ 	bool loadedDriverCache_ = false;
+ 	uint64_t driverCacheChecksum_ = 0;
+-	DenseHashMap<VulkanPipelineKey, VulkanPipeline *> pipelines_;
++	GPUObjectCache<VulkanPipelineKey, VulkanPipeline> pipelines_;
+ 	VkPipelineCache pipelineCache_ = VK_NULL_HANDLE;
+ 	VulkanContext *vulkan_;
+ };

@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 08:59:52 -0300
+Subject: [PATCH 06/63] GE: Service outstanding worker jobs before skipping
+ idle cycles
+
+
+diff --git a/Core/Config.h b/Core/Config.h
+index a159b1f73c..3d22a6388e 100644
+--- a/Core/Config.h
++++ b/Core/Config.h
+@@ -448,7 +448,7 @@ struct Config : public ConfigBlock {
+ 	std::string sTextureShaderName;
+ 	bool bGfxDebugOutput;
+ 	int iInflightFrames;
+-	// ArchR: run the GE on its own thread. 0 off, 1 overlapped, 2 handed over and waited for.
++	// ArchR: run the GE on its own thread. 0 off, 1 overlapped, 2 waited for at once, 3 overlapped with lock-free idle checks.
+ 	int iGeWorkerThread;
+ 	bool bRenderDuplicateFrames;
+ 	int iLimitFrameRateTo30;  // FrameRateLimit30
+diff --git a/Core/HLE/sceGe.cpp b/Core/HLE/sceGe.cpp
+index a7f06b0170..104da72bc5 100644
+--- a/Core/HLE/sceGe.cpp
++++ b/Core/HLE/sceGe.cpp
+@@ -362,16 +362,6 @@ bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks) {
+ 	return true;
+ }
+ 
+-bool __GeAnyThreadWaiting() {
+-	if (!drawWaitingThreads.empty())
+-		return true;
+-	for (const auto &it : listWaitingThreads) {
+-		if (!it.second.empty())
+-			return true;
+-	}
+-	return false;
+-}
+-
+ void __GeWaitCurrentThread(GPUSyncType type, SceUID waitId, const char *reason) {
+ 	WaitType waitType;
+ 	if (type == GPU_SYNC_DRAW) {
+diff --git a/Core/HLE/sceGe.h b/Core/HLE/sceGe.h
+index 2a94d1587e..324803a93f 100644
+--- a/Core/HLE/sceGe.h
++++ b/Core/HLE/sceGe.h
+@@ -54,8 +54,6 @@ void __GeInit();
+ void __GeDoState(PointerWrap &p);
+ void __GeShutdown();
+ bool __GeTriggerSync(GPUSyncType waitType, int id, u64 atTicks);
+-// A thread is in sceGeListSync/sceGeDrawSync, waiting for the GE.
+-bool __GeAnyThreadWaiting();
+ bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks);
+ // Forgets the GE interrupts that have been raised but not taken, as resetting the GE does.
+ void __GeCancelRaisedInterrupts(bool interruptRunning);
+diff --git a/GPU/GPUCommon.cpp b/GPU/GPUCommon.cpp
+index 1f71f543c1..6e9e152d0b 100644
+--- a/GPU/GPUCommon.cpp
++++ b/GPU/GPUCommon.cpp
+@@ -97,9 +97,9 @@ void GPU_WorkerIdle() {
+ 	// has to be done (and its END handled here) before time skips ahead.
+ 	if (!gpu || !gpu->WorkerActive())
+ 		return;
+-	// Mode 3: only when a thread sits in a GE sync. A wait for something else (vblank) lets the
+-	// worker go on, as the real GE does while the CPU idles.
+-	if (g_Config.iGeWorkerThread == 3 && !__GeAnyThreadWaiting() && !g_geWorkerNeedsEmu.load(std::memory_order_acquire))
++	// Even a vblank wait can skip past an interrupt the worker hasn't scheduled yet.
++	// Mode 3 can avoid the lock only after the worker has published all pending work.
++	if (g_Config.iGeWorkerThread == 3 && !gpu->WorkerBusy() && !g_geWorkerNeedsEmu.load(std::memory_order_acquire))
+ 		return;
+ 	gpu->WorkerService();
+ }
+@@ -145,9 +145,11 @@ void GPUCommon::WorkerLoop() {
+ 
+ 		lock.lock();
+ 		workerBusy_ = false;
+-		workerBusyFlag_.store(false, std::memory_order_release);
+ 		if (workerYielded_ || !workerDeferred_.empty())
+ 			g_geWorkerNeedsEmu.store(true, std::memory_order_release);
++		// GPU_WorkerIdle checks this first. Observing an idle worker must also make
++		// its END or deferred sync visible before the emulated CPU advances.
++		workerBusyFlag_.store(false, std::memory_order_release);
+ 		workerIdle_.notify_all();
+ 	}
+ }

@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 11:09:13 -0300
+Subject: [PATCH 14/63] SAS: Reuse the gain across a grain when the envelope
+ stops changing
+
+
+diff --git a/Core/HW/SasAudio.cpp b/Core/HW/SasAudio.cpp
+index 0111d667eb..535b255752 100644
+--- a/Core/HW/SasAudio.cpp
++++ b/Core/HW/SasAudio.cpp
+@@ -633,6 +633,19 @@ void SasInstance::MixVoice(SasVoice &voice) {
+ 		}
+ 
+ 		const bool needsInterp = voicePitch != PSP_SAS_PITCH_BASE || (sampleFrac & PSP_SAS_PITCH_MASK) != 0;
++		auto envelopeGain = [&voice]() {
++			// Convert the envelope from Q30 to Q15, rounding to the nearest step.
++			// A fast decay can leave the height below zero for a sample, as the switch to sustain
++			// doesn't reset it. Don't let that invert the waveform into a full-scale click.
++			const int height = std::max(voice.envelope.GetHeight(), 0);
++			return (height + (1 << 14)) >> 15;
++		};
++		const int initialGain = envelopeGain();
++		const bool constant = voice.envelope.IsConstant();
++		const int volumeLeft = voice.volumeLeft;
++		const int volumeRight = voice.volumeRight;
++		const int effectLeft = voice.effectLeft;
++		const int effectRight = voice.effectRight;
+ 		for (int i = delay; i < grainSize; i++) {
+ 			const int16_t *s = mixTemp_ + (sampleFrac >> PSP_SAS_PITCH_BASE_SHIFT);
+ 
+@@ -644,13 +657,11 @@ void SasInstance::MixVoice(SasVoice &voice) {
+ 			}
+ 			sampleFrac += voicePitch;
+ 
+-			// The maximum envelope height (PSP_SAS_ENVELOPE_HEIGHT_MAX) is (1 << 30) - 1.
+-			// Reduce it to 14 bits, by shifting off 15.  Round up by adding (1 << 14) first.
+-			// A fast decay can leave the height below zero for a sample, as the switch to sustain
+-			// doesn't reset it. Don't let that invert the waveform into a full-scale click.
+-			int envelopeValue = std::max(voice.envelope.GetHeight(), 0);
+-			voice.envelope.Step();
+-			envelopeValue = (envelopeValue + (1 << 14)) >> 15;
++			int envelopeValue = initialGain;
++			if (!constant) {
++				envelopeValue = envelopeGain();
++				voice.envelope.Step();
++			}
+ 
+ 			// We just scale by the envelope before we scale by volumes.
+ 			// Again, we round up by adding (1 << 14) first (*after* multiplying.)
+@@ -659,10 +670,10 @@ void SasInstance::MixVoice(SasVoice &voice) {
+ 			// We mix into this 32-bit temp buffer and clip in a second loop
+ 			// Ideally, the shift right should be there too but for now I'm concerned about
+ 			// not overflowing.
+-			mixBuffer[i * 2] += (sample * voice.volumeLeft) >> 12;
+-			mixBuffer[i * 2 + 1] += (sample * voice.volumeRight) >> 12;
+-			sendBuffer[i * 2] += sample * voice.effectLeft >> 12;
+-			sendBuffer[i * 2 + 1] += sample * voice.effectRight >> 12;
++			mixBuffer[i * 2] += (sample * volumeLeft) >> 12;
++			mixBuffer[i * 2 + 1] += (sample * volumeRight) >> 12;
++			sendBuffer[i * 2] += sample * effectLeft >> 12;
++			sendBuffer[i * 2 + 1] += sample * effectRight >> 12;
+ 		}
+ 
+ 		voice.resampleHist[0] = mixTemp_[tempPos - 2];
+@@ -1072,6 +1083,14 @@ inline void ADSREnvelope::Step() {
+ 	}
+ }
+ 
++// Step depends only on the envelope. If neither the phase nor the full
++// (unclamped) height changes, every remaining step in this grain is identical.
++bool ADSREnvelope::IsConstant() const {
++	ADSREnvelope next = *this;
++	next.Step();
++	return next.state_ == state_ && next.height_ == height_;
++}
++
+ void ADSREnvelope::KeyOn() {
+ 	SetState(STATE_KEYON);
+ }
+diff --git a/Core/HW/SasAudio.h b/Core/HW/SasAudio.h
+index 01a5580758..a597a1ea35 100644
+--- a/Core/HW/SasAudio.h
++++ b/Core/HW/SasAudio.h
+@@ -173,6 +173,7 @@ class ADSREnvelope {
+ 	void End();
+ 
+ 	inline void Step();
++	bool IsConstant() const;
+ 
+ 	int GetHeight() const {
+ 		return (int)(height_ > (s64)PSP_SAS_ENVELOPE_HEIGHT_MAX ? PSP_SAS_ENVELOPE_HEIGHT_MAX : height_);

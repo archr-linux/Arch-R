@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 09:23:01 -0300
+Subject: [PATCH 10/63] GPU: Compute vertex limits once when merging
+ non-indexed triangles
+
+
+diff --git a/GPU/Common/DrawEngineCommon.cpp b/GPU/Common/DrawEngineCommon.cpp
+index 1298d5be7b..c977167f28 100644
+--- a/GPU/Common/DrawEngineCommon.cpp
++++ b/GPU/Common/DrawEngineCommon.cpp
+@@ -1379,7 +1379,7 @@ int DrawEngineCommon::ClipCullPrims(GEPrimitiveType prim, u8 *verts, const DecVt
+ // Takes a list of consecutive PRIM opcodes, and extends the current draw call to include them.
+ // This is just a performance optimization. NOTE: This isn't compatible with really accurate culling,
+ // unless we refactor things a bit.
+-int DrawEngineCommon::ExtendNonIndexedPrim(const uint32_t *cmd, const uint32_t *stall, const VertexDecoder *dec, u32 vertTypeID, bool clockwise, int *bytesRead, bool isTriangle, ClipInfoFlags clipInfoFlags, int maxVerts) {
++int DrawEngineCommon::ExtendNonIndexedTriangles(const uint32_t *cmd, const uint32_t *stall, const VertexDecoder *dec, bool clockwise, int *bytesRead, ClipInfoFlags clipInfoFlags, int maxVerts) {
+ 	if (clipInfoFlags & ClipInfoFlags::Valid) {
+ 		clipInfoFlags_ |= clipInfoFlags;
+ 	}
+@@ -1388,6 +1388,11 @@ int DrawEngineCommon::ExtendNonIndexedPrim(const uint32_t *cmd, const uint32_t *
+ 	int prevDrawVerts = numDrawVerts_ - 1;
+ 	DeferredVerts &dv = drawVerts_[prevDrawVerts];
+ 	int offset = dv.vertexCount;
++	// Only contiguous, non-indexed triangles reach this path. Their vertex
++	// expansion is zero and the remaining draw, decode and memory limits are
++	// fixed for the entire run. Compare each end offset with the tightest one.
++	const int maxOffset = std::min(VERTEX_BUFFER_MAX - vertexCountInDrawCalls_,
++		offset + std::min(maxVerts, VERTEX_BUFFER_MAX - numVertsToDecode_));
+ 
+ 	_dbg_assert_(numDrawInds_ <= MAX_DEFERRED_DRAW_INDS);  // if it's equal, the check below will take care of it before any action is taken.
+ 	_dbg_assert_(numDrawVerts_ > 0);
+@@ -1403,18 +1408,11 @@ int DrawEngineCommon::ExtendNonIndexedPrim(const uint32_t *cmd, const uint32_t *
+ 			break;
+ 		}
+ 		GEPrimitiveType newPrim = static_cast<GEPrimitiveType>((data >> 16) & 7);
+-		if (IsTrianglePrim(newPrim) != isTriangle)
++		if (!IsTrianglePrim(newPrim))
+ 			break;
+-		int vertexCount = data & 0xFFFF;
+-		const int expanded = ExpandedVertexCount(newPrim, vertexCount);
+-		if (numDrawInds >= MAX_DEFERRED_DRAW_INDS || vertexCountInDrawCalls_ + offset + vertexCount > VERTEX_BUFFER_MAX || numVertsToDecode_ + (offset - dv.vertexCount) + vertexCount > VERTEX_BUFFER_MAX || expandedVertsInDrawCalls_ + expanded > VERTEX_BUFFER_MAX) {
++		const int vertexCount = data & 0xFFFF;
++		if (numDrawInds >= MAX_DEFERRED_DRAW_INDS || offset + vertexCount > maxOffset)
+ 			break;
+-		}
+-		// The vertices would run off the end of memory. Execute_Prim drops the draw.
+-		if ((int)(offset - dv.vertexCount) + vertexCount > maxVerts) {
+-			break;
+-		}
+-		expandedVertsInDrawCalls_ += expanded;
+ 		DeferredInds &di = drawInds_[numDrawInds++];
+ 		di.indexType = 0;
+ 		di.prim = newPrim;
+diff --git a/GPU/Common/DrawEngineCommon.h b/GPU/Common/DrawEngineCommon.h
+index 9e9de62d80..955a090d99 100644
+--- a/GPU/Common/DrawEngineCommon.h
++++ b/GPU/Common/DrawEngineCommon.h
+@@ -128,7 +128,7 @@ class DrawEngineCommon {
+ 	}
+ 
+ 	// maxVerts: how many vertices fit in valid memory from the current vertex address.
+-	int ExtendNonIndexedPrim(const uint32_t *cmd, const uint32_t *stall, const VertexDecoder *dec, u32 vertTypeID, bool clockwise, int *bytesRead, bool isTriangle, ClipInfoFlags clipInfoFlags, int maxVerts);
++	int ExtendNonIndexedTriangles(const uint32_t *cmd, const uint32_t *stall, const VertexDecoder *dec, bool clockwise, int *bytesRead, ClipInfoFlags clipInfoFlags, int maxVerts);
+ 	bool SubmitPrim(const void *verts, const void *inds, GEPrimitiveType prim, int vertexCount, const VertexDecoder *dec, u32 vertTypeID, bool clockwise, int *bytesRead, ClipInfoFlags clipInfoFlags);
+ 	void SkipPrim(GEPrimitiveType prim, int vertexCount, const VertexDecoder *dec, int *bytesRead);
+ 
+diff --git a/GPU/GPUCommonHW.cpp b/GPU/GPUCommonHW.cpp
+index e8483de1df..a42146b40d 100644
+--- a/GPU/GPUCommonHW.cpp
++++ b/GPU/GPUCommonHW.cpp
+@@ -1140,7 +1140,7 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
+ 				// the first one's flags, so one crossing a Z plane after one that doesn't isn't clipped on the CPU.
+ 				_dbg_assert_((vertexType & GE_VTYPE_IDX_MASK) == GE_VTYPE_IDX_NONE);
+ 				const int maxVerts = Memory::MaxSizeAtAddress(gstate_c.vertexAddr) / decoder->VertexSize();
+-				int commandsExecuted = drawEngineCommon_->ExtendNonIndexedPrim(src, stall, decoder, vertTypeID, clockwise, &bytesRead, isTriangle, flags, maxVerts);
++				int commandsExecuted = drawEngineCommon_->ExtendNonIndexedTriangles(src, stall, decoder, clockwise, &bytesRead, flags, maxVerts);
+ 				if (!commandsExecuted) {
+ 					goto bail;
+ 				}

@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 15:29:16 -0300
+Subject: [PATCH 42/63] ARM64: Decode pairs of matching single-weight vertices
+ with NEON on request
+
+
+diff --git a/GPU/Common/VertexDecoderArm64.cpp b/GPU/Common/VertexDecoderArm64.cpp
+index 8abd3c481d..fe81152fe8 100644
+--- a/GPU/Common/VertexDecoderArm64.cpp
++++ b/GPU/Common/VertexDecoderArm64.cpp
+@@ -19,6 +19,8 @@
+ #if PPSSPP_ARCH(ARM64)
+ 
+ #include <cfloat>
++#include <cstdlib>
++#include <cstring>
+ 
+ #include "Common/CPUDetect.h"
+ #include "Common/Log.h"
+@@ -144,6 +146,102 @@ static const JitLookup jitLookup[] = {
+ };
+ 
+ 
++// Emit a prefix loop for a run of equal single weights. Return the
++// branch that skips the ordinary loop when all vertices were consumed.
++FixupBranch VertexDecoderJitCache::Jit_PairedFloatSkin() {
++	const VertexDecoder &dec = *dec_;
++	const int s = dec.VertexSize();  // Source stride.
++	const int d = dec.decFmt.stride;  // Decoded stride.
++	CMP(counterReg, 2);
++	FixupBranch single = B(CC_LT);
++	// Keep the first weight's bit pattern in W9. Using the normal multiply
++	// also handles weights other than 1. Only Q16-Q19 hold a bone here.
++	LDR(INDEX_UNSIGNED, W9, srcReg, 0);
++	fp.FMOV(S3, W9);
++	Jit_ApplyWeights();
++	fp.DUP(64, Q20, Q0, 0);
++	fp.DUP(64, Q21, Q1, 0);
++
++	// Check both weights before touching the output. On a change, hand
++	// the remaining vertices back to the ordinary loop with both pointers
++	// and the accumulated alpha intact.
++	const u8 *pairStart = NopAlignCode16();
++	LDR(INDEX_UNSIGNED, W10, srcReg, 0);
++	LDR(INDEX_UNSIGNED, W11, srcReg, s);
++	EOR(W10, W10, W9);
++	EOR(W11, W11, W9);
++	ORR(W10, W10, W11);
++	FixupBranch different = CBNZ(W10);
++
++	// Interleave two position and normal transforms. Pack both UVs in
++	// Q14, and expand the two RGBA4444 colors in the integer pipeline.
++	fp.LDUR(128, Q2, srcReg, dec.nrmoff);
++	fp.LDUR(128, Q3, srcReg, s + dec.nrmoff);
++	LDRH(INDEX_UNSIGNED, W7, srcReg, dec.tcoff);
++	LDRH(INDEX_UNSIGNED, W8, srcReg, s + dec.tcoff);
++	fp.SXTL(8, D10, S2);
++	fp.SXTL(8, D11, S3);
++	ORR(W7, W7, W8, ArithOption(W8, ST_LSL, 16));
++	fp.FMUL(32, Q8, Q4, Q2, 1);
++	fp.FMUL(32, Q9, Q4, Q3, 1);
++	fp.FMOV(S14, W7);
++	fp.SXTL(16, Q10, D10);
++	fp.SXTL(16, Q11, D11);
++	LDRH(INDEX_UNSIGNED, W3, srcReg, dec.coloff);
++	LDRH(INDEX_UNSIGNED, W4, srcReg, s + dec.coloff);
++	fp.UXTL(8, Q14, D14);
++	fp.FMLA(32, Q8, Q5, Q2, 2);
++	fp.FMLA(32, Q9, Q5, Q3, 2);
++	fp.SCVTF(32, Q10, Q10, 7);
++	fp.SCVTF(32, Q11, Q11, 7);
++	ORR(W3, W3, W3, ArithOption(W3, ST_LSL, 8));
++	ORR(W4, W4, W4, ArithOption(W4, ST_LSL, 8));
++	fp.UXTL(16, Q14, D14);
++	fp.FMLA(32, Q8, Q6, Q2, 3);
++	fp.FMLA(32, Q9, Q6, Q3, 3);
++	ANDI2R(W3, W3, 0x00FF00FF, scratchReg);
++	ANDI2R(W4, W4, 0x00FF00FF, scratchReg);
++	fp.FMUL(32, Q12, Q4, Q10, 0);
++	fp.FMUL(32, Q13, Q4, Q11, 0);
++	fp.UCVTF(32, Q14, Q14, 7);
++	ORR(W3, W3, W3, ArithOption(W3, ST_LSL, 4));
++	ORR(W4, W4, W4, ArithOption(W4, ST_LSL, 4));
++	fp.FADD(32, Q8, Q8, Q7);
++	fp.FADD(32, Q9, Q9, Q7);
++	fp.MOV(Q15, Q21);
++	ANDI2R(W3, W3, 0x0F0F0F0F, scratchReg);
++	ANDI2R(W4, W4, 0x0F0F0F0F, scratchReg);
++	fp.FMLA(32, Q12, Q5, Q10, 1);
++	fp.FMLA(32, Q13, Q5, Q11, 1);
++	fp.FMLA(32, Q15, Q14, Q20);
++	ORR(W3, W3, W3, ArithOption(W3, ST_LSL, 4));
++	ORR(W4, W4, W4, ArithOption(W4, ST_LSL, 4));
++	STR(INDEX_UNSIGNED, W3, dstReg, dec.decFmt.c0off);
++	STR(INDEX_UNSIGNED, W4, dstReg, d + dec.decFmt.c0off);
++	fp.FMLA(32, Q12, Q6, Q10, 2);
++	fp.FMLA(32, Q13, Q6, Q11, 2);
++	AND(W3, W3, W4);
++	ORN(alphaNonFullReg, alphaNonFullReg, W3, ArithOption(W3, ST_ASR, 24));
++	// Keep the same store order as two iterations. Each position
++	// overwrites the normal's padding and may reach into the next UV.
++	fp.STUR(64, D15, dstReg, dec.decFmt.uvoff);
++	fp.EXT(Q15, Q15, Q15, 8);
++	fp.STUR(128, Q12, dstReg, dec.decFmt.nrmoff);
++	fp.STUR(128, Q8, dstReg, dec.decFmt.posoff);
++	fp.STUR(64, D15, dstReg, d + dec.decFmt.uvoff);
++	fp.STUR(128, Q13, dstReg, d + dec.decFmt.nrmoff);
++	fp.STUR(128, Q9, dstReg, d + dec.decFmt.posoff);
++	ADDI2R(srcReg, srcReg, 2 * s, scratchReg);
++	ADDI2R(dstReg, dstReg, 2 * d, scratchReg);
++	SUB(counterReg, counterReg, 2);
++	CMP(counterReg, 2);
++	B(CC_GE, pairStart);
++	FixupBranch done = CBZ(counterReg);
++	SetJumpTarget(different);
++	SetJumpTarget(single);
++	return done;
++}
++
+ JittedVertexDecoder VertexDecoderJitCache::Compile(const VertexDecoder &dec, int32_t *jittedSize) {
+ 	dec_ = &dec;
+ 
+@@ -259,6 +357,19 @@ JittedVertexDecoder VertexDecoderJitCache::Compile(const VertexDecoder &dec, int
+ 	if (reuseWeight)
+ 		MOVI2R(W9, 256);  // Outside the byte range, so the first vertex always builds the matrix.
+ 
++	bool pairs = false;
++#if PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
++	const char *pairOption = std::getenv("PPSSPP_ARM64_SKIN_PAIRS");
++	pairs = pairOption && !std::strcmp(pairOption, "1") && dec.skinInDecode && dec.nweights == 1 && dec.morphcount == 1 &&
++		dec.numSteps_ == 5 && dec.steps_[0] == &VertexDecoder::Step_WeightsFloatSkin &&
++		dec.steps_[1] == &VertexDecoder::Step_TcU8Prescale && dec.steps_[2] == &VertexDecoder::Step_Color4444 &&
++		dec.steps_[3] == &VertexDecoder::Step_NormalS8Skin && dec.steps_[4] == &VertexDecoder::Step_PosFloatSkin &&
++		dec.posoff == dec.nrmoff + 4;
++#endif
++	FixupBranch pairDone{};
++	if (pairs)
++		pairDone = Jit_PairedFloatSkin();
++
+ 	const u8 *loopStart = NopAlignCode16();
+ 	if (reuseWeight) {
+ 		LDRB(INDEX_UNSIGNED, W10, srcReg, 0);
+@@ -355,6 +466,8 @@ JittedVertexDecoder VertexDecoderJitCache::Compile(const VertexDecoder &dec, int
+ 	ADDI2R(dstReg, dstReg, dec.decFmt.stride, scratchReg);
+ 	SUBS(counterReg, counterReg, 1);
+ 	B(CC_NEQ, loopStart);
++	if (pairs)
++		SetJumpTarget(pairDone);
+ 
+ 	if (updateFullAlpha) {
+ 		FixupBranch skip = CBZ(alphaNonFullReg);
+diff --git a/GPU/Common/VertexDecoderCommon.h b/GPU/Common/VertexDecoderCommon.h
+index 37bad8091f..1d650380a0 100644
+--- a/GPU/Common/VertexDecoderCommon.h
++++ b/GPU/Common/VertexDecoderCommon.h
+@@ -473,6 +473,7 @@ class VertexDecoderJitCache : public VERTEXDECODER_JIT_BACKEND {
+ 	const VertexDecoder *dec_ = nullptr;
+ #if PPSSPP_ARCH(ARM64)
+ 	enum class MorphInput { S8x3, S16x3, U8x2, U16x2, U8x4, F32x2, F32x3 };
++	Arm64Gen::FixupBranch Jit_PairedFloatSkin();
+ 	void Jit_MorphSum(MorphInput input, int srcoff, int fracBits, bool fused);
+ 	void Jit_ColorMorph16(const void *constants, bool fullAlpha);
+ 	void Jit_WriteMorphColorArm64(bool checkAlpha, bool forceFullAlpha);

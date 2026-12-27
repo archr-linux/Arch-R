@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 14:10:51 -0300
+Subject: [PATCH 40/63] ARM64: Allow conditional exits to link and relink to
+ checked JIT entries
+
+
+diff --git a/Core/MIPS/ARM64/Arm64IRCompBranch.cpp b/Core/MIPS/ARM64/Arm64IRCompBranch.cpp
+index 25389719f3..419118dba9 100644
+--- a/Core/MIPS/ARM64/Arm64IRCompBranch.cpp
++++ b/Core/MIPS/ARM64/Arm64IRCompBranch.cpp
+@@ -125,8 +125,7 @@ void Arm64JitBackend::CompIR_ExitIf(IRInst inst) {
+ 				_assert_(false);
+ 		}
+ 
+-		WriteConstExit(inst.constant);
+-		SetJumpTarget(fixup);
++		WriteConditionalExit(inst.constant, fixup);
+ 		break;
+ 
+ 	case IROp::ExitToConstIfGtZ:
+@@ -134,8 +133,7 @@ void Arm64JitBackend::CompIR_ExitIf(IRInst inst) {
+ 		FlushAll();
+ 		CMP(lhs, 0);
+ 		fixup = B(CC_LE);
+-		WriteConstExit(inst.constant);
+-		SetJumpTarget(fixup);
++		WriteConditionalExit(inst.constant, fixup);
+ 		break;
+ 
+ 	case IROp::ExitToConstIfGeZ:
+@@ -143,8 +141,7 @@ void Arm64JitBackend::CompIR_ExitIf(IRInst inst) {
+ 		lhs = regs_.MapGPR(inst.src1);
+ 		FlushAll();
+ 		fixup = TBNZ(lhs, 31);
+-		WriteConstExit(inst.constant);
+-		SetJumpTarget(fixup);
++		WriteConditionalExit(inst.constant, fixup);
+ 		break;
+ 
+ 	case IROp::ExitToConstIfLtZ:
+@@ -152,8 +149,7 @@ void Arm64JitBackend::CompIR_ExitIf(IRInst inst) {
+ 		lhs = regs_.MapGPR(inst.src1);
+ 		FlushAll();
+ 		fixup = TBZ(lhs, 31);
+-		WriteConstExit(inst.constant);
+-		SetJumpTarget(fixup);
++		WriteConditionalExit(inst.constant, fixup);
+ 		break;
+ 
+ 	case IROp::ExitToConstIfLeZ:
+@@ -161,8 +157,7 @@ void Arm64JitBackend::CompIR_ExitIf(IRInst inst) {
+ 		FlushAll();
+ 		CMP(lhs, 0);
+ 		fixup = B(CC_GT);
+-		WriteConstExit(inst.constant);
+-		SetJumpTarget(fixup);
++		WriteConditionalExit(inst.constant, fixup);
+ 		break;
+ 
+ 	case IROp::ExitToConstIfFpTrue:
+diff --git a/Core/MIPS/ARM64/Arm64IRJit.cpp b/Core/MIPS/ARM64/Arm64IRJit.cpp
+index d3fabeb5fe..a6d6cdf5f1 100644
+--- a/Core/MIPS/ARM64/Arm64IRJit.cpp
++++ b/Core/MIPS/ARM64/Arm64IRJit.cpp
+@@ -73,6 +73,8 @@ Arm64JitBackend::Arm64JitBackend(JitOptions &jitopt, const std::unique_ptr<JitWa
+ 	// Stubs are filled after earlier blocks on the same page have been finalized.
+ 	const char *stubs = std::getenv("PPSSPP_ARM64_COLD_STUBS");
+ 	useColdStubs_ = stubs && std::strcmp(stubs, "1") == 0 && !PlatformIsWXExclusive();
++	const char *conditions = std::getenv("PPSSPP_ARM64_COND_LINKS");
++	linkConditions_ = useColdStubs_ && conditions && std::strcmp(conditions, "1") == 0;
+ #endif
+ }
+ 
+@@ -400,6 +402,52 @@ void Arm64JitBackend::WriteFlowExit(ARM64Reg exitReg) {
+ 	}
+ }
+ 
++// TBZ/TBNZ have a signed 14-bit word displacement, CBZ/CBNZ and B.cond have 19.
++static bool ConditionalExitInRange(const FixupBranch &branch, const u8 *target) {
++	const int range = branch.type == 3 || branch.type == 4 ? 32768 : 1048576;
++	const ptrdiff_t delta = target - branch.ptr;
++	return delta >= -range && delta < range;
++}
++
++void Arm64JitBackend::WriteConditionalExit(uint32_t pc, const FixupBranch &skip) {
++	// Keep the normal two instructions while collecting edge counts. The
++	// conditional must have its own reachable dispatcher stub even before linking.
++	if (!linkConditions_ || !jo.enableBlocklink || jo.useBackJump || counterPtr_ ||
++		nextStubOffset_ >= stubEndOffset_ || !ConditionalExitInRange(skip, GetBasePtr() + nextStubOffset_)) {
++		WriteConstExit(pc);
++		SetJumpTarget(skip);
++		return;
++	}
++
++	// The original condition skips an unconditional exit. Reverse it to
++	// branch directly to the target and let the other path fall through.
++	FixupBranch taken = skip;
++	switch (skip.type) {
++	case 0:  // CBZ / CBNZ
++	case 1:
++		taken.type ^= 1;
++		break;
++	case 2:  // B.cond
++		taken.cond = (CCFlags)(skip.cond ^ 1);
++		break;
++	case 3:  // TBZ to TBNZ
++		taken.type = 4;
++		break;
++	case 4:  // TBNZ to TBZ
++		taken.type = 3;
++		break;
++	default:
++		WriteConstExit(pc);
++		SetJumpTarget(skip);
++		return;
++	}
++	const int offset = (int)GetOffset(skip.ptr);
++	const u8 *stub = WriteColdStub(pc, dispatcherPCInSCRATCH1_);
++	ARM64XEmitter(stub, GetWritablePtrFromCodePtr(stub)).SetJumpTarget(taken);
++	conditionalExits_[offset] = {taken, (int)GetOffset(stub)};
++	AddLinkableExit(compilingBlockNum_, pc, offset, 4);
++}
++
+ void Arm64JitBackend::WriteConstExit(uint32_t pc) {
+ 	if (counterPtr_ && counterEnd_ - counterPtr_ >= 64 && warmup_ && warmup_->Flow() && jo.enableBlocklink) {
+ 		const u32 from = GetNativeBlock(compilingBlockNum_)->startPC;
+@@ -447,6 +495,24 @@ void Arm64JitBackend::OverwriteExit(int srcOffset, int len, int block_num) {
+ 	_dbg_assert_(len >= MIN_BLOCK_EXIT_LEN);
+ 
+ 	const IRNativeBlock *nativeBlock = GetNativeBlock(block_num);
++	if (nativeBlock && linkConditions_) {
++		auto it = conditionalExits_.find(srcOffset);
++		if (it != conditionalExits_.end()) {
++			const ConditionalExit &exit = it->second;
++			const u8 *target = GetBasePtr() + nativeBlock->checkedOffset;
++			if (!ConditionalExitInRange(exit.taken, target)) {
++				// Recompilation can put the same guest PC out of range.
++				// An unconditional branch reaches the entire code cache.
++				const u8 *stub = GetBasePtr() + exit.stubOffset;
++				ARM64XEmitter(stub, GetWritablePtrFromCodePtr(stub)).B(target);
++				AddPendingIcacheFlush(stub, stub + 4);
++				target = stub;
++			}
++			ARM64XEmitter(target, GetWritablePtrFromCodePtr(target)).SetJumpTarget(exit.taken);
++			AddPendingIcacheFlush(exit.taken.ptr, exit.taken.ptr + 4);
++			return;
++		}
++	}
+ 	if (nativeBlock) {
+ 		u8 *writable = GetWritablePtrFromCodePtr(GetBasePtr()) + srcOffset;
+ 		if (PlatformIsWXExclusive()) {
+@@ -590,6 +656,7 @@ void Arm64JitBackend::RetireFlowCounters() {
+ }
+ 
+ void Arm64JitBackend::ClearAllBlocks() {
++	conditionalExits_.clear();
+ 	counterPtr_ = nullptr;
+ 	counterEnd_ = nullptr;
+ 	counters_.clear();
+@@ -629,6 +696,11 @@ void Arm64JitBackend::InvalidateBlock(int block_num) {
+ 		}
+ 	}
+ 
++	if (linkConditions_) {
++		for (int i = 0; i < nativeBlock->numExits; ++i) {
++			conditionalExits_.erase(nativeBlock->exits[i].offset);
++		}
++	}
+ 	EraseAllLinks(block_num);
+ }
+ 
+diff --git a/Core/MIPS/ARM64/Arm64IRJit.h b/Core/MIPS/ARM64/Arm64IRJit.h
+index 77db6ad3a1..ad2a452b3c 100644
+--- a/Core/MIPS/ARM64/Arm64IRJit.h
++++ b/Core/MIPS/ARM64/Arm64IRJit.h
+@@ -22,6 +22,7 @@
+ #if PPSSPP_ARCH(ARM64) || (PPSSPP_PLATFORM(WINDOWS) && !defined(__LIBRETRO__))
+ 
+ #include <string>
++#include <unordered_map>
+ #include <vector>
+ #include "Common/Arm64Emitter.h"
+ #include "Core/MIPS/IR/IRJit.h"
+@@ -100,6 +101,7 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
+ 	void FlushAll();
+ 
+ 	void WriteConstExit(uint32_t pc);
++	void WriteConditionalExit(uint32_t pc, const Arm64Gen::FixupBranch &skip);
+ 	void WriteFlowExit(Arm64Gen::ARM64Reg exitReg);
+ 	const u8 *WriteColdStub(u32 pc, const u8 *target);
+ 	void OverwriteExit(int srcOffset, int len, int block_num) override;
+@@ -219,6 +221,12 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
+ 
+ 	int jitStartOffset_ = 0;
+ 	bool useColdStubs_ = false;
++	bool linkConditions_ = false;
++	struct ConditionalExit {
++		Arm64Gen::FixupBranch taken;
++		int stubOffset;
++	};
++	std::unordered_map<int, ConditionalExit> conditionalExits_;
+ 	int nextStubOffset_ = 0;
+ 	int stubEndOffset_ = 0;
+ 	int compilingBlockNum_ = -1;

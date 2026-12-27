@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 14:20:18 -0300
+Subject: [PATCH 20/63] JIT: Allow warming resume blocks in guest address order
+
+
+diff --git a/Core/MIPS/IR/IRJit.cpp b/Core/MIPS/IR/IRJit.cpp
+index 3f82f7a825..b93107d166 100644
+--- a/Core/MIPS/IR/IRJit.cpp
++++ b/Core/MIPS/IR/IRJit.cpp
+@@ -15,6 +15,7 @@
+ // Official git repository and contact information can be found at
+ // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
+ 
++#include <cstdlib>
+ #include <ctime>
+ #include <unordered_map>
+ #include "ppsspp_config.h"
+@@ -414,8 +415,10 @@ void IRJit::Warmup(u32 address) {
+ 	const Instant start = Instant::Now();
+ 	JitWarmup::Budget budget(fromState_, fromState_ ? WarmupThreadNanos() : -1);
+ 	const auto ranges = __KernelModuleCodeRanges();
++	std::vector<JitWarmup::Hint> scratch;
++	const auto &hints = warmup_->CompilationOrder(std::getenv("PPSSPP_JIT_RESUME_ORDER"), scratch);
+ 	unsigned built = 0;
+-	for (const auto &hint : warmup_->Hints()) {
++	for (const auto &hint : hints) {
+ 		if (budget.Expired(start.ElapsedNanos(), WarmupThreadNanos))
+ 			break;
+ 		if (!hint.Valid() || hint.pc == address || !Memory::IsValidRange(hint.pc, hint.size) ||
+@@ -434,7 +437,8 @@ void IRJit::Warmup(u32 address) {
+ 		if (clears != irArenaFullClears_ + codeFullClears_)
+ 			break;
+ 	}
+-	INFO_LOG(Log::JIT, "JIT warmup: built %u of %u hints in %.2f ms", built, (unsigned)warmup_->Hints().size(), start.ElapsedNanos() * 1e-6);
++	INFO_LOG(Log::JIT, "JIT warmup: built %u of %u hints in %.2f ms%s", built, (unsigned)hints.size(), start.ElapsedNanos() * 1e-6,
++		scratch.empty() ? "" : " (guest address order)");
+ }
+ 
+ void IRJit::Compile(u32 em_address) {
+diff --git a/Core/MIPS/IR/JitWarmup.h b/Core/MIPS/IR/JitWarmup.h
+index e23a4c031e..681d881aca 100644
+--- a/Core/MIPS/IR/JitWarmup.h
++++ b/Core/MIPS/IR/JitWarmup.h
+@@ -84,13 +84,27 @@ class JitWarmup {
+ 
+ 	JitWarmup(const Path &directory, const std::string &name, bool fromState = false)
+ 		: directory_(directory), file_(directory / name), key_(XXH3_64bits(name.data(), name.size())),
+-		  limit_(fromState ? RESUME_LIMIT : LIMIT) {
++		  limit_(fromState ? RESUME_LIMIT : LIMIT), fromState_(fromState) {
+ 		observed_.reserve(2 * LIMIT);
+ 		Load();
+ 	}
+ 
+ 	const std::vector<Hint> &Hints() const { return hints_; }
+ 
++	// Nearby guest blocks often branch to one another. Compile them together
++	// only on request, since a partial warmup can miss high-priority blocks.
++	// Save() must still see the original ranking when merging observations.
++	const std::vector<Hint> &CompilationOrder(const char *order, std::vector<Hint> &scratch) const {
++		if (!fromState_ || !order || std::strcmp(order, "address") != 0)
++			return hints_;
++
++		scratch = hints_;
++		std::sort(scratch.begin(), scratch.end(), [](const Hint &a, const Hint &b) {
++			return a.pc < b.pc;
++		});
++		return scratch;
++	}
++
+ 	// Called only on a real cache miss. No file access, allocations or extra guest hashes.
+ 	void Record(Hint hint, int frame, int irCount = 0) {
+ 		if (!hint.Valid())
+@@ -208,6 +222,7 @@ class JitWarmup {
+ 	std::vector<Hint> hints_;
+ 	std::vector<Observation> observed_;
+ 	size_t first_ = 0;
++	const bool fromState_;
+ 	bool rounding_ = false;
+ };
+ 

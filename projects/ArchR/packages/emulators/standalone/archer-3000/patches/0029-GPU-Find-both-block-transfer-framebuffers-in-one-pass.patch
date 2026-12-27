@@ -1,0 +1,319 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 17:54:30 -0300
+Subject: [PATCH 29/63] GPU: Find both block transfer framebuffers in one pass
+
+
+diff --git a/GPU/Common/FramebufferManagerCommon.cpp b/GPU/Common/FramebufferManagerCommon.cpp
+index ffb6b8ffb7..fd9c284952 100644
+--- a/GPU/Common/FramebufferManagerCommon.cpp
++++ b/GPU/Common/FramebufferManagerCommon.cpp
+@@ -2641,118 +2641,12 @@ std::string BlockTransferRect::ToString() const {
+ 	return StringFromFormat("%s %08x/%d/%s seq:%d  %d,%d %dx%d", RasterChannelToString(channel), vfb->fb_address, vfb->FbStrideInBytes(), GeBufferFormatToString(vfb->fb_format), vfb->colorBindSeq, x_bytes / bpp, y, w_bytes / bpp, h);
+ }
+ 
+-// This is used when looking for framebuffers for a block transfer.
+-// The only known game to block transfer depth buffers is Iron Man, see #16530, so
+-// we have a compat flag and pretty limited functionality for that.
+-bool FramebufferManagerCommon::FindTransferFramebuffer(u32 basePtr, int stride_pixels, int x_pixels, int y, int w_pixels, int h, int bpp, bool destination, BlockTransferRect *rect) {
+-	basePtr &= 0x3FFFFFFF;
+-	if (Memory::IsVRAMAddress(basePtr))
+-		basePtr &= 0x041FFFFF;
+-	rect->vfb = nullptr;
+-
+-	if (!stride_pixels) {
+-		WARN_LOG(Log::FrameBuf, "Zero stride in FindTransferFrameBuffer, ignoring");
+-		return false;
+-	}
+-
+-	const u32 byteStride = stride_pixels * bpp;
+-	int x_bytes = x_pixels * bpp;
+-	int w_bytes = w_pixels * bpp;
+-
+-	TinySet<BlockTransferRect, 4> candidates;
+-
+-	// We work entirely in bytes when we do the matching, because games don't consistently use bpps that match
+-	// that of their buffers. Then after matching we try to map the copy to the simplest operation that does
+-	// what we need.
+-
+-	// We are only looking at color for now, have not found any block transfers of depth data (although it's plausible).
+-
+-	for (auto vfb : vfbs_) {
+-		BlockTransferRect candidate{ vfb, RASTER_COLOR };
+-
+-		// Two cases so far of games depending on depth copies: Iron Man in issue #16530 (buffer->buffer)
+-		// and also #17878 where a game does ram->buffer to an auto-swizzling (|0x600000) address,
+-		// to initialize Z with a pre-rendered depth buffer.
+-		if (vfb->z_address == basePtr && vfb->BufferByteStride(RASTER_DEPTH) == byteStride && PSP_CoreParameter().compat.flags().BlockTransferDepth) {
+-			WARN_LOG_N_TIMES(z_xfer, 5, Log::FrameBuf, "FindTransferFramebuffer: found matching depth buffer, %08x (dest=%d, bpp=%d)", basePtr, (int)destination, bpp);
+-			candidate.channel = RASTER_DEPTH;
+-			candidate.x_bytes = x_pixels * bpp;
+-			candidate.w_bytes = w_pixels * bpp;
+-			candidate.y = y;
+-			candidate.h = h;
+-			candidates.push_back(candidate);
+-			continue;
+-		}
+-
+-		const u32 vfb_address = vfb->fb_address;
+-		const u32 vfb_size = vfb->BufferByteSize(RASTER_COLOR);
+-
+-		if (basePtr < vfb_address || basePtr >= vfb_address + vfb_size) {
+-			continue;
+-		}
+-
+-		const u32 vfb_bpp = BufferFormatBytesPerPixel(vfb->fb_format);
+-		const u32 vfb_byteStride = vfb->FbStrideInBytes();
+-		const u32 vfb_byteWidth = vfb->WidthInBytes();
+-
+-		candidate.w_bytes = w_pixels * bpp;
+-		candidate.h = h;
+-
+-		const u32 byteOffset = basePtr - vfb_address;
+-		const int memXOffset = byteOffset % byteStride;
+-		const int memYOffset = byteOffset / byteStride;
+-
+-		// Some games use mismatching bitdepths. But make sure the stride matches.
+-		// If it doesn't, generally this means we detected the framebuffer with too large a height.
+-		// Use bufferHeight in case of buffers that resize up and down often per frame (Valkyrie Profile.)
+-
+-		// If it's outside the vfb by a single pixel, we currently disregard it.
+-		if (memYOffset + y + h > vfb->bufferHeight) {
+-			continue;
+-		}
+-
+-		if (byteOffset == vfb->WidthInBytes() && w_bytes < vfb->FbStrideInBytes()) {
+-			// Looks like we're in a margin texture of the vfb, which is not the vfb itself.
+-			// Ignore the match.
+-			continue;
+-		}
+-
+-		if (vfb_byteStride != byteStride) {
+-			// Grand Knights History occasionally copies with a mismatching stride but a full line at a time.
+-			// That's why we multiply by height, not width - this copy is a rectangle with the wrong stride but a line with the correct one.
+-			// Makes it hard to detect the wrong transfers in e.g. God of War.
+-			if (w_pixels != stride_pixels || (byteStride * h != vfb_byteStride && byteStride * h != vfb_byteWidth)) {
+-				if (destination) {
+-					// However, some other games write cluts to framebuffers.
+-					// Let's catch this and upload.  Otherwise reject the match.
+-					bool match = (vfb->usageFlags & FB_USAGE_CLUT) != 0;
+-					if (match) {
+-						candidate.w_bytes = byteStride * h;
+-						h = 1;
+-					} else {
+-						continue;
+-					}
+-				} else {
+-					continue;
+-				}
+-			} else {
+-				// This is the Grand Knights History case.
+-				candidate.w_bytes = byteStride * h;
+-				candidate.h = 1;
+-			}
+-		} else {
+-			candidate.w_bytes = w_bytes;
+-			candidate.h = h;
+-		}
+-
+-		candidate.x_bytes = x_bytes + memXOffset;
+-		candidate.y = y + memYOffset;
+-		candidate.vfb = vfb;
+-		candidates.push_back(candidate);
+-	}
++using TransferCandidates = TinySet<BlockTransferRect, 4>;
+ 
++static void SelectTransferFramebuffer(const TransferCandidates &candidates, const BlockTransferEndpoint &end,
++	int w_pixels, int h, int bpp, bool destination, BlockTransferRect *rect) {
+ 	const BlockTransferRect *best = nullptr;
+-	// Sort candidates by just recency for now, we might add other.
++	// Prefer the most recently bound buffer within a channel.
+ 	for (size_t i = 0; i < candidates.size(); i++) {
+ 		const BlockTransferRect *candidate = &candidates[i];
+ 
+@@ -2762,7 +2656,7 @@ bool FramebufferManagerCommon::FindTransferFramebuffer(u32 basePtr, int stride_p
+ 				better = candidate->vfb->BindSeq(candidate->channel) > best->vfb->BindSeq(candidate->channel);
+ 			} else {
+ 				// Prefer depth over color if the address match is perfect.
+-				if (candidate->channel == RASTER_DEPTH && best->channel == RASTER_COLOR && candidate->vfb->z_address == basePtr) {
++				if (candidate->channel == RASTER_DEPTH && best->channel == RASTER_COLOR && candidate->vfb->z_address == end.basePtr) {
+ 					better = true;
+ 				}
+ 			}
+@@ -2784,18 +2678,111 @@ bool FramebufferManagerCommon::FindTransferFramebuffer(u32 basePtr, int stride_p
+ 			for (size_t i = 0; i < candidates.size(); i++) {
+ 				log += " - " + candidates[i].ToString() + "\n";
+ 			}
+-			WARN_LOG(Log::FrameBuf, "Multiple framebuffer candidates for %08x/%d/%d %d,%d %dx%d (dest = %d):\n%s", basePtr, stride_pixels, bpp, x_pixels, y, w_pixels, h, (int)destination, log.c_str());
++			WARN_LOG(Log::FrameBuf, "Multiple framebuffer candidates for %08x/%d/%d %d,%d %dx%d (dest = %d):\n%s", end.basePtr, end.stride, bpp, end.x, end.y, w_pixels, h, (int)destination, log.c_str());
+ 		}
+ 	}
+ 
+ 	if (best) {
+ 		*rect = *best;
+-		return true;
+-	} else {
+-		if (Memory::IsVRAMAddress(basePtr) && destination && h >= 128) {
+-			WARN_LOG_N_TIMES(nocands, 5, Log::FrameBuf, "Didn't find a destination candidate for %08x/%d/%d %d,%d %dx%d", basePtr, stride_pixels, bpp, x_pixels, y, w_pixels, h);
++	} else if (destination && h >= 128 && Memory::IsVRAMAddress(end.basePtr)) {
++		WARN_LOG_N_TIMES(nocands, 5, Log::FrameBuf, "Didn't find a destination candidate for %08x/%d/%d %d,%d %dx%d", end.basePtr, end.stride, bpp, end.x, end.y, w_pixels, h);
++	}
++}
++
++static u32 TransferBaseAddress(u32 basePtr) {
++	basePtr &= 0x3FFFFFFF;
++	if (Memory::IsVRAMAddress(basePtr))
++		basePtr &= 0x041FFFFF;
++	return basePtr;
++}
++
++// Look up both ends in one pass. A texture upload may overlap several buffers but fit none of them.
++void FindTransferFramebuffers(const std::vector<VirtualFramebuffer *> &vfbs, BlockTransferEndpoint src, BlockTransferEndpoint dst,
++	int w_pixels, int height, int bpp, bool matchDepth, BlockTransferRect *srcRect, BlockTransferRect *dstRect) {
++	src.basePtr = TransferBaseAddress(src.basePtr);
++	dst.basePtr = TransferBaseAddress(dst.basePtr);
++	srcRect->vfb = nullptr;
++	dstRect->vfb = nullptr;
++	if (!src.stride || !dst.stride) {
++		WARN_LOG(Log::FrameBuf, "Zero stride in FindTransferFramebuffers, ignoring");
++	}
++
++	TransferCandidates srcCandidates;
++	TransferCandidates dstCandidates;
++	int srcHeight = height;
++	int dstHeight = height;
++	const int w_bytes = w_pixels * bpp;
++
++	// Work in bytes as games do not always use the same bit depth as the buffer.
++	auto considerColor = [&](VirtualFramebuffer *vfb, const BlockTransferEndpoint &end, int &h, bool destination, TransferCandidates &candidates) {
++		const u32 byteStride = end.stride * bpp;
++		const int x_bytes = end.x * bpp;
++		const int y = end.y;
++
++		// Reject overlapping buffers that are too short before dividing to get the offsets.
++		// Use bufferHeight for buffers that resize frequently (Valkyrie Profile).
++		const u32 byteOffset = end.basePtr - vfb->fb_address;
++		const int lastRow = vfb->bufferHeight - y - h;
++		if (lastRow < 0 || byteOffset >= (u64)(lastRow + 1) * byteStride) {
++			return;
+ 		}
+-		return false;
++
++		const u32 vfb_byteStride = vfb->FbStrideInBytes();
++		const u32 vfb_byteWidth = vfb->WidthInBytes();
++		if (byteOffset == vfb_byteWidth && w_bytes < vfb_byteStride) {
++			// Looks like we're in a margin texture of the vfb, which is not the vfb itself.
++			return;
++		}
++
++		int copyWidth = w_bytes;
++		int copyHeight = h;
++		if (vfb_byteStride != byteStride) {
++			// Grand Knights History occasionally copies with a mismatching stride but a full line at a time.
++			// That's why we multiply by height, not width - this copy is a rectangle with the wrong stride but a line with the correct one.
++			// Makes it hard to detect the wrong transfers in e.g. God of War.
++			if (w_pixels != end.stride || (byteStride * h != vfb_byteStride && byteStride * h != vfb_byteWidth)) {
++				if (!destination || !(vfb->usageFlags & FB_USAGE_CLUT)) {
++					return;
++				}
++				// Keep this CLUT candidate's original height, but match later candidates as one row.
++				copyWidth = byteStride * h;
++				h = 1;
++			} else {
++				// This is the Grand Knights History case.
++				copyWidth = byteStride * h;
++				copyHeight = 1;
++			}
++		}
++
++		const int memXOffset = byteOffset % byteStride;
++		const int memYOffset = byteOffset / byteStride;
++		candidates.push_back({ vfb, RASTER_COLOR, x_bytes + memXOffset, y + memYOffset, copyWidth, copyHeight });
++	};
++
++	for (auto vfb : vfbs) {
++		const u32 start = vfb->fb_address;
++		const u32 limit = start + vfb->BufferByteSize(RASTER_COLOR);
++		auto consider = [&](const BlockTransferEndpoint &end, int &h, bool destination, TransferCandidates &candidates) {
++			if (!end.stride) {
++				return;
++			}
++			// Iron Man copies depth (#16530). Other games upload pre-rendered depth (#17878).
++			if (matchDepth && end.basePtr == vfb->z_address && vfb->BufferByteStride(RASTER_DEPTH) == end.stride * bpp) {
++				WARN_LOG_N_TIMES(z_xfer, 5, Log::FrameBuf, "FindTransferFramebuffers: found matching depth buffer, %08x (dest=%d, bpp=%d)", end.basePtr, (int)destination, bpp);
++				candidates.push_back({ vfb, RASTER_DEPTH, end.x * bpp, end.y, w_bytes, h });
++			} else if (end.basePtr >= start && end.basePtr < limit) {
++				considerColor(vfb, end, h, destination, candidates);
++			}
++		};
++		consider(src, srcHeight, false, srcCandidates);
++		consider(dst, dstHeight, true, dstCandidates);
++	}
++
++	if (!srcCandidates.empty()) {
++		SelectTransferFramebuffer(srcCandidates, src, w_pixels, srcHeight, bpp, false, srcRect);
++	}
++	if (!dstCandidates.empty() || (dst.stride && dstHeight >= 128)) {
++		SelectTransferFramebuffer(dstCandidates, dst, w_pixels, dstHeight, bpp, true, dstRect);
+ 	}
+ }
+ 
+@@ -3021,9 +3008,10 @@ FramebufferManagerCommon::TransferAction FramebufferManagerCommon::NotifyBlockTr
+ 	BlockTransferRect dstRect{};
+ 	BlockTransferRect srcRect{};
+ 
+-	// These modify the X/Y/W/H parameters depending on the memory offset of the base pointers from the actual buffers.
+-	bool srcBuffer = FindTransferFramebuffer(srcBasePtr, srcStride, srcX, srcY, width, height, bpp, false, &srcRect);
+-	bool dstBuffer = FindTransferFramebuffer(dstBasePtr, dstStride, dstX, dstY, width, height, bpp, true, &dstRect);
++	FindTransferFramebuffers(vfbs_, { srcBasePtr, srcStride, srcX, srcY }, { dstBasePtr, dstStride, dstX, dstY },
++		width, height, bpp, PSP_CoreParameter().compat.flags().BlockTransferDepth, &srcRect, &dstRect);
++	bool srcBuffer = srcRect.vfb != nullptr;
++	bool dstBuffer = dstRect.vfb != nullptr;
+ 
+ 	if (srcRect.channel == RASTER_DEPTH) {
+ 		// Ignore the found buffer if it's not 16-bit - we create a new more suitable one instead.
+@@ -3290,9 +3278,10 @@ void FramebufferManagerCommon::NotifyBlockTransferAfter(u32 dstBasePtr, int dstS
+ 		BlockTransferRect dstRect{};
+ 		BlockTransferRect srcRect{};
+ 
+-		// These modify the X/Y/W/H parameters depending on the memory offset of the base pointers from the actual buffers.
+-		bool srcBuffer = FindTransferFramebuffer(srcBasePtr, srcStride, srcX, srcY, width, height, bpp, false, &srcRect);
+-		bool dstBuffer = FindTransferFramebuffer(dstBasePtr, dstStride, dstX, dstY, width, height, bpp, true, &dstRect);
++		FindTransferFramebuffers(vfbs_, { srcBasePtr, srcStride, srcX, srcY }, { dstBasePtr, dstStride, dstX, dstY },
++			width, height, bpp, PSP_CoreParameter().compat.flags().BlockTransferDepth, &srcRect, &dstRect);
++		bool srcBuffer = srcRect.vfb != nullptr;
++		bool dstBuffer = dstRect.vfb != nullptr;
+ 
+ 		// A few games use this INSTEAD of actually drawing the video image to the screen, they just blast it to
+ 		// the backbuffer. Detect this and have the framebuffermanager draw the pixels.
+diff --git a/GPU/Common/FramebufferManagerCommon.h b/GPU/Common/FramebufferManagerCommon.h
+index 6b4f3e869e..3f2601df21 100644
+--- a/GPU/Common/FramebufferManagerCommon.h
++++ b/GPU/Common/FramebufferManagerCommon.h
+@@ -303,6 +303,17 @@ struct BlockTransferRect {
+ 	}
+ };
+ 
++struct BlockTransferEndpoint {
++	u32 basePtr;
++	int stride;
++	int x;
++	int y;
++};
++
++// Match each endpoint independently. A null vfb indicates a miss.
++void FindTransferFramebuffers(const std::vector<VirtualFramebuffer *> &vfbs, BlockTransferEndpoint src, BlockTransferEndpoint dst,
++	int w_pixels, int height, int bpp, bool matchDepth, BlockTransferRect *srcRect, BlockTransferRect *dstRect);
++
+ namespace Draw {
+ class DrawContext;
+ }
+@@ -663,8 +674,6 @@ class FramebufferManagerCommon {
+ 	VirtualFramebuffer *FindDisplayContainingVFB(u32 addr) const;
+ 	bool ReadFramebufferForDebug(VirtualFramebuffer *vfb, int x, int y, int w, int h, GPUDebugBuffer &buffer, int maxScaleFactor);
+ 
+-	bool FindTransferFramebuffer(u32 basePtr, int stride, int x, int y, int w, int h, int bpp, bool destination, BlockTransferRect *rect);
+-
+ 	VirtualFramebuffer *FindDownloadTempBuffer(VirtualFramebuffer *vfb, RasterChannel channel);
+ 	virtual void UpdateDownloadTempBuffer(VirtualFramebuffer *nvfb) {}
+ 

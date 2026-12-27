@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 12:31:37 -0300
+Subject: [PATCH 55/63] ARM64: Index PSP memory directly for zero-displacement
+ JIT accesses
+
+
+diff --git a/Core/MIPS/ARM64/Arm64IRCompLoadStore.cpp b/Core/MIPS/ARM64/Arm64IRCompLoadStore.cpp
+index 66431ffbb6..80b59e8c74 100644
+--- a/Core/MIPS/ARM64/Arm64IRCompLoadStore.cpp
++++ b/Core/MIPS/ARM64/Arm64IRCompLoadStore.cpp
+@@ -73,61 +73,48 @@ static int IROpToByteWidth(IROp op) {
+ }
+ 
+ Arm64JitBackend::LoadStoreArg Arm64JitBackend::PrepareSrc1Address(IRInst inst) {
+-	const IRMeta *m = GetIRMeta(inst.op);
++	const bool src1IsPointer = regs_.IsGPRMappedAsPointer(inst.src1);
++	const bool readsFromSrc1 = inst.src1 == inst.src3 && (GetIRMeta(inst.op)->flags & (IRFLAG_SRC3 | IRFLAG_SRC3DST)) != 0;
++	const bool preserveBase = !jo.enablePointerify && readsFromSrc1;
+ 
+-	bool src1IsPointer = regs_.IsGPRMappedAsPointer(inst.src1);
+-	bool readsFromSrc1 = inst.src1 == inst.src3 && (m->flags & (IRFLAG_SRC3 | IRFLAG_SRC3DST)) != 0;
+-	// If it's about to be clobbered, don't waste time pointerifying.  Use displacement.
+-	bool clobbersSrc1 = !readsFromSrc1 && regs_.IsGPRClobbered(inst.src1);
++	LoadStoreArg addrArg;
++#ifndef MASKED_PSP_MEMORY
++	// With no displacement, UXTW uses the guest address directly. Keep a
++	// cached pointer if available, but don't build one just for this access.
++	// The index is read before the result is written, even for lw t0, 0(t0).
++	if (inst.constant == 0 && inst.src1 != MIPS_REG_ZERO && (!src1IsPointer || preserveBase)) {
++		addrArg.base = MEMBASEREG;
++		addrArg.regOffset = regs_.MapGPR(inst.src1);
++		addrArg.useRegisterOffset = true;
++		return addrArg;
++	}
++#endif
+ 
++	// Only convert a new base to a pointer when it can be reused.
++	const bool cachePointer = jo.cachePointers && (readsFromSrc1 || !regs_.IsGPRClobbered(inst.src1));
+ 	int64_t imm = (int32_t)inst.constant;
+ 	// It can't be this negative, must be a constant address with the top bit set.
+ 	if ((imm & 0xC0000000) == 0x80000000) {
+ 		imm = (uint64_t)(uint32_t)inst.constant;
+ 	}
+ 
+-	LoadStoreArg addrArg;
+ 	if (inst.src1 == MIPS_REG_ZERO) {
+ 		// The constant gets applied later.
+ 		addrArg.base = MEMBASEREG;
+ #ifdef MASKED_PSP_MEMORY
+ 		imm &= Memory::MEMVIEW32_MASK;
+ #endif
+-	} else if (!jo.enablePointerify && readsFromSrc1) {
+-#ifndef MASKED_PSP_MEMORY
+-		if (imm == 0) {
+-			addrArg.base = MEMBASEREG;
+-			addrArg.regOffset = regs_.MapGPR(inst.src1);
+-			addrArg.useRegisterOffset = true;
+-			addrArg.signExtendRegOffset = false;
+-		}
+-#endif
+-
+-		// Since we can't modify src1, let's just use a temp reg while copying.
+-		if (!addrArg.useRegisterOffset) {
+-			ADDI2R(SCRATCH1, regs_.MapGPR(inst.src1), imm, SCRATCH2);
+-#ifdef MASKED_PSP_MEMORY
+-			ANDI2R(SCRATCH1, SCRATCH1, Memory::MEMVIEW32_MASK, SCRATCH2);
+-#endif
+-
+-			addrArg.base = MEMBASEREG;
+-			addrArg.regOffset = SCRATCH1;
+-			addrArg.useRegisterOffset = true;
+-			addrArg.signExtendRegOffset = false;
+-		}
+-	} else if ((jo.cachePointers && !clobbersSrc1) || src1IsPointer) {
++	} else if (!preserveBase && (src1IsPointer || cachePointer)) {
+ 		// The offset gets set later.
+ 		addrArg.base = regs_.MapGPRAsPointer(inst.src1);
+ 	} else {
++		addrArg.base = MEMBASEREG;
++		addrArg.useRegisterOffset = true;
+ 		ADDI2R(SCRATCH1, regs_.MapGPR(inst.src1), imm, SCRATCH2);
+ #ifdef MASKED_PSP_MEMORY
+ 		ANDI2R(SCRATCH1, SCRATCH1, Memory::MEMVIEW32_MASK, SCRATCH2);
+ #endif
+-
+-		addrArg.base = MEMBASEREG;
+ 		addrArg.regOffset = SCRATCH1;
+-		addrArg.useRegisterOffset = true;
+-		addrArg.signExtendRegOffset = false;
+ 	}
+ 
+ 	// That's src1 taken care of, and possibly imm.

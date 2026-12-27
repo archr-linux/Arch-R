@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 16:37:26 -0300
+Subject: [PATCH 26/63] SAS: Mix interpolated samples in groups of four on
+ Linux ARM64
+
+
+diff --git a/Core/HW/SasAudio.cpp b/Core/HW/SasAudio.cpp
+index f982ac45b2..3b2c46f361 100644
+--- a/Core/HW/SasAudio.cpp
++++ b/Core/HW/SasAudio.cpp
+@@ -16,7 +16,9 @@
+ // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
+ 
+ #include <algorithm>
++#include <cstring>
+ 
++#include "Common/Math/SIMDHeaders.h"
+ #include "Common/Profiler/Profiler.h"
+ 
+ #include "Common/Serialize/SerializeFuncs.h"
+@@ -650,7 +652,50 @@ void SasInstance::MixVoice(SasVoice &voice) {
+ 		int *const mix = mixBuffer;
+ 		int *const send = sendBuffer;
+ 		const int end = grainSize;
+-		for (int i = delay; i < end; i++) {
++		int i = delay;
++#if PPSSPP_ARCH(ARM64_NEON) && PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID) && !defined(__AARCH64EB__)
++		if (constant && needsInterp && end - i >= 4) {
++			const int32x4_t volume = {volumeLeft, volumeRight, volumeLeft, volumeRight};
++			const int32x4_t effect = {effectLeft, effectRight, effectLeft, effectRight};
++			const u32 pitch = voicePitch;
++			const uint32x4_t start = {sampleFrac, sampleFrac + pitch, sampleFrac + 2 * pitch, sampleFrac + 3 * pitch};
++			const uint32x4_t mask = vdupq_n_u32(PSP_SAS_PITCH_MASK);
++			uint32x4_t fractions = vandq_u32(start, mask);
++
++			// Each lane needs two adjacent samples at its own source position.
++			// Read exactly those two, even at the end of the input buffer.
++			auto loadPair = [&](u32 pos) {
++				int32_t pair;
++				memcpy(&pair, mixTemp_ + (pos >> PSP_SAS_PITCH_BASE_SHIFT), sizeof(pair));
++				return pair;
++			};
++			auto accumulate = [](int *buf, int32x4_t stereo, int32x4_t gains) {
++				vst1q_s32(buf, vsraq_n_s32(vld1q_s32(buf), vmulq_s32(stereo, gains), 12));
++			};
++			for (; i + 3 < end; i += 4) {
++				const int32x4_t pairs = {
++					loadPair(sampleFrac), loadPair(sampleFrac + pitch),
++					loadPair(sampleFrac + 2 * pitch), loadPair(sampleFrac + 3 * pitch),
++				};
++				sampleFrac += 4 * pitch;
++
++				// Keep both fixed-point rounding steps in the scalar order.
++				const int32x4_t a = vshrq_n_s32(vshlq_n_s32(pairs, 16), 16);
++				const int32x4_t b = vshrq_n_s32(pairs, 16);
++				const int32x4_t delta = vmulq_s32(vsubq_s32(a, b), vreinterpretq_s32_u32(fractions));
++				const int32x4_t samples = vsubq_s32(a, vshrq_n_s32(delta, PSP_SAS_PITCH_BASE_SHIFT));
++				fractions = vandq_u32(vaddq_u32(fractions, vdupq_n_u32(4 * pitch)), mask);
++				const int32x4_t scaled = vrshrq_n_s32(vmulq_n_s32(samples, initialGain), 15);
++				const int32x4_t lo = vzip1q_s32(scaled, scaled);
++				const int32x4_t hi = vzip2q_s32(scaled, scaled);
++				accumulate(mix + i * 2, lo, volume);
++				accumulate(mix + i * 2 + 4, hi, volume);
++				accumulate(send + i * 2, lo, effect);
++				accumulate(send + i * 2 + 4, hi, effect);
++			}
++		}
++#endif
++		for (; i < end; i++) {
+ 			const int16_t *s = mixTemp_ + (sampleFrac >> PSP_SAS_PITCH_BASE_SHIFT);
+ 
+ 			// Two-tap linear interpolation. The hardware does the same, unlike the PSX there's no bicubic lookup table etc.

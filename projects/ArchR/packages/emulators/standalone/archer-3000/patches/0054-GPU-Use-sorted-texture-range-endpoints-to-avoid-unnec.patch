@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 12:02:52 -0300
+Subject: [PATCH 54/63] GPU: Use sorted texture range endpoints to avoid
+ unnecessary invalidation searches
+
+
+diff --git a/GPU/Common/TextureCacheCommon.h b/GPU/Common/TextureCacheCommon.h
+index 72dab82b8b..1d24562fbb 100644
+--- a/GPU/Common/TextureCacheCommon.h
++++ b/GPU/Common/TextureCacheCommon.h
+@@ -283,20 +283,25 @@ class TexCacheMap {
+ template <class F>
+ void TexCacheMap::ForEachOverlapping(u32 searchStart, u32 start, u32 end, F func) const {
+ 	_dbg_assert_(ranges_.size() + bigRanges_.size() == map_.size());
+-	auto overlaps = [&](const Range &r) {
+-		// Quick check for overlap. Yes the check is right.
+-		return r.start >= searchStart && start < r.end && end > r.start;
+-	};
+ 	// A small texture overlapping start begins at most BIG_RANGE before it.
++	// The sorted endpoints often give us the lower bound without a search.
+ 	const u32 smallStart = start - std::min(start, BIG_RANGE);
+-	auto it = std::lower_bound(ranges_.begin(), ranges_.end(), smallStart, [](const Range &r, u32 a) { return r.start < a; });
++	auto it = ranges_.begin();
++	if (it != ranges_.end() && it->start < smallStart) {
++		if (ranges_.back().start < smallStart) {
++			it = ranges_.end();
++		} else {
++			it = std::lower_bound(it + 1, ranges_.end(), smallStart, [](const Range &r, u32 a) { return r.start < a; });
++		}
++	}
+ 	for (; it != ranges_.end() && it->start < end; ++it) {
+-		if (overlaps(*it)) {
++		if (it->start >= searchStart && start < it->end) {
+ 			func(it->entry);
+ 		}
+ 	}
++	// Large textures can overlap even when the small ranges are disjoint.
+ 	for (const Range &r : bigRanges_) {
+-		if (overlaps(r)) {
++		if (end > r.start && start < r.end && r.start >= searchStart) {
+ 			func(r.entry);
+ 		}
+ 	}

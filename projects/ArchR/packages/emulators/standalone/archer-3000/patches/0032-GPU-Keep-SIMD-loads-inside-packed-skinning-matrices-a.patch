@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 19:32:14 -0300
+Subject: [PATCH 32/63] GPU: Keep SIMD loads inside packed skinning matrices
+ and normals
+
+
+diff --git a/GPU/Math3D.h b/GPU/Math3D.h
+index 0f1c1672c6..6efe301353 100644
+--- a/GPU/Math3D.h
++++ b/GPU/Math3D.h
+@@ -925,34 +925,37 @@ float MATH3D_CALL vectorGetByIndex(__m128 v) {
+ 
+ #if defined(_M_SSE)
+ // x, y, and z should be broadcast.  Should only be used through Vec3f version.
+-// Note that this will read an extra float from the matrix, so it better not be at the end of an allocation!
++// The final column has only three floats left. Load the last four and rotate by one lane.
+ inline __m128 MATH3D_CALL Vec3ByMatrix43Internal(__m128 x, __m128 y, __m128 z, const float m[12]) {
+ 	__m128 col0 = _mm_loadu_ps(m);
+ 	__m128 col1 = _mm_loadu_ps(m + 3);
+ 	__m128 col2 = _mm_loadu_ps(m + 6);
+-	__m128 col3 = _mm_loadu_ps(m + 9);
++	const __m128 tail = _mm_loadu_ps(m + 8);
++	__m128 col3 = _mm_shuffle_ps(tail, tail, _MM_SHUFFLE(0, 3, 2, 1));
+ 	__m128 sum = _mm_add_ps(
+ 		_mm_add_ps(_mm_mul_ps(col0, x), _mm_mul_ps(col1, y)),
+ 		_mm_add_ps(_mm_mul_ps(col2, z), col3));
+ 	return sum;
+ }
+ #elif PPSSPP_ARCH(ARM64_NEON)
+-inline float32x4_t Vec3ByMatrix43Internal(float32x4_t vec, const float m[16]) {
++inline float32x4_t Vec3ByMatrix43Internal(float32x4_t vec, const float m[12]) {
+ 	float32x4_t col0 = vld1q_f32(m);
+ 	float32x4_t col1 = vld1q_f32(m + 3);
+ 	float32x4_t col2 = vld1q_f32(m + 6);
+-	float32x4_t col3 = vld1q_f32(m + 9);
++	const float32x4_t tail = vld1q_f32(m + 8);
++	float32x4_t col3 = vextq_f32(tail, tail, 1);
+ 	float32x4_t sum = vaddq_f32(
+ 		vaddq_f32(vmulq_laneq_f32(col0, vec, 0), vmulq_laneq_f32(col1, vec, 1)),
+ 		vaddq_f32(vmulq_laneq_f32(col2, vec, 2), col3));
+ 	return sum;
+ }
+ #elif PPSSPP_ARCH(ARM_NEON)
+-inline float32x4_t Vec3ByMatrix43Internal(float32x4_t vec, const float m[16]) {
++inline float32x4_t Vec3ByMatrix43Internal(float32x4_t vec, const float m[12]) {
+ 	float32x4_t col0 = vld1q_f32(m);
+ 	float32x4_t col1 = vld1q_f32(m + 3);
+ 	float32x4_t col2 = vld1q_f32(m + 6);
+-	float32x4_t col3 = vld1q_f32(m + 9);
++	const float32x4_t tail = vld1q_f32(m + 8);
++	float32x4_t col3 = vextq_f32(tail, tail, 1);
+ 	float32x4_t sum = vaddq_f32(
+ 		vaddq_f32(vmulq_lane_f32(col0, vget_low_f32(vec), 0), vmulq_lane_f32(col1, vget_low_f32(vec), 1)),
+ 		vaddq_f32(vmulq_lane_f32(col2, vget_high_f32(vec), 0), col3));
+@@ -1084,7 +1087,7 @@ inline __m128 MATH3D_CALL Norm3ByMatrix43Internal(__m128 x, __m128 y, __m128 z,
+ 	return sum;
+ }
+ #elif PPSSPP_ARCH(ARM64_NEON)
+-inline float32x4_t Norm3ByMatrix43Internal(float32x4_t vec, const float m[16]) {
++inline float32x4_t Norm3ByMatrix43Internal(float32x4_t vec, const float m[12]) {
+ 	float32x4_t col0 = vld1q_f32(m);
+ 	float32x4_t col1 = vld1q_f32(m + 3);
+ 	float32x4_t col2 = vld1q_f32(m + 6);
+@@ -1094,7 +1097,7 @@ inline float32x4_t Norm3ByMatrix43Internal(float32x4_t vec, const float m[16]) {
+ 	return sum;
+ }
+ #elif PPSSPP_ARCH(ARM_NEON)
+-inline float32x4_t Norm3ByMatrix43Internal(float32x4_t vec, const float m[16]) {
++inline float32x4_t Norm3ByMatrix43Internal(float32x4_t vec, const float m[12]) {
+ 	float32x4_t col0 = vld1q_f32(m);
+ 	float32x4_t col1 = vld1q_f32(m + 3);
+ 	float32x4_t col2 = vld1q_f32(m + 6);
+@@ -1115,7 +1118,8 @@ inline void Norm3ByMatrix43(float vecOut[3], const float v[3], const float m[12]
+ 	vecOut[1] = vectorGetByIndex<1>(sum);
+ 	vecOut[2] = vectorGetByIndex<2>(sum);
+ #elif PPSSPP_ARCH(ARM_NEON)
+-	float32x4_t sum = Norm3ByMatrix43Internal(vld1q_f32(v), m);
++	const float32x4_t vec = vcombine_f32(vld1_f32(v), vdup_n_f32(v[2]));
++	float32x4_t sum = Norm3ByMatrix43Internal(vec, m);
+ 	vecOut[0] = vgetq_lane_f32(sum, 0);
+ 	vecOut[1] = vgetq_lane_f32(sum, 1);
+ 	vecOut[2] = vgetq_lane_f32(sum, 2);

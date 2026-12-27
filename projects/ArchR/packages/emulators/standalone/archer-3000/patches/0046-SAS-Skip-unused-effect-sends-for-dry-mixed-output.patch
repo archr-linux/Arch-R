@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 22:39:26 -0300
+Subject: [PATCH 46/63] SAS: Skip unused effect sends for dry mixed output
+
+
+diff --git a/Core/HW/SasAudio.cpp b/Core/HW/SasAudio.cpp
+index 00b46bfed4..552679b47c 100644
+--- a/Core/HW/SasAudio.cpp
++++ b/Core/HW/SasAudio.cpp
+@@ -602,6 +602,11 @@ static inline int EnvelopeGain(const ADSREnvelope &envelope) {
+ }
+ 
+ void SasInstance::MixVoice(SasVoice &voice) {
++	MixVoiceImpl<true>(voice);
++}
++
++template <bool mixSend>
++void SasInstance::MixVoiceImpl(SasVoice &voice) {
+ 	switch (voice.type) {
+ 	case VOICETYPE_VAG:
+ 		if (voice.type == VOICETYPE_VAG && !voice.vagAddr)
+@@ -710,8 +715,10 @@ void SasInstance::MixVoice(SasVoice &voice) {
+ 				const int32x4_t hi = vzip2q_s32(scaled, scaled);
+ 				accumulate(mix + i * 2, lo, volume);
+ 				accumulate(mix + i * 2 + 4, hi, volume);
+-				accumulate(send + i * 2, lo, effect);
+-				accumulate(send + i * 2 + 4, hi, effect);
++				if constexpr (mixSend) {
++					accumulate(send + i * 2, lo, effect);
++					accumulate(send + i * 2 + 4, hi, effect);
++				}
+ 			}
+ 		}
+ #endif
+@@ -741,8 +748,10 @@ void SasInstance::MixVoice(SasVoice &voice) {
+ 			// not overflowing.
+ 			mix[i * 2] += (sample * volumeLeft) >> 12;
+ 			mix[i * 2 + 1] += (sample * volumeRight) >> 12;
+-			send[i * 2] += sample * effectLeft >> 12;
+-			send[i * 2 + 1] += sample * effectRight >> 12;
++			if constexpr (mixSend) {
++				send[i * 2] += sample * effectLeft >> 12;
++				send[i * 2 + 1] += sample * effectRight >> 12;
++			}
+ 		}
+ 
+ 		voice.resampleHist[0] = mixTemp_[tempPos - 2];
+@@ -761,11 +770,17 @@ void SasInstance::MixVoice(SasVoice &voice) {
+ }
+ 
+ void SasInstance::Mix(u32 outAddr, u32 inAddr, int leftVol, int rightVol, bool mute) {
++	// Raw output exposes both send planes. In mixed mode only wet output
++	// consumes them before both buffers are cleared at the end of the grain.
++	const bool mixSend = outputMode != PSP_SAS_OUTPUTMODE_MIXED || waveformEffect.isWetOn;
+ 	for (int v = 0; v < PSP_SAS_VOICES_MAX; v++) {
+ 		SasVoice &voice = voices[v];
+ 		if (!voice.playing || voice.paused)
+ 			continue;
+-		MixVoice(voice);
++		if (mixSend)
++			MixVoiceImpl<true>(voice);
++		else
++			MixVoiceImpl<false>(voice);
+ 	}
+ 
+ 	// Apply mute if needed (note: we try to keep everything else identical to the non-muted case).
+diff --git a/Core/HW/SasAudio.h b/Core/HW/SasAudio.h
+index 089bf7e574..d7f7d6722c 100644
+--- a/Core/HW/SasAudio.h
++++ b/Core/HW/SasAudio.h
+@@ -337,6 +337,9 @@ class SasInstance {
+ 	WaveformEffect waveformEffect;
+ 
+ private:
++	template <bool mixSend>
++	void MixVoiceImpl(SasVoice &voice);
++
+ 	SasReverb reverb_;
+ 	int grainSize = 0;
+ 	int16_t mixTemp_[PSP_SAS_MAX_GRAIN * 4 + 2 + 16];  // some extra margin for very high pitches.

@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 23:10:39 -0300
+Subject: [PATCH 63/63] ArcherOS: Apply frame skip and FPS overrides only for
+ the current launch
+
+
+diff --git a/Core/CmdLine.cpp b/Core/CmdLine.cpp
+index 197e93dca8..cec9696bbf 100644
+--- a/Core/CmdLine.cpp
++++ b/Core/CmdLine.cpp
+@@ -299,6 +299,8 @@ static const CommandLineParam g_autoParams[] = {
+ 	{POFF(dumpFileOut), CmdParamType::String, "dump-file-out", '\0', "Output file for --dump-file (default: the file's own name)", CmdLineMode::Headless},
+ 	{POFF(odsLog), CmdParamType::Bool, "odslog", 'o', "Also log through OutputDebugString (Windows)", CmdLineMode::Headless},
+ 	{POFF(generateInterpreterDispatch), CmdParamType::Bool, "generate-interpreter-dispatch", '\0', "Generate C++ interpreter dispatch code (ExecInstruction) to stdout and exit", CmdLineMode::Headless},
++	{POFF(frameSkip), CmdParamType::Int, "frame-skip", '\0', "Skip up to 0, 1 or 2 frames for this run", CmdLineMode::Application},
++	{POFF(showFps), CmdParamType::Int, "show-fps", '\0', "Show the FPS counter for this run (0 = off, 1 = on)", CmdLineMode::Application},
+ 	{POFF(resolutionScale), CmdParamType::Int, "resolution-scale", '\0', "Set the resolution scale factor"},
+ 	{POFF(lockedCPUSpeed), CmdParamType::Int, "cpu-mhz", '\0', "Lock the emulated CPU clock at this many MHz (0 = let the game set it)"},
+ 	{POFF(msaa), CmdParamType::Int, "msaa", '\0', "Set the MSAA level (0 = off, 1 = 2x, 2 = 4x, 3 = 8x)"},
+@@ -860,6 +862,18 @@ void CommandLineOptions::ApplyToConfig() const {
+ 		g_Config.nandRootDirectory = Path(nand.value());
+ 	}
+ 
++	if (frameSkip.has_value()) {
++		g_Config.iFrameSkip = std::clamp(*frameSkip, 0, 2);
++		g_Config.DoNotSaveSetting(&g_Config.iFrameSkip);
++	}
++	if (showFps.has_value()) {
++		const int fps = (int)ShowStatusFlags::FPS_COUNTER;
++		if (*showFps)
++			g_Config.iShowStatusFlags |= fps;
++		else
++			g_Config.iShowStatusFlags &= ~fps;
++		g_Config.DoNotSaveSetting(&g_Config.iShowStatusFlags);
++	}
+ 	if (resolutionScale.has_value()) {
+ 		g_Config.iInternalResolution = resolutionScale.value();
+ 		g_Config.DoNotSaveSetting(&g_Config.iInternalResolution);
+diff --git a/Core/CmdLine.h b/Core/CmdLine.h
+index 4bc4879abe..e9523f75a8 100644
+--- a/Core/CmdLine.h
++++ b/Core/CmdLine.h
+@@ -193,6 +193,8 @@ struct CommandLineOptions {
+ 
+ 	// Headless options that may also be mildly useful in application mode
+ 	std::optional<int> resolutionScale;
++	std::optional<int> frameSkip;
++	std::optional<int> showFps;
+ 	std::optional<int> msaa;
+ 
+ 

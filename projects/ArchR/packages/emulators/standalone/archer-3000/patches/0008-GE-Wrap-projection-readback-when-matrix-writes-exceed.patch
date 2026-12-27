@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 09:03:34 -0300
+Subject: [PATCH 08/63] GE: Wrap projection readback when matrix writes exceed
+ 16 entries
+
+
+diff --git a/GPU/GPUCommon.cpp b/GPU/GPUCommon.cpp
+index 48a12b7095..a347a5c780 100644
+--- a/GPU/GPUCommon.cpp
++++ b/GPU/GPUCommon.cpp
+@@ -697,7 +697,8 @@ bool GPUCommon::GetMatrix24(GEMatrixType type, u32_le *result, u32 cmdbits) {
+ 		CopyMatrix24(result, gstate.viewMatrix, 12, cmdbits);
+ 		break;
+ 	case GE_MTX_PROJECTION:
+-		CopyMatrix24(result, gstate.projMatrix, 16, cmdbits);
++		for (size_t i = 0; i < ARRAY_SIZE(matrixVisible.proj); ++i)
++			result[i] = matrixVisible.proj[i] | cmdbits;
+ 		break;
+ 	default:
+ 		return false;
+@@ -706,22 +707,22 @@ bool GPUCommon::GetMatrix24(GEMatrixType type, u32_le *result, u32 cmdbits) {
+ }
+ 
+ void GPUCommon::ResetMatrices() {
+-	// This means we restored a context, so update the visible matrix data.
+-	CopyMatricesToVisible();
++	// A restored context replaces even the CPU-visible projection values.
++	for (size_t i = 0; i < ARRAY_SIZE(gstate.projMatrix); ++i)
++		matrixVisible.proj[i] = toFloat24(gstate.projMatrix[i]);
++	CopyNonProjectionMatricesToVisible();
+ 
+ 	// Assume all the matrices changed, so dirty things related to them.
+ 	gstate_c.Dirty(DIRTY_WORLDMATRIX | DIRTY_VIEWMATRIX | DIRTY_PROJMATRIX | DIRTY_TEXMATRIX | DIRTY_FRAGMENTSHADER_STATE);
+ }
+ 
+-void GPUCommon::CopyMatricesToVisible() {
++void GPUCommon::CopyNonProjectionMatricesToVisible() {
+ 	for (size_t i = 0; i < ARRAY_SIZE(gstate.boneMatrix); ++i)
+ 		matrixVisible.bone[i] = toFloat24(gstate.boneMatrix[i]);
+ 	for (size_t i = 0; i < ARRAY_SIZE(gstate.worldMatrix); ++i)
+ 		matrixVisible.world[i] = toFloat24(gstate.worldMatrix[i]);
+ 	for (size_t i = 0; i < ARRAY_SIZE(gstate.viewMatrix); ++i)
+ 		matrixVisible.view[i] = toFloat24(gstate.viewMatrix[i]);
+-	for (size_t i = 0; i < ARRAY_SIZE(gstate.projMatrix); ++i)
+-		matrixVisible.proj[i] = toFloat24(gstate.projMatrix[i]);
+ 	for (size_t i = 0; i < ARRAY_SIZE(gstate.tgenMatrix); ++i)
+ 		matrixVisible.tgen[i] = toFloat24(gstate.tgenMatrix[i]);
+ }
+@@ -2010,6 +2011,9 @@ void GPUCommon::Execute_ViewMtxData(u32 op, u32 diff) {
+ 		((u32 *)gstate.viewMatrix)[num] = newVal;
+ 		gstate_c.Dirty(DIRTY_VIEWMATRIX | DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX);
+ 	}
++	// Excess view writes alias the first four CPU-visible projection slots.
++	if ((num & 0xF) >= 12)
++		matrixVisible.proj[(num & 0xF) - 12] = op & 0x00FFFFFF;
+ 	num++;
+ 	gstate.viewmtxnum = (GE_CMD_VIEWMATRIXNUMBER << 24) | (num & 0x00FFFFFF);
+ 	gstate.viewmtxdata = GE_CMD_VIEWMATRIXDATA << 24;
+@@ -2035,6 +2039,8 @@ void GPUCommon::Execute_ProjMtxNum(u32 op, u32 diff) {
+ 	if (fastLoad) {
+ 		while ((src[i] >> 24) == GE_CMD_PROJMATRIXDATA) {
+ 			const u32 newVal = src[i] << 8;
++			// Even an unchanged render value can replace a wrapped CPU value.
++			matrixVisible.proj[(op & 0xF) + i] = newVal >> 8;
+ 			if (dst[i] != newVal) {
+ 				Flush();
+ 				dst[i] = newVal;
+@@ -2063,9 +2069,10 @@ void GPUCommon::Execute_ProjMtxData(u32 op, u32 diff) {
+ 		((u32 *)gstate.projMatrix)[num] = newVal;
+ 		gstate_c.Dirty(DIRTY_PROJMATRIX | DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX | (gstate_c.cameraOffsetActive ? DIRTY_VIEWMATRIX : 0));
+ 	}
++	// Only the CPU-visible index wraps. Keep the render matrix unchanged past 16.
++	matrixVisible.proj[num & 0xF] = op & 0x00FFFFFF;
+ 	num++;
+-	if (num <= 16)
+-		gstate.projmtxnum = (GE_CMD_PROJMATRIXNUMBER << 24) | (num & 0x00FFFFFF);
++	gstate.projmtxnum = (GE_CMD_PROJMATRIXNUMBER << 24) | (num & 0x00FFFFFF);
+ 	gstate.projmtxdata = GE_CMD_PROJMATRIXDATA << 24;
+ }
+ 
+@@ -2319,12 +2326,13 @@ void GPUCommon::DoState(PointerWrap &p) {
+ 		paceListStartTicks_ = 0;
+ 	}
+ 
+-	// A renderer that doesn't track the visible matrices saves the ones it uses, so the software renderer
++	// Keep projection readback intact. For the other matrices, save the values used
++	// by rendering if the backend doesn't track all CPU-visible values. This way the software renderer
+ 	// gets the game's matrices from its state. Older states may have come from one with stale values: the
+ 	// context a utility dialog saved and restored then had zeros for them, and Phantasy Star Portable 2
+ 	// Infinity drew nothing after "Connecting".
+ 	if (p.mode != PointerWrap::MODE_READ && !TracksVisibleMatrices()) {
+-		CopyMatricesToVisible();
++		CopyNonProjectionMatricesToVisible();
+ 	}
+ 	if (s >= 5) {
+ 		Do(p, matrixVisible.all);
+diff --git a/GPU/GPUCommon.h b/GPU/GPUCommon.h
+index 47a35a2a35..831484310b 100644
+--- a/GPU/GPUCommon.h
++++ b/GPU/GPUCommon.h
+@@ -149,10 +149,10 @@ class GPUCommon {
+ 	int GetStack(int index, u32 stackPtr);
+ 	virtual bool GetMatrix24(GEMatrixType type, u32_le *result, u32 cmdbits);
+ 	virtual void ResetMatrices();
+-	// Whether matrixVisible follows every matrix load. Only the software renderer's does; the others read
+-	// gstate's matrices directly.
++	// Only the software renderer tracks every CPU-visible matrix. Hardware renderers
++	// track projection and read the other matrices directly from gstate.
+ 	virtual bool TracksVisibleMatrices() const { return false; }
+-	void CopyMatricesToVisible();
++	void CopyNonProjectionMatricesToVisible();
+ 	virtual void DoState(PointerWrap &p);
+ 	// Finishes drawing still queued for PSP memory (the software renderer can hold some past a stall).
+ 	virtual void FlushPendingDrawing() {}

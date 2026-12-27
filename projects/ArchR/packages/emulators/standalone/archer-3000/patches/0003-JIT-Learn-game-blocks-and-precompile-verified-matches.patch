@@ -1,0 +1,358 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Wed, 23 Dec 2026 22:15:48 -0300
+Subject: [PATCH 03/63] JIT: Learn game blocks and precompile verified matches
+ on the next launch
+
+
+diff --git a/Core/Config.cpp b/Core/Config.cpp
+index bd317cd464..b10c423113 100644
+--- a/Core/Config.cpp
++++ b/Core/Config.cpp
+@@ -1612,6 +1612,7 @@ static constexpr ConfigSetting debuggerSettings[] = {
+ };
+ 
+ static constexpr ConfigSetting jitSettings[] = {
++	ConfigSetting("AutoWarmup", SETTING(g_Config, bJitWarmup), true, CfgFlag::PER_GAME),
+ 	ConfigSetting("DiscardRegsOnJRRA", SETTING(g_Config, bDiscardRegsOnJRRA), false, CfgFlag::DONT_SAVE | CfgFlag::REPORT),
+ };
+ 
+diff --git a/Core/Config.h b/Core/Config.h
+index 558d35e099..a159b1f73c 100644
+--- a/Core/Config.h
++++ b/Core/Config.h
+@@ -261,6 +261,7 @@ struct Config : public ConfigBlock {
+ 	bool bHideSlowWarnings;
+ 	bool bHideStateWarnings;
+ 	uint32_t uJitDisableFlags;
++	bool bJitWarmup;
+ 
+ 	bool bDisableHTTPS;
+ 
+diff --git a/Core/MIPS/IR/IRFrontend.h b/Core/MIPS/IR/IRFrontend.h
+index 08bea5249e..08c9323a88 100644
+--- a/Core/MIPS/IR/IRFrontend.h
++++ b/Core/MIPS/IR/IRFrontend.h
+@@ -99,6 +99,13 @@ class IRFrontend : public MIPSFrontendInterface {
+ 	int Replace_fabsf() override;
+ 	// Returns true if a loaded state means blocks compiled before it can't run any more.
+ 	bool DoState(PointerWrap &p);
++	bool UsesRoundingChecks() const { return js.hasSetRounding; }
++	// Only on an empty JIT. A previous run can request the conservative path early,
++	// but never disable checks required by the game or the loaded savestate.
++	void StartWithRoundingChecks() {
++		js.hasSetRounding = true;
++		js.lastSetRounding = true;
++	}
+ 	bool UpdateFCR31(u32 fcr31);  // returns true if the block cache needs clearing
+ 	bool CheckRounding(u32 blockAddress);  // returns true if we need a do-over
+ 
+diff --git a/Core/MIPS/IR/IRJit.cpp b/Core/MIPS/IR/IRJit.cpp
+index 0248c79e72..aef9ad7df9 100644
+--- a/Core/MIPS/IR/IRJit.cpp
++++ b/Core/MIPS/IR/IRJit.cpp
+@@ -31,7 +31,13 @@
+ #include "Core/Config.h"
+ #include "Core/Core.h"
+ #include "Core/CoreTiming.h"
++#include "Core/Debugger/Breakpoints.h"
+ #include "Core/Debugger/SymbolMap.h"
++#include "Core/ELF/ParamSFO.h"
++#include "Core/HLE/sceKernelModule.h"
++#include "Core/HW/Display.h"
++#include "Core/System.h"
++#include "Core/Util/PathUtil.h"
+ #include "Core/HLE/ReplaceTables.h"
+ #include "Core/HLE/sceKernelMemory.h"
+ #include "Core/MemMap.h"
+@@ -42,6 +48,7 @@
+ #include "Core/MIPS/IR/IRRegCache.h"
+ #include "Core/MIPS/IR/IRInterpreter.h"
+ #include "Core/MIPS/IR/IRJit.h"
++#include "Core/MIPS/IR/JitWarmup.h"
+ #include "Core/MIPS/IR/IRNativeCommon.h"
+ #include "Core/MIPS/JitCommon/JitCommon.h"
+ #include "Core/Reporting.h"
+@@ -107,11 +114,14 @@ IRJit::IRJit(MIPSState *mipsState, bool compileToNative) : frontend_(mipsState->
+ 	frontend_.SetOptions(opts);
+ 
+ 	profiling_ = !g_Config.sJitProfileFile.empty();
++	warmupPending_ = compileToNative && !mips_->IsMediaEngine() && !profiling_ && g_Config.bJitWarmup;
+ 	blocks_.SetAddressSpace(mipsState->space);
+ 	frontend_.SetAddressSpace(mipsState->space);
+ }
+ 
+ IRJit::~IRJit() {
++	if (warmup_)
++		warmup_->Save(frontend_.UsesRoundingChecks());
+ }
+ 
+ IRInterpreterJit::IRInterpreterJit(MIPSState *mipsState) : IRJit(mipsState, false) {}
+@@ -120,6 +130,9 @@ void IRJit::DoState(PointerWrap &p) {
+ 	if (frontend_.DoState(p)) {
+ 		ClearCache();
+ 	}
++	// A state load normally creates a fresh JIT, but it can also reuse this one.
++	if (p.mode == PointerWrap::MODE_READ && warmup_ && !blocks_.GetNumBlocks())
++		warmupPending_ = true;
+ }
+ 
+ void IRJit::UpdateFCR31() {
+@@ -360,7 +373,59 @@ void IRJit::InvalidateCacheExcept(const std::vector<std::pair<u32, u32>> &keep)
+ 	INFO_LOG(Log::JIT, "IRJit: Kept %d blocks, invalidated %d", kept, invalidated);
+ }
+ 
++void IRJit::Warmup(u32 address) {
++	warmupPending_ = false;
++	const std::string name = JitWarmup::CacheName(g_paramSFO.GetValueString("DISC_ID"), g_paramSFO.GetValueString("DISC_VERSION"));
++	if (name.empty() || g_breakpoints.HasBreakPoints() || g_breakpoints.HasMemChecks() || g_breakpoints.HasRegBreakpoints())
++		return;
++	if (!warmup_)
++		warmup_ = std::make_unique<JitWarmup>(GetSysDirectory(DIRECTORY_CACHE) / "JIT", name);
++	if (warmup_->Hints().empty())
++		return;
++
++	// Before the first demand compile, with the loader (or savestate) finished.
++	// Never reenter the frontend or put speculative compilations into the training set.
++	const Instant start = Instant::Now();
++	const auto ranges = __KernelModuleCodeRanges();
++	unsigned built = 0;
++	for (const auto &hint : warmup_->Hints()) {
++		if (start.ElapsedNanos() >= 350000000)
++			break;
++		if (!hint.Valid() || hint.pc == address || !Memory::IsValidRange(hint.pc, hint.size) ||
++			Memory::ReadBlockShadow(hint.pc) != 0)
++			continue;
++		const bool executable = std::any_of(ranges.begin(), ranges.end(), [&](const auto &range) {
++			return hint.pc >= range.first && hint.size <= range.second && hint.pc - range.first <= range.second - hint.size;
++		});
++		if (!executable || XXH3_64bits(Memory::GetPointerUnchecked(hint.pc), hint.size) != hint.hash)
++			continue;
++		if (!blocks_.GetNumBlocks() && warmup_->NeedsRoundingChecks())
++			frontend_.StartWithRoundingChecks();
++		const int clears = irArenaFullClears_ + codeFullClears_;
++		CompileOne(hint.pc);
++		++built;
++		if (clears != irArenaFullClears_ + codeFullClears_)
++			break;
++	}
++	INFO_LOG(Log::JIT, "JIT warmup: built %u of %u hints in %.2f ms", built, (unsigned)warmup_->Hints().size(), start.ElapsedNanos() * 1e-6);
++}
++
+ void IRJit::Compile(u32 em_address) {
++	const bool learn = !benchmarking_ && !mipsTracer.tracing_enabled;
++	if (warmupPending_ && learn && em_address >= 0x08800000 && em_address < 0x0C000000)
++		Warmup(em_address);
++	CompileOne(em_address);
++	if (warmup_ && learn) {
++		const JitBlock *block = blocks_.GetBlock(blocks_.GetNumBlocks() - 1);
++		if (block && block->IsValid() && block->GetOriginalStart() == em_address) {
++			u32 pc, size;
++			block->GetRange(&pc, &size);
++			warmup_->Record({pc, size, block->GetHash()}, __DisplayGetNumVblanks());
++		}
++	}
++}
++
++void IRJit::CompileOne(u32 em_address) {
+ 	_dbg_assert_(compilerEnabled_);
+ 
+ 	PROFILE_THIS_SCOPE("jitc");
+diff --git a/Core/MIPS/IR/IRJit.h b/Core/MIPS/IR/IRJit.h
+index 42df71f68e..16e0c0ba1f 100644
+--- a/Core/MIPS/IR/IRJit.h
++++ b/Core/MIPS/IR/IRJit.h
+@@ -18,6 +18,7 @@
+ #pragma once
+ 
+ #include <cstring>
++#include <memory>
+ #include <unordered_map>
+ 
+ #include "Common/CommonTypes.h"
+@@ -155,6 +156,7 @@ class JitBlockTable {
+ 	const Memory::AddressSpace *space_ = nullptr;
+ };
+ 
++class JitWarmup;
+ class IRJit;
+ 
+ // The debugger's view of an IR JIT's blocks: the MIPS code from the block table, the IR and any host
+@@ -231,6 +233,10 @@ class IRJit : public JitInterface {
+ 
+ 	IRFrontend frontend_;
+ 	std::vector<IRInst> compileInstructions_;
++	void CompileOne(u32 address);
++	void Warmup(u32 address);
++	std::unique_ptr<JitWarmup> warmup_;
++	bool warmupPending_ = false;
+ 	JitBlockTable blocks_;
+ 	IRJitDebugInterface debugInterface_{ *this };
+ 
+diff --git a/Core/MIPS/IR/JitWarmup.h b/Core/MIPS/IR/JitWarmup.h
+new file mode 100644
+index 0000000000..2c3fc0b1db
+--- /dev/null
++++ b/Core/MIPS/IR/JitWarmup.h
+@@ -0,0 +1,161 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <unordered_set>
++#include <vector>
++
++#include "Common/CommonTypes.h"
++#include "Common/File/FileUtil.h"
++#include "Common/File/Path.h"
++#include "Common/Log.h"
++#include "Common/StringUtils.h"
++#include "Common/TimeUtil.h"
++#include "ext/xxhash.h"
++
++namespace MIPSComp {
++
++// A disposable list of guest blocks. No machine code, guest code or register values.
++// All records are hints: IRJit rechecks the current module and RAM before compiling.
++class JitWarmup {
++public:
++	struct Hint {
++		u32 pc;
++		u32 size;
++		u64 hash;
++
++		bool Valid() const {
++			return pc >= 0x08800000 && pc < 0x0C000000 && !(pc & 3) && size && size <= 4096 &&
++				!(size & 3) && size <= 0x0C000000 - pc && hash;
++		}
++	};
++	static_assert(sizeof(Hint) == 16);
++	static constexpr size_t LIMIT = 8192;
++
++	static std::string CacheName(const std::string &id, const std::string &version) {
++		if (id.size() != 9)
++			return {};
++		for (size_t i = 0; i < id.size(); ++i) {
++			if (i < 4 ? (id[i] < 'A' || id[i] > 'Z') : (id[i] < '0' || id[i] > '9'))
++				return {};
++		}
++		return id + StringFromFormat("-%016llx.jit", (unsigned long long)XXH3_64bits(version.data(), version.size()));
++	}
++
++	JitWarmup(const Path &directory, const std::string &name)
++		: directory_(directory), file_(directory / name), key_(XXH3_64bits(name.data(), name.size())) {
++		observed_.reserve(2 * LIMIT);
++		Load();
++	}
++
++	const std::vector<Hint> &Hints() const { return hints_; }
++
++	// Called only on a real cache miss. No file access, allocations or extra guest hashes.
++	void Record(Hint hint, int frame) {
++		if (!hint.Valid())
++			return;
++		if (observed_.size() < 2 * LIMIT) {
++			observed_.push_back({hint, frame});
++		} else {
++			observed_[first_] = {hint, frame};
++			first_ = (first_ + 1) % observed_.size();
++		}
++	}
++
++	bool NeedsRoundingChecks() const { return rounding_; }
++
++	void Save(bool rounding) {
++		if (observed_.empty())
++			return;
++		std::rotate(observed_.begin(), observed_.begin() + first_, observed_.end());
++		// Large one-frame bursts on a cold state load crowd out the following gameplay.
++		// Keep short sessions usable even when they never get past the load.
++		size_t start = 0;
++		for (size_t i = 0, frame = 0; i < observed_.size() && frame < 8; ++frame) {
++			size_t end = i + 1;
++			while (end < observed_.size() && observed_[end].frame == observed_[i].frame)
++				++end;
++			if (end - i >= 1024 && (end < observed_.size() || !hints_.empty()))
++				start = end;
++			i = end;
++		}
++
++		std::unordered_set<u32> seen;
++		std::vector<Hint> merged;
++		merged.reserve(LIMIT);
++		auto add = [&](const Hint &h) {
++			if (merged.size() < LIMIT && seen.insert(h.pc).second)
++				merged.push_back(h);
++		};
++		// Prefer the latest code at each PC, then retain learned blocks from earlier sessions.
++		for (size_t i = observed_.size(); i > start && merged.size() < LIMIT; --i)
++			add(observed_[i - 1].hint);
++		std::reverse(merged.begin(), merged.end());
++		for (const auto &h : hints_)
++			add(h);
++
++		const size_t bytes = merged.size() * sizeof(Hint);
++		rounding |= rounding_;
++		if (rounding == rounding_ && merged.size() == hints_.size() && !memcmp(merged.data(), hints_.data(), bytes))
++			return;
++
++		Header header{MAGIC, (u16)merged.size(), (u16)rounding, XXH3_64bits_withSeed(merged.data(), bytes, key_ ^ rounding)};
++		std::string data((const char *)&header, sizeof(header));
++		data.append((const char *)merged.data(), bytes);
++		if (!File::CreateFullPath(directory_))
++			return;
++		const Path tmp = file_.WithExtraExtension(StringFromFormat(".%016llx.tmp", (unsigned long long)time_now_fast_ticks()));
++		if (!File::WriteDataToNewFile(data.data(), data.size(), tmp) || !File::Rename(tmp, file_)) {
++			File::Delete(tmp);
++			WARN_LOG(Log::JIT, "JIT warmup: could not save profile");
++			return;
++		}
++		INFO_LOG(Log::JIT, "JIT warmup: saved %u hints", header.count);
++	}
++
++private:
++	struct Observation {
++		Hint hint;
++		int frame;
++	};
++	struct Header {
++		u32 magic;
++		u16 count;
++		u16 rounding;
++		u64 checksum;
++	};
++	static_assert(sizeof(Header) == 16);
++	static constexpr u32 MAGIC = 0x32574A50;  // PJW2, native byte order.
++
++	void Load() {
++		FILE *f = File::OpenCFile(file_, "rb");
++		if (!f)
++			return;
++		Header h{};
++		bool ok = fread(&h, sizeof(h), 1, f) == 1 && h.magic == MAGIC && h.count && h.count <= LIMIT && h.rounding <= 1;
++		if (ok) {
++			hints_.resize(h.count);
++			ok = fread(hints_.data(), sizeof(Hint), h.count, f) == h.count && fgetc(f) == EOF && !ferror(f) &&
++				XXH3_64bits_withSeed(hints_.data(), h.count * sizeof(Hint), key_ ^ h.rounding) == h.checksum;
++		}
++		fclose(f);
++		rounding_ = ok && h.rounding;
++		if (!ok) {
++			hints_.clear();
++			WARN_LOG(Log::JIT, "JIT warmup: ignoring invalid profile");
++		}
++	}
++
++	const Path directory_;
++	const Path file_;
++	const u64 key_;
++	std::vector<Hint> hints_;
++	std::vector<Observation> observed_;
++	size_t first_ = 0;
++	bool rounding_ = false;
++};
++
++}  // namespace MIPSComp

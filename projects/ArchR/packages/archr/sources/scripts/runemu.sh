@@ -1384,7 +1384,12 @@ case ${EMULATOR} in
         RUNTHIS='${RUN_SHELL} "${ROMNAME}"'
       ;;
       *)
-        RUNTHIS='${RUN_SHELL} "/usr/bin/start_${CORE%-*}.sh" "${GAME_FILE}" "${PLATFORM}"'
+        # The number in archer-3000 is part of its name, unlike -sa or -arch.
+        if [ "${CORE}" = "archer-3000" ]; then
+          RUNTHIS='${RUN_SHELL} /usr/bin/start_archer-3000.sh "${GAME_FILE}" "${PLATFORM}"'
+        else
+          RUNTHIS='${RUN_SHELL} "/usr/bin/start_${CORE%-*}.sh" "${GAME_FILE}" "${PLATFORM}"'
+        fi
       ;;
     esac
   ;;

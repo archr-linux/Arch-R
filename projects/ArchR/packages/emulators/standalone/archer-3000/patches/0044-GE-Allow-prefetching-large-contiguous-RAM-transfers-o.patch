@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 21:36:11 -0300
+Subject: [PATCH 44/63] GE: Allow prefetching large contiguous RAM transfers on
+ ARM64 Linux
+
+
+diff --git a/GPU/Common/BlockTransfer.h b/GPU/Common/BlockTransfer.h
+new file mode 100644
+index 0000000000..2fb2fd2cdf
+--- /dev/null
++++ b/GPU/Common/BlockTransfer.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include <cstring>
++
++#include "Common/CommonTypes.h"
++
++// The caller has checked both ranges and ruled out overlap and wrapping.
++// Every prefetch stays within the source range, including the last iteration.
++inline void CopyBlockWithPrefetch(u8 *dst, const u8 *src, u32 size) {
++#if defined(__GNUC__) || defined(__clang__)
++	constexpr u32 ahead = 512;
++	if (size >= 2048) {
++		for (u32 i = 0; i < ahead; i += 64)
++			__builtin_prefetch(src + i);
++		while (size >= ahead + 128) {
++			__builtin_prefetch(src + ahead);
++			__builtin_prefetch(src + ahead + 64);
++			memcpy(dst, src, 128);
++			dst += 128;
++			src += 128;
++			size -= 128;
++		}
++	}
++#endif
++	memcpy(dst, src, size);
++}
+diff --git a/GPU/GPUCommon.cpp b/GPU/GPUCommon.cpp
+index 077d655222..c3666c6c40 100644
+--- a/GPU/GPUCommon.cpp
++++ b/GPU/GPUCommon.cpp
+@@ -1,6 +1,8 @@
+ #include "ppsspp_config.h"
+ 
+ #include <algorithm>  // std::remove
++#include <cstdlib>
++#include <cstring>
+ 
+ #include "Common/Profiler/Profiler.h"
+ 
+@@ -33,6 +35,7 @@
+ #include "Core/HLE/scePower.h"
+ #include "Core/Util/PPGeDraw.h"
+ #include "Core/MemMapHelpers.h"
++#include "GPU/Common/BlockTransfer.h"
+ #include "GPU/Common/DrawEngineCommon.h"
+ #include "GPU/Common/FramebufferManagerCommon.h"
+ #include "GPU/Common/TextureCacheCommon.h"
+@@ -2690,7 +2693,18 @@ void GPUCommon::DoBlockTransfer(u32 skipDrawReason) {
+ 
+ 			const u8 *srcp = Memory::GetPointerOrException(srcLineStartAddr);
+ 			u8 *dstp = Memory::GetPointerWriteOrException(dstLineStartAddr);
+-			memcpy(dstp, srcp, bytesToCopy);
++#if PPSSPP_ARCH(ARM64) && PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
++			static const bool prefetch = []() {
++				const char *value = std::getenv("PPSSPP_GE_PREFETCH");
++				return value && !std::strcmp(value, "1");
++			}();
++			if (prefetch && Memory::IsRAMAddress(src) && Memory::IsVRAMAddress(dst)) {
++				CopyBlockWithPrefetch(dstp, srcp, bytesToCopy);
++			} else
++#endif
++			{
++				memcpy(dstp, srcp, bytesToCopy);
++			}
+ 
+ 			if (MemBlockInfoDetailed(bytesToCopy)) {
+ 				NotifyMemInfoCopy(dst, src, bytesToCopy, "GPUBlockTransfer/");

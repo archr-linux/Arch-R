@@ -3,7 +3,7 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="14"
+PKG_REV="15"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
@@ -15,7 +15,7 @@ PKG_TOOLCHAIN="manual"
 case "${DEVICE}" in
   RK3326|RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid" ;;
 esac
-[ "${DEVICE}" = "RK3326" ] && PKG_PACMAN_DEPENDS+=" archerfly"
+[ "${DEVICE}" = "RK3326" ] && PKG_PACMAN_DEPENDS+=" archerfly archer-3000"
 
 PKG_EMUS="amiberry flycast-sa gzdoom-arch hatarisa hypseus-singe moonlight mupen64plus-arch openbor pico-8 ppsspp-arch touchhle-sa vice-sa wine"
 EMUS_32BIT=""
@@ -51,8 +51,8 @@ case "${DEVICE}" in
     PKG_DEPENDS_TARGET+=" common-shaders glsl-shaders"
     PKG_EMUS+=" box64 drastic-arch dsperate-arch mednafen melonds-sa portmaster scummvmsa yabasanshiro-arch duckstation-sa"
     LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr azahar-andr36oid"
-    # ArcherFly (beta): measured on the RK3326 only so far.
-    [ "${DEVICE}" = "RK3326" ] && PKG_EMUS+=" archerfly"
+    # ArcherFly and Archer-3000 are beta options for RK3326 only.
+    [ "${DEVICE}" = "RK3326" ] && PKG_EMUS+=" archerfly archer-3000"
     PKG_RETROARCH+=" retropie-shaders"
     ;;
   RK3399)
@@ -1107,6 +1107,7 @@ EOF
 
   ### Sony Playstation Portable
   add_emu_core psp ppsspp ppsspp-arch true
+  [ "${DEVICE}" = "RK3326" ] && add_emu_core psp archer-3000 archer-3000 false
   add_emu_core psp retroarch ppsspp false
   add_es_system psp
   install_script "Start PPSSPP.sh"
