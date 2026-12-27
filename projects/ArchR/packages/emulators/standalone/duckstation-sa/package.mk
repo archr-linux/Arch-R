@@ -6,7 +6,7 @@ PKG_LICENSE="GPLv3"
 PKG_DEPENDS_TARGET="toolchain"
 PKG_SITE="https://github.com/stenzek/duckstation"
 PKG_VERSION="0.1-10998"
-PKG_REV="3"
+PKG_REV="4"
 PKG_LONGDESC="Fast PlayStation 1 emulator for x86-64/AArch32/AArch64 "
 PKG_TOOLCHAIN="manual"
 
@@ -28,6 +28,13 @@ install_script() {
   chmod 0755 ${INSTALL}/usr/config/modules/"${1}"
 }
 
+# Ends the EGL display before Qt closes the Wayland connection; libmali
+# otherwise crashes at exit (sources/libduckstation-wlexit.c).
+make_target() {
+  ${CC} ${CFLAGS} ${LDFLAGS} -s -shared -fPIC -o ${PKG_BUILD}/libduckstation-wlexit.so \
+    ${PKG_DIR}/sources/libduckstation-wlexit.c -ldl
+}
+
 makeinstall_target() {
   # Redefine strip or the AppImage will be stripped rendering it unusable.
   export STRIP=true
@@ -35,6 +42,8 @@ makeinstall_target() {
   cp ${PKG_BUILD}/${PKG_NAME}-${PKG_VERSION}.AppImage ${INSTALL}/usr/bin/${PKG_NAME}
   cp -rf ${PKG_DIR}/scripts/*.sh ${INSTALL}/usr/bin
   chmod 755 ${INSTALL}/usr/bin/*
+  mkdir -p ${INSTALL}/usr/lib
+  cp -f ${PKG_BUILD}/libduckstation-wlexit.so ${INSTALL}/usr/lib/
 
   mkdir -p ${INSTALL}/usr/config/duckstation
   cp -rf ${PKG_DIR}/config/${DEVICE}/* ${INSTALL}/usr/config/duckstation

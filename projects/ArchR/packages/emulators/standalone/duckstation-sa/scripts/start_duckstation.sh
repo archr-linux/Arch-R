@@ -147,6 +147,15 @@ export MESA_NO_ERROR=1
 # same; OpenGL works. No PanVK for DuckStation.
 unset PAN_I_WANT_A_BROKEN_VULKAN_DRIVER
 
+# libmali ends an EGL display left initialized from its destructor at
+# exit, after Qt has closed the Wayland connection under it: every game
+# closed with the OpenGL renderer crashed (SIGSEGV in wl_proxy_destroy, then
+# SIGABRT). The preload ends that display before the connection closes.
+WLEXIT=/usr/lib/libduckstation-wlexit.so
+if [ -f "${WLEXIT}" ] && [ -x /usr/bin/gpudriver ] && [ "$(/usr/bin/gpudriver)" = "libmali" ]; then
+  export LD_PRELOAD="${WLEXIT}${LD_PRELOAD:+:${LD_PRELOAD}}"
+fi
+
 #Run Duckstation
 # A state to start from (runemu.sh --entrystate): the resume state
 # archr-game-save-exit left, or one picked on the launcher's Saves screen.
