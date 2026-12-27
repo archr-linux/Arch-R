@@ -14,6 +14,13 @@ if [ ! -S "$XDG_RUNTIME_DIR/bus" ]; then
     dbus-daemon --session --address=unix:path=$XDG_RUNTIME_DIR/bus &
 fi
 
+# Ports made for other systems set XDG_RUNTIME_DIR=/tmp before SDL, so
+# they looked for the compositor in /tmp and stopped at "wayland not
+# available" (LEGO Batman, PSPverse, Don't Starve, N.O.V.A. HD...). The
+# same name in /tmp points at ours; a link made before sway starts simply
+# works once the socket is there.
+ln -sfn "$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-wayland-1}" /tmp/wayland-1 2>/dev/null
+
 # start sway, even if no input devices are connected
 export WLR_LIBINPUT_NO_DEVICES=1
 
