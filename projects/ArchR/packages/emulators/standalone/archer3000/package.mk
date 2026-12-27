@@ -5,7 +5,7 @@
 # Archer-3000 beta, installed alongside ppsspp-arch on RK3326.
 # Runtime changes from archeros/2.0.2-jit through 6775a7a6dc, followed
 # by ArcherOS paths and per-launch frame skip / FPS controls.
-PKG_NAME="archer-3000"
+PKG_NAME="archer3000"
 PKG_VERSION="facf1f401c5fe1cf56c66463352c80ec1f2f7419" # PPSSPP v2.0.2
 PKG_REV="1"
 PKG_SITE="https://github.com/hrydgard/ppsspp"

@@ -15,7 +15,7 @@ PKG_TOOLCHAIN="manual"
 case "${DEVICE}" in
   RK3326|RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid" ;;
 esac
-[ "${DEVICE}" = "RK3326" ] && PKG_PACMAN_DEPENDS+=" archerfly archer-3000"
+[ "${DEVICE}" = "RK3326" ] && PKG_PACMAN_DEPENDS+=" archerfly archer3000"
 
 PKG_EMUS="amiberry flycast-sa gzdoom-arch hatarisa hypseus-singe moonlight mupen64plus-arch openbor pico-8 ppsspp-arch touchhle-sa vice-sa wine"
 EMUS_32BIT=""
@@ -52,7 +52,7 @@ case "${DEVICE}" in
     PKG_EMUS+=" box64 drastic-arch dsperate-arch mednafen melonds-sa portmaster scummvmsa yabasanshiro-arch duckstation-sa"
     LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr azahar-andr36oid"
     # ArcherFly and Archer-3000 are beta options for RK3326 only.
-    [ "${DEVICE}" = "RK3326" ] && PKG_EMUS+=" archerfly archer-3000"
+    [ "${DEVICE}" = "RK3326" ] && PKG_EMUS+=" archerfly archer3000"
     PKG_RETROARCH+=" retropie-shaders"
     ;;
   RK3399)
