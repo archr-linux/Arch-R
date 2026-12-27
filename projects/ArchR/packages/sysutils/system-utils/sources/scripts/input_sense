@@ -65,6 +65,14 @@ set -o pipefail
 #                                       either go earlier and nothing
 #                                       happens
 #
+#   hotkey.rescue.enabled=1             FN (BTN_MODE) held alone RESCUE_HOLD
+#                                       seconds (3): close whatever is in
+#                                       front (a game, a port, an app) and
+#                                       bring the launcher back, for a
+#                                       stuck or black screen (archr-rescue).
+#                                       Any other button pressed while FN
+#                                       is held cancels it
+#
 #   idle.timeout=0                      minutes without any key event, then
 #   idle.timeout.game=0                 the power button's fake suspend; the
 #                                       second applies while a game runs.
@@ -268,6 +276,12 @@ HOTKEY_POWEROFF_ENABLED=$(hotkey_enabled hotkey.poweroff)
 POWEROFF_TIMER=""
 : "${POWEROFF_HOLD:=3}"
 : "${SAFE_POWEROFF:=/usr/bin/archr-safe-poweroff}"
+
+# FN held alone: the timer that runs archr-rescue after RESCUE_HOLD seconds.
+HOTKEY_RESCUE_ENABLED=$(hotkey_enabled hotkey.rescue)
+RESCUE_TIMER=""
+: "${RESCUE_HOLD:=3}"
+: "${RESCUE:=/usr/bin/archr-rescue}"
 
 FUNCTION_HOTKEY_DPAD_UP_EVENT=$(press_event "${HOTKEY_VOLUME_UP}")
 FUNCTION_HOTKEY_DPAD_DOWN_EVENT=$(press_event "${HOTKEY_VOLUME_DOWN}")
@@ -474,6 +488,22 @@ poweroff_start() {
       "${SAFE_POWEROFF}" >/dev/null 2>&1
   ) &
   POWEROFF_TIMER=$!
+}
+rescue_stop() {
+  [ -n "${RESCUE_TIMER}" ] || return 0
+  kill "${RESCUE_TIMER}" 2>/dev/null
+  wait "${RESCUE_TIMER}" 2>/dev/null
+  RESCUE_TIMER=""
+}
+rescue_start() {
+  [ -z "${RESCUE_TIMER}" ] || return 0
+  (
+    sleep "${RESCUE_HOLD}"
+    ${DEBUG} && log "$0" "FN held: rescue"
+    exec systemd-run --no-block --collect --quiet --unit=archr-rescue \
+      "${RESCUE}" >/dev/null 2>&1
+  ) &
+  RESCUE_TIMER=$!
 }
 
 ### Simple functions to execute button actions, including global kill.
@@ -777,6 +807,18 @@ watch_inputs | grep --line-buffered "EV_KEY\|EV_SW\|error reading" | while next_
     # FN let go cancels the power off that FN + Power started.
     case ${line} in
       (*"(BTN_MODE), value 0") fn_held || poweroff_stop ;;
+    esac
+    # FN held alone: the rescue. FN let go, or any other key pressed on
+    # any device (L1/R1 for the report, Power for the power off, the D-pad
+    # for volume), cancels it.
+    case ${line} in
+      (*"(BTN_MODE), value 1")
+        if ${HOTKEY_RESCUE_ENABLED} && ! report_held BTN_TL && ! report_held BTN_TR; then
+          rescue_start
+        fi
+      ;;
+      (*"(BTN_MODE), value 0") rescue_stop ;;
+      (*"value 1") rescue_stop ;;
     esac
     case ${line} in
       (${FUNCTION_HOTKEY_SWITCHER_EVENT})

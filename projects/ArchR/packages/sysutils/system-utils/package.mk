@@ -2,7 +2,7 @@
 
 PKG_NAME="system-utils"
 PKG_VERSION="2.1"
-PKG_REV="21"
+PKG_REV="22"
 PKG_LICENSE="mix"
 PKG_DEPENDS_TARGET="toolchain sleep pulseaudio"
 PKG_SITE=""
@@ -25,6 +25,7 @@ makeinstall_target() {
   cp ${PKG_DIR}/sources/scripts/headphone_sense ${INSTALL}/usr/bin
   cp ${PKG_DIR}/sources/scripts/hdmi_sense ${INSTALL}/usr/bin
   cp ${PKG_DIR}/sources/scripts/input_sense ${INSTALL}/usr/bin
+  cp ${PKG_DIR}/sources/scripts/archr-rescue ${INSTALL}/usr/bin
   cp ${PKG_DIR}/sources/scripts/ledcontrol ${INSTALL}/usr/bin
   cp ${PKG_DIR}/sources/scripts/battery_led_status ${INSTALL}/usr/bin
   cp ${PKG_DIR}/sources/scripts/turbomode ${INSTALL}/usr/bin
