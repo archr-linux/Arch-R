@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+
+# The left stick axes of the XF35H are reversed in PPSSPP with the RK3326
+# defaults. Fixed once, so a later remap by the user is kept.
+DIR=/storage/.config/ppsspp
+INI="${DIR}/PSP/SYSTEM/controls.ini"
+MARK="${DIR}/.xf35h-analog"
+
+[ -e "${MARK}" ] && exit 0
+[ -d "${DIR}" ] || cp -r /usr/config/ppsspp /storage/.config/
+[ -f "${INI}" ] || exit 0
+sed -i -e 's/^An\.Up = .*/An.Up = 10-4003/' \
+  -e 's/^An\.Down = .*/An.Down = 10-4002/' \
+  -e 's/^An\.Left = .*/An.Left = 10-4001/' \
+  -e 's/^An\.Right = .*/An.Right = 10-4000/' "${INI}" && : >"${MARK}"
