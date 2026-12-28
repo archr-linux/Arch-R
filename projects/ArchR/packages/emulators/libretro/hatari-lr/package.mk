@@ -21,6 +21,7 @@
 
 PKG_NAME="hatari-lr"
 PKG_VERSION="7008194d3f951a157997f67a820578f56f7feee0"
+PKG_REV="2"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://github.com/libretro/hatari"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"

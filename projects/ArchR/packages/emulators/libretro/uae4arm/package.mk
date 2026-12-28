@@ -20,6 +20,7 @@
 
 PKG_NAME="uae4arm"
 PKG_VERSION="177c2f0e892adf2603ada9b150e31beffe0f76c3"
+PKG_REV="2"
 PKG_ARCH="arm aarch64"
 PKG_LICENSE="GPL"
 PKG_SITE="https://github.com/Chips-fr/uae4arm-rpi"
