@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
+ *
+ * XiFan XF35H (RK3326, 640x480). The board is a variant of the EE clone:
+ * same base, with its own panel, L3/R3 wiring, WiFi, rumble and an RGB
+ * MCU on UART2 behind the analog sticks.
+ *
+ * It reads the same board ADC as the other clones, so it is not detected
+ * automatically: set "FDT /dtbs/rk3326-gameconsole-xf35h.dtb" in
+ * extlinux/extlinux.conf.
+ */
+
+#include "rk3326-gameconsole-eeclone.dts"
+
+/ {
+    model = "XiFan XF35H";
+    compatible = "xifan,xf35h", "gameconsole,eeclone", "rockchip,rk3326";
+
+    sdio_pwrseq: sdio-pwrseq {
+        compatible = "mmc-pwrseq-simple";
+        pinctrl-names = "default";
+        pinctrl-0 = <&wifi_enable_h>;
+        post-power-on-delay-ms = <2000>;
+        reset-gpios = <&gpio0 RK_PA2 GPIO_ACTIVE_LOW>;
+    };
+};
+
+&internal_display {
+    compatible = "archr,generic-dsi";
+    panel_description =
+            "G size=153,85 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xe03",
+            "M clock=30000 horizontal=640,150,50,150 vertical=480,20,6,12 default=1",
+            "M clock=30000 horizontal=640,150,61,150 vertical=480,20,88,12",
+            "M clock=30000 horizontal=640,150,60,150 vertical=480,20,88,12",
+            "M clock=30010 horizontal=640,150,72,150 vertical=480,20,81,12",
+            "M clock=30130 horizontal=640,150,60,150 vertical=480,20,12,12",
+            "M clock=35920 horizontal=640,150,74,135 vertical=480,20,90,12",
+            "M clock=31080 horizontal=640,150,76,135 vertical=480,20,6,12",
+            "M clock=30420 horizontal=640,150,50,135 vertical=480,20,8,12",
+            "M clock=30560 horizontal=640,150,51,135 vertical=480,20,9,12",
+            "M clock=45250 horizontal=640,150,81,135 vertical=480,20,84,12",
+            "M clock=45630 horizontal=640,150,50,135 vertical=480,20,8,12",
+            "M clock=60840 horizontal=640,150,50,135 vertical=480,20,8,12",
+            "I seq=b9f11283",
+            "I seq=b1000000da80",
+            "I seq=b2001370",
+            "I seq=b31010282803ff00000000",
+            "I seq=b480",
+            "I seq=b50a0a",
+            "I seq=b68282",
+            "I seq=b82662f063",
+            "I seq=ba338105f90e0e2000000000000000442500900a0000014f01000037",
+            "I seq=bc47",
+            "I seq=bf021100",
+            "I seq=c0737350500000125000",
+            "I seq=c15300323277d1cccc77773333",
+            "I seq=c68200bfff00ff",
+            "I seq=c7b8000a000000",
+            "I seq=c810401e02",
+            "I seq=cc0b",
+            "I seq=e000070d37353f4144060c0d0f111012141a00070d37353f4144060c0d0f111012141a",
+            "I seq=e307070b0b0b0b00000000ff00c010",
+            "I seq=e9c810020000b0b11131232880b0b127080004020000000004020000008888ba60240888888888888888ba713518888888888800000001000000000000000000",
+            "I seq=ea970a820203070000000000008188ba17538888888888888088ba0642888888888888230000028000000000000000000000000000000000000000000000",
+            "I seq=efffff01",
+            "I seq=11 wait=0xc8",
+            "I seq=29 wait=0x14";
+    reset-gpios = <&gpio3 RK_PB7 GPIO_ACTIVE_LOW>;
+    enable-gpios = <&gpio0 RK_PB5 GPIO_ACTIVE_HIGH>;
+    uboot-prepare-delay-ms = <320>;
+    uboot-reset-delay-ms = <576>;
+    uboot-init-delay-ms = <320>;
+    uboot-enable-delay-ms = <320>;
+    uboot-disable-delay-ms = <320>;
+    uboot-unprepare-delay-ms = <20>;
+};
+
+&adc_keys {
+    status = "okay";
+};
+
+&leds {
+    archr,leds-unverified;
+};
+
+&rk817 {
+    codec {
+        spk-mute-delay-ms = <50>;
+    };
+};
+
+&joypad {
+    /* GPIO2_B4 is the TX to the RGB MCU here, not the analog mux enable */
+    /delete-property/ amux-en-gpios;
+
+    invert-absx = <1>;
+    invert-absy = <1>;
+    button-adc-deadzone = <64>;
+    button-adc-fuzz = <32>;
+    button-adc-flat = <32>;
+    button-adc-max-step = <225>;
+    abs_x-p-tuning = <200>;
+    abs_x-n-tuning = <200>;
+    abs_y-p-tuning = <200>;
+    abs_y-n-tuning = <200>;
+    abs_rx-p-tuning = <200>;
+    abs_rx-n-tuning = <200>;
+    abs_ry-p-tuning = <200>;
+    abs_ry-n-tuning = <200>;
+    rumble-gpio = <&gpio3 RK_PA6 GPIO_ACTIVE_HIGH>;
+
+    /* stick clicks are swapped compared with the EE clone */
+    sw11 {
+        gpios = <&gpio2 RK_PB6 GPIO_ACTIVE_LOW>;
+    };
+    sw12 {
+        gpios = <&gpio2 RK_PB5 GPIO_ACTIVE_LOW>;
+    };
+};
+
+&spk_amp {
+    enable-gpios = <&gpio3 RK_PA7 GPIO_ACTIVE_HIGH>;
+};
+
+/ {
+    rk817-sound-amplified {
+        status = "okay";
+    };
+
+    rk817-sound {
+        status = "disabled";
+    };
+};
+
+&pinctrl {
+    sdio-pwrseq {
+        wifi_enable_h: wifi-enable-h {
+            rockchip,pins = <0 RK_PA2 RK_FUNC_GPIO &pcfg_pull_none>;
+        };
+        wifi_host_wake_l: wifi-host-wake-l {
+            rockchip,pins = <0 RK_PA5 RK_FUNC_GPIO &pcfg_pull_down>;
+        };
+    };
+
+    uart2-rgb {
+        uart2_rgb_tx: uart2-rgb-tx {
+            /* TX only: GPIO2_B5/B6 are the stick clicks */
+            rockchip,pins = <2 RK_PB4 2 &pcfg_pull_up>;
+        };
+    };
+};
+
+&uart2 {
+    pinctrl-names = "default";
+    pinctrl-0 = <&uart2_rgb_tx>;
+    status = "okay";
+};
+
+&sdio {
+    #address-cells = <1>;
+    #size-cells = <0>;
+    bus-width = <4>;
+    disable-wp;
+    max-frequency = <50000000>;
+    keep-power-in-suspend;
+    mmc-pwrseq = <&sdio_pwrseq>;
+    no-mmc;
+    no-sd;
+    cap-sdio-irq;
+    non-removable;
+    supports-sdio;
+    supports-rk912;
+    status = "okay";
+
+    wifi@1 {
+        reg = <1>;
+        interrupt-names = "host-wake";
+        interrupt-parent = <&gpio0>;
+        interrupts = <RK_PA5 IRQ_TYPE_LEVEL_HIGH>;
+        pinctrl-names = "default";
+        pinctrl-0 = <&wifi_host_wake_l>;
+    };
+};

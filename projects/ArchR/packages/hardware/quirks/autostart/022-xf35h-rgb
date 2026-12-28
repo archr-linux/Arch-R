@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+
+# XiFan XF35H stick LEDs: add the "RGB Control" port and restore the mode.
+# Nothing elsewhere. Runs from common, after the roms storage is mounted.
+MODEL=$(tr -d '\0' </proc/device-tree/model 2>/dev/null)
+[ "${MODEL}" = "XiFan XF35H" ] || exit 0
+BIN="/usr/lib/autostart/quirks/devices/${MODEL}/bin"
+PORT="/storage/roms/ports/RGB Control.sh"
+
+mkdir -p /storage/roms/ports /storage/.config
+cat >"${PORT}" <<EOF
+#!/bin/sh
+exec python3 "${BIN}/rgb_app.py" > /storage/.config/rgb-app.log 2>&1
+EOF
+chmod +x "${PORT}"
+sh "${BIN}/rgb.sh" >/dev/null 2>&1 &
+exit 0

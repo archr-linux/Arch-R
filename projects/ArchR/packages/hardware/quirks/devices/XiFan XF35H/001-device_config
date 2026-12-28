@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+
+# Same audio, power LED and temperature setup as the R36S Clone.
+exec sh "/usr/lib/autostart/quirks/devices/R36S Clone/001-device_config"

@@ -102,7 +102,7 @@ case "${QUIRK_DEVICE}" in
     LOWRES="N"
     ANALOG_STICKS="0"
   ;;
-  "Game Console R36S"*|"R36S Clone")
+  "Game Console R36S"*|"R36S Clone"|"XiFan XF35H")
     param_device="oga"
     LOWRES="Y"
     ANALOG_STICKS="2"
