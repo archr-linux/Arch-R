@@ -154,6 +154,20 @@ if [ -f "${BOOT}/dtbs/rk3326-gameconsole-r36s.dtb" ]; then
   fi
 fi
 
+# Clone image layout (the eeclone DTB, no R36S one): boards that joined
+# the clone DTB list after an image was flashed get their DTB, only when
+# missing (the XiFan XF35H, PR #134). The active extlinux.conf is not
+# switched: the user picks the board's DTB there by hand.
+if [ -f "${BOOT}/dtbs/rk3326-gameconsole-eeclone.dtb" ] &&
+   [ ! -f "${BOOT}/dtbs/rk3326-gameconsole-r36s.dtb" ]; then
+  for board in rk3326-gameconsole-xf35h; do
+    if [ ! -f "${BOOT}/dtbs/${board}.dtb" ] &&
+       [ -f "${SRC}/device_trees/${board}.dtb" ]; then
+      sync_file "${SRC}/device_trees/${board}.dtb" "${BOOT}/dtbs/${board}.dtb"
+    fi
+  done
+fi
+
 # Original image layout with a panel overlay from the generator: the
 # overlay is made from the console's R36S device tree, but the stock
 # U-Boot of some boards (an R36S V22 2545, issue #133) now and then reads
