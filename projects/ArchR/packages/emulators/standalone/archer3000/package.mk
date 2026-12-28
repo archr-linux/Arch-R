@@ -7,7 +7,7 @@
 # by ArcherOS paths and per-launch frame skip / FPS controls.
 PKG_NAME="archer3000"
 PKG_VERSION="facf1f401c5fe1cf56c66463352c80ec1f2f7419" # PPSSPP v2.0.2
-PKG_REV="3"
+PKG_REV="4"
 PKG_SITE="https://github.com/hrydgard/ppsspp"
 PKG_URL="${PKG_SITE}.git"
 PKG_LICENSE="GPLv2"
@@ -86,6 +86,7 @@ makeinstall_target() {
   local dest="${INSTALL}/usr/config/archer-3000"
   install -Dm755 PPSSPPSDL "${INSTALL}/usr/bin/archer-3000"
   install -Dm755 "${PKG_DIR}/scripts/start_archer-3000.sh" "${INSTALL}/usr/bin/start_archer-3000.sh"
+  install -Dm755 "${PKG_DIR}/libexec/migrate-ff.py" "${INSTALL}/usr/libexec/archer-3000/migrate-ff.py"
   install -Dm644 "${PKG_BUILD}/LICENSE.TXT" "${INSTALL}/usr/share/licenses/archer-3000/LICENSE.TXT"
   install -d "${dest}/PSP/SYSTEM"
   install -m644 "${PKG_DIR}/sources/${DEVICE}/"*.ini "${dest}/PSP/SYSTEM/"

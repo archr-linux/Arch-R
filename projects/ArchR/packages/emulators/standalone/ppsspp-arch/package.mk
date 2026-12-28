@@ -4,7 +4,7 @@
 
 PKG_NAME="ppsspp-arch"
 PKG_REPLACES="ppsspp-sa"
-PKG_REV="19"
+PKG_REV="20"
 # Only RK3326 loads the driver cache patch in patches/$DEVICE.
 if [ "$DEVICE" != "RK3326" ]; then
   PKG_REV="17"
@@ -108,6 +108,7 @@ makeinstall_target() {
       ${LDFLAGS} -lz -lm -o "${INSTALL}/usr/bin/psp-disc-id" || return 1
   fi
   cp PPSSPPSDL ${INSTALL}/usr/bin/ppsspp
+  install -Dm755 "${PKG_DIR}/libexec/migrate-ff.py" "${INSTALL}/usr/libexec/ppsspp/migrate-ff.py"
   chmod 0755 ${INSTALL}/usr/bin/*
   ln -sf /storage/.config/ppsspp/assets ${INSTALL}/usr/bin/assets
   mkdir -p ${INSTALL}/usr/config/ppsspp/PSP/SYSTEM

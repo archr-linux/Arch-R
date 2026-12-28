@@ -1,0 +1,127 @@
+Arch R: prevent a fast-forward chord from saving on either release order
+
+diff --git a/Core/ControlMapper.cpp b/Core/ControlMapper.cpp
+--- a/Core/ControlMapper.cpp
++++ b/Core/ControlMapper.cpp
+@@ -279,6 +279,10 @@
+ 	{
+ 		std::lock_guard<std::mutex> guard(mutex_);
+ 
++		// The releases synthesized below must never commit a pending save.
++		for (auto &[trigger, save] : sharedSaveTriggers_) {
++			save.state = SharedSave::IDLE;
++		}
+ 		for (const auto &input : curInput_) {
+ 			if (input.first.IsAxis()) {
+ 				if (input.second.value != 0.0f) {
+@@ -398,6 +402,20 @@
+ void ControlMapper::UpdateComboSuppression() {
+ 	if (KeyMap::HasChanged(comboMappingsGeneration_)) {
+ 		KeyMap::GetAllComboMappingsNoLock(&comboMappings_);
++
++		// Only delay a standalone save trigger that is also part of a
++		// button + trigger fast-forward binding. Other saves stay immediate.
++		sharedSaveTriggers_.clear();
++		std::vector<MultiInputMapping> fast;
++		KeyMap::InputMappingsFromPspButtonNoLock(VIRTKEY_FASTFORWARD, &fast, false);
++		for (const auto &combo : fast) {
++			if (combo.mappings.size() != 2)
++				continue;
++			const auto &button = combo.mappings[0];
++			const auto &trigger = combo.mappings[1];
++			if (!button.IsAxis() && trigger.IsAxis() && KeyMap::GetAxisType((InputAxis)trigger.Axis(nullptr)) == KeyMap::AxisType::TRIGGER)
++				sharedSaveTriggers_[trigger].buttons.push_back(button);
++		}
+ 	}
+ 
+ 	comboSuppressionChanged_.clear();
+@@ -476,6 +494,42 @@
+ 		}
+ 	}
+ 	return false;
++}
++
++// Combo suppression ends as soon as the first button is released. A save
++// cannot be undone, so wait for the trigger to return to rest and remember
++// whether a modifier was held at any point, even if the trigger came first.
++bool ControlMapper::DeferSharedSave(const MultiInputMapping &binding, const InputMapping &changed) {
++	if (binding.mappings.size() != 1 || sharedSaveTriggers_.empty())
++		return false;
++	const auto &trigger = binding.mappings[0];
++	auto it = sharedSaveTriggers_.find(trigger);
++	if (it == sharedSaveTriggers_.end())
++		return false;
++
++	auto &save = it->second;
++	if (trigger == changed) {
++		const float value = curInput_[trigger].value;
++		if (value <= 0.0f || value < std::min(0.05f, g_Config.fAnalogTriggerThreshold)) {
++			const bool commit = save.state == SharedSave::PENDING;
++			save.state = SharedSave::IDLE;
++			if (commit && !IsVirtKeyOn(VIRTKEY_SAVE_STATE)) {
++				onVKey(VIRTKEY_SAVE_STATE, true);
++				onVKey(VIRTKEY_SAVE_STATE, false);
++			}
++		} else if (value >= g_Config.fAnalogTriggerThreshold && save.state == SharedSave::IDLE) {
++			save.state = SharedSave::PENDING;
++		}
++	}
++	if (save.state == SharedSave::PENDING) {
++		for (const auto &button : save.buttons) {
++			if (curInput_[button].value > 0.0f || IsSuppressedByCombo(binding)) {
++				save.state = SharedSave::CONSUMED;
++				break;
++			}
++		}
++	}
++	return true;
+ }
+ 
+ // Can only be called from Key or Axis.
+@@ -577,6 +631,10 @@
+ 				touchedByMapping = true;
+ 			}
+ 
++			if (vkId == VIRTKEY_SAVE_STATE && DeferSharedSave(multiMapping, changedMapping)) {
++				continue;
++			}
++
+ 			if (IsSuppressedByCombo(multiMapping)) {
+ 				continue;
+ 			}
+diff --git a/Core/ControlMapper.h b/Core/ControlMapper.h
+--- a/Core/ControlMapper.h
++++ b/Core/ControlMapper.h
+@@ -138,6 +138,13 @@
+ 	// Inputs whose suppression state changed in the current update, see UpdateComboSuppression.
+ 	std::vector<InputMapping> comboSuppressionChanged_;
+ 
++	struct SharedSave {
++		enum { IDLE, PENDING, CONSUMED } state = IDLE;
++		std::vector<InputMapping> buttons;
++	};
++	std::map<InputMapping, SharedSave> sharedSaveTriggers_;
++	bool DeferSharedSave(const KeyMap::MultiInputMapping &binding, const InputMapping &changed);
++
+ 	// Callbacks
+ 	std::vector<ControlListener *> listeners_;
+ };
+diff --git a/SDL/SDLJoystick.cpp b/SDL/SDLJoystick.cpp
+--- a/SDL/SDLJoystick.cpp
++++ b/SDL/SDLJoystick.cpp
+@@ -244,10 +244,11 @@
+ 		if (value > 1.0f) value = 1.0f;
+ 		if (value < -1.0f) value = -1.0f;
+ 		auto key = std::pair<InputDeviceID, InputAxis>(deviceId, axisId);
+-		auto iter = prevAxisValue_.find(key);
+-		if (iter == prevAxisValue_.end()) {
+-			prevAxisValue_[key] = value;
+-		} else if (iter->second != value) {
++		// A button-backed trigger can first report a full press. Its rest
++		// position is known, so don't discard it as a calibration sample.
++		const bool trigger = axisId == JOYSTICK_AXIS_LTRIGGER || axisId == JOYSTICK_AXIS_RTRIGGER;
++		auto iter = prevAxisValue_.try_emplace(key, trigger ? 0.0f : value).first;
++		if (iter->second != value) {
+ 			iter->second = value;
+ 			AxisInput axis;
+ 			axis.axisId = axisId;

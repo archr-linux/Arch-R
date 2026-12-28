@@ -14,6 +14,12 @@ for file in ppsspp.ini controls.ini; do
     cp "/usr/config/archer-3000/PSP/SYSTEM/$file" "$SYSTEM/$file" || exit 1
   fi
 done
+# Select+R2 held is fast-forward; an older controls.ini gets it once (see
+# start_ppsspp.sh; migrate-ff.py keeps the user's own mapping).
+if [ ! -e "$SYSTEM/.archr-ff-v1" ] &&
+   grep -Fxq 'Fast-forward = 1-61,10-196:10-4010' /usr/config/archer-3000/PSP/SYSTEM/controls.ini 2>/dev/null; then
+  python3 /usr/libexec/archer-3000/migrate-ff.py "$SYSTEM/controls.ini" || echo 'fast-forward migration failed' >&2
+fi
 
 GAME=${1##*/}
 PLATFORM=${2##*/}

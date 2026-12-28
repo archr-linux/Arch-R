@@ -383,6 +383,17 @@ if [ -f "${CONTROLS_INI}" ] && ! grep -q '^Exit App = ' "${CONTROLS_INI}"; then
   fi
 fi
 
+#Select+R2 held is fast-forward (the package's controls.ini). A controls.ini
+#already in /storage gets it once: migrate-ff.py changes only the stock Tab
+#value or adds the line to the known R36S/OGS/RGB20S profiles, and keeps the
+#user's own mapping; .archr-ff-v1 marks the folder as done.
+ff_model="${SOURCE_DIR}/PSP/SYSTEM/controls.ini"
+ff_dir="${CONF_DIR}/PSP/SYSTEM"
+if [ -f "${ff_dir}/controls.ini" ] && [ ! -e "${ff_dir}/.archr-ff-v1" ] &&
+   grep -Fxq 'Fast-forward = 1-61,10-196:10-4010' "${ff_model}" 2>/dev/null; then
+  python3 /usr/libexec/ppsspp/migrate-ff.py "${ff_dir}/controls.ini" || echo 'fast-forward migration failed' >&2
+fi
+
 #Retroachievements
 /usr/bin/cheevos_ppsspp.sh
 
