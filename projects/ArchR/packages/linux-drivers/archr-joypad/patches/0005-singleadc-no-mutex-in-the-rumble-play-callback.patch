@@ -1,0 +1,49 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] singleadc: no mutex in the rumble play callback
+
+rumble_play_effect() runs under the input core's event_lock with
+interrupts off: input_inject_event() takes it around evdev_write(), and
+ff-memless's timer takes it too. It took joypad->lock, a mutex, so when
+the play work held it the caller slept in atomic context. Field reports
+from Soy Sauce boards: "BUG: scheduling while atomic" in soh.elf and
+opengt4, "Voluntary context switch within RCU read-side critical
+section", and a hard LOCKUP on the other CPU spinning for event_lock.
+
+Read rumble_enabled and the boosts without the lock and store the level
+with WRITE_ONCE. The play work still takes the mutex, checks
+rumble_enabled again and applies the PWM state, so a disable that
+races with a play still stops the motor.
+
+---
+--- a/archr-singleadc-joypad.c
++++ b/archr-singleadc-joypad.c
+@@ -833,20 +833,20 @@
+ 	if (effect->type != FF_RUMBLE)
+ 		 return 0;
+ 
+-	mutex_lock(&joypad->lock);
+-	if (!joypad->rumble_enabled) {
+-		mutex_unlock(&joypad->lock);
++	/*
++	 * ff-memless calls this with dev->event_lock held and interrupts off,
++	 * from evdev_write() and from its timer: no mutex here. The work
++	 * applies the level under joypad->lock and checks rumble_enabled again.
++	 */
++	if (!READ_ONCE(joypad->rumble_enabled))
+ 		return 0; // Ignore rumble effects if disabled
+-	}
+ 
+ 	if (effect->u.rumble.strong_magnitude)
+-		boosted_level = effect->u.rumble.strong_magnitude + joypad->boost_strong;
++		boosted_level = effect->u.rumble.strong_magnitude + READ_ONCE(joypad->boost_strong);
+ 	else
+-		boosted_level = effect->u.rumble.weak_magnitude + joypad->boost_weak;
++		boosted_level = effect->u.rumble.weak_magnitude + READ_ONCE(joypad->boost_weak);
+ 
+-	joypad->level = (u16)CLAMP(boosted_level, 0, 0xffff);
+-
+-	mutex_unlock(&joypad->lock);
++	WRITE_ONCE(joypad->level, (u16)CLAMP(boosted_level, 0, 0xffff));
+ 
+ 	schedule_work(&joypad->play_work);
+ 	return 0;
