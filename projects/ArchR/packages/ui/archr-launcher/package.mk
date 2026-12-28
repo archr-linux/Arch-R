@@ -12,7 +12,7 @@ PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"
 PKG_DEPENDS_TARGET="toolchain SDL2 SDL2_image SDL2_ttf SDL2_mixer cargo:host rust:host archr-gamma"
 # Settings › Sound and display › Picture; the session unit wants it.
 PKG_PACMAN_DEPENDS="archr-gamma"
-PKG_LONGDESC="ArchR's game launcher, its UI session (SDL2, under sway) and the volume/brightness OSD"
+PKG_LONGDESC="ArchR's game launcher (and its text-only Clássico), their UI session under sway and the volume/brightness OSD"
 # Devices updated with pacman get the launcher in place of the old UI.
 PKG_REPLACES="emulationstation es-theme-art-book-next"
 PKG_TOOLCHAIN="manual"
@@ -58,8 +58,12 @@ make_target() {
   else
     die "SCREENSCRAPER_DEV_LOGIN is not set: the ScreenScraper sign-in would not work. Export it (see ~/.archr/credentials.env), or set ARCHR_NO_SCRAPER_LOGIN=1 for a development build"
   fi
+  # The Clássico (archr-launcher-mini, System › Launcher type) comes with
+  # the sources that have it (0.21.4 on): a pin from before still builds.
+  local mini=
+  [ -d "${PKG_BUILD}/crates/archr-mini" ] && mini="--package archr-mini"
   cargo build --locked --release --target "${TARGET_NAME}" \
-    --manifest-path "${PKG_BUILD}/Cargo.toml" --package archr-launcher --package archr-osd
+    --manifest-path "${PKG_BUILD}/Cargo.toml" --package archr-launcher --package archr-osd ${mini}
 }
 
 makeinstall_target() {
@@ -69,6 +73,12 @@ makeinstall_target() {
   # Started by the sway kiosk config; input_sense sends it the levels.
   install -Dm755 "${PKG_BUILD}/.${TARGET_NAME}/target/${TARGET_NAME}/release/archr-osd" \
     "${INSTALL}/usr/bin/archr-osd"
+  # archr-launcher-session opens it when launcher.ui=minimal and it is
+  # here; without it the session opens the full launcher.
+  if [ -d "${PKG_BUILD}/crates/archr-mini" ]; then
+    install -Dm755 "${PKG_BUILD}/.${TARGET_NAME}/target/${TARGET_NAME}/release/archr-launcher-mini" \
+      "${INSTALL}/usr/bin/archr-launcher-mini"
+  fi
   install -Dm755 "${PKG_BUILD}/session/archr-launcher-session" \
     "${INSTALL}/usr/bin/archr-launcher-session"
   install -Dm644 "${PKG_BUILD}/session/archr-launcher-session.service" \

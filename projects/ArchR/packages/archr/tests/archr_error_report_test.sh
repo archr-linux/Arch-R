@@ -167,6 +167,9 @@ check "kernel oops reported once" "$(count "${Q}")" "4"
 printf "thread 'main' panicked at src/main.rs:10:5\n" >"${TMP}/journal"
 report launcher 101
 check "launcher crash" "$(count "${Q}")" "5"
+L=$(grep -l '^event: launcher' "${Q}"/*.txt | head -n 1)
+check "the full launcher, by name" "$(sed -n 's/^what: //p' "${L}")" "archr-launcher"
+check "launcher type, in the event and the state" "$(grep -c '^launcher: full$' "${L}")" "2"
 report module ../x 1
 check "a bad module id is refused" "$(count "${Q}")" "5"
 
@@ -860,5 +863,19 @@ check "pstore: cut record keeps its first line" "$(grep -c 'NULL pointer line 0$
 check "pstore: cut record says where it stops" "$(grep -c 'record cut short here' <<<"${got}")" "1"
 check "pstore: noise left out with a note" "$(pstore_text "${PS}/noise.enc.z" | grep -c 'does not decompress')" "1"
 rm -rf "${PS:?}"
+
+# --- the Clássico's crash: the session names it, and it signs apart ---
+# After 3 failures in a row the session has written launcher.ui=full
+# already: the report goes by what the session says, the state by the key.
+find "${R}/storage/.cache/error-reports" -mindepth 1 -delete
+printf "thread 'main' panicked at src/main.rs:10:5\n" >"${TMP}/journal"
+report launcher 101
+printf 'launcher.ui=full\n' >>"${CFG}"
+ARCHR_LAUNCHER_UI=minimal report launcher 101
+check "the Clássico's crash is a report of its own" "$(count "${Q}")" "2"
+L=$(grep -l '^what: archr-launcher-mini$' "${Q}"/*.txt | head -n 1)
+check "the Clássico, by name" "$(sed -n 's/^launcher: //p' "${L:-/dev/null}" | head -n 1)" "minimal"
+check "the state says what launcher.ui says" "$(sed -n 's/^launcher: //p' "${L:-/dev/null}" | tail -n 1)" "full"
+sed -i '/^launcher\.ui=/d' "${CFG}"
 
 exit ${FAILED}

@@ -22,7 +22,8 @@
 #   archr-error-report boot            at boot: the kernel report, and a report
 #                                      when the last boot never shut down
 #   archr-error-report shutdown        at a clean shutdown: the boot's mark goes
-#   archr-error-report launcher RC     the launcher exited with RC (its session)
+#   archr-error-report launcher RC     the launcher exited with RC (its session;
+#                                      ARCHR_LAUNCHER_UI=full|minimal says which)
 #   archr-error-report module ID RC    a launcher module exited with RC
 #   archr-error-report send            the queue goes out (archr-error-report.path:
 #                                      a new report or a network change)
@@ -964,8 +965,17 @@ display_comes() {
 }
 
 launcher() {
-  local rc=$1 NODISPLAY=
+  local rc=$1 NODISPLAY= ui what=archr-launcher event=launcher
   external "${rc}" && return 0
+  # Which one failed: the session passes it, since after 3 failures in a
+  # row it has already written the other one to launcher.ui. Without it
+  # (an older session), launcher.ui. The Clássico's reports sign apart.
+  ui=${ARCHR_LAUNCHER_UI:-$(setting launcher.ui)}
+  if [ "${ui}" = minimal ]; then
+    what=archr-launcher-mini event=launcher-mini
+  else
+    ui=full
+  fi
   # The launcher's black box (0.13.1): while its memory is high, a line
   # every 10 s with what it holds. Those lines get a section of their own,
   # first, so the size cap never cuts them, and stay out of
@@ -988,7 +998,8 @@ launcher() {
   build() {
     local f
     echo "event: launcher"
-    echo "what: archr-launcher"
+    echo "what: ${what}"
+    echo "launcher: ${ui}"
     echo "exit: $(describe "${rc}")"
     echo "signature: ${SIGNATURE}"
     if [ -n "${BLACKBOX}" ]; then
@@ -1008,7 +1019,7 @@ launcher() {
     section "session log"
     tail -n 40 "${ROOT}/var/log/archr-launcher-session.log" 2>/dev/null
   }
-  SIGNATURE=$( { grep -a 'panicked at' <<<"${JOURNAL}"; errors <<<"${JOURNAL}"; } | head -n 3 | sign launcher "${rc}")
+  SIGNATURE=$( { grep -a 'panicked at' <<<"${JOURNAL}"; errors <<<"${JOURNAL}"; } | head -n 3 | sign "${event}" "${rc}")
   queue "${SIGNATURE}" build
 }
 

@@ -166,6 +166,7 @@ check "size printed" "$(sed -n 's/^SIZE=//p' <<<"${OUT}")" "$(stat -c %s "${R}${
 mkdir "${TMP}/x" && (cd "${TMP}/x" && unzip -q "${R}${ZIP}")
 X=$(echo "${TMP}"/x/*)
 check "console id in resumo.txt" "$(grep '^console:' "${X}/resumo.txt")" "console: e119e1afb0fc"
+check "launcher type in resumo.txt" "$(grep '^launcher:' "${X}/resumo.txt")" "launcher: full"
 check "no secret leaks" "$(grep -rao 'SECRET[^ "]*' "${X}" | sed "s#${X}/##")" ""
 check "iwd file never copied" "$(grep -rl 'Passphrase=SECRET' "${X}")" ""
 check "compressed pstore left out" "$(find "${X}" -name '*.enc.z' | wc -l)" "0"

@@ -222,6 +222,9 @@ state() {
     echo "archr: ${VERSION:-unknown} (${BUILD_ID:0:10}, ${OS_BUILD:-?})"
   )
   echo "kernel: $(uname -r 2>/dev/null)"
+  # System › Launcher type: full (the key missing) or minimal (the Clássico).
+  f=$(sed -n 's/^launcher\.ui=//p' "${ROOT}/storage/.config/system/configs/system.cfg" 2>/dev/null | tail -n 1)
+  echo "launcher: ${f:-full}"
   command -v gpudriver >/dev/null 2>&1 && echo "gpu: $(timeout 5 gpudriver 2>/dev/null | head -n 1)"
   f="${ROOT}/sys/devices/system/cpu/cpufreq/policy0"
   echo "cpu: $(cat "${f}/scaling_governor" 2>/dev/null), $(($(cat "${f}/scaling_cur_freq" 2>/dev/null || echo 0) / 1000)) MHz now, $(($(cat "${f}/scaling_max_freq" 2>/dev/null || echo 0) / 1000)) MHz max"

@@ -7,7 +7,8 @@
 # and the session starts it again (at the new output) when the game ends.
 # pidof, not "pgrep -x": the launcher runs as /usr/bin/archr-launcher and
 # BusyBox pgrep -x compares the whole argv[0], so it never matched.
-if ! pidof archr-launcher > /dev/null; then
+# The Clássico (archr-launcher-mini) counts the same.
+if ! pidof archr-launcher archr-launcher-mini > /dev/null; then
   exit 0
 fi
 
@@ -33,7 +34,7 @@ case "${HDMI_STATE}" in
       wlr-randr --output "${DSI_OUTPUT}" --off
     fi
     # The session restarts the launcher on the new output.
-    killall archr-launcher
+    killall archr-launcher archr-launcher-mini 2>/dev/null
     ;;
   disconnected)
 
@@ -47,7 +48,7 @@ case "${HDMI_STATE}" in
     if [ -n "${DSI_OUTPUT}" ]; then
       wlr-randr --output "${DSI_OUTPUT}" --preferred --on
     fi
-    killall archr-launcher
+    killall archr-launcher archr-launcher-mini 2>/dev/null
     ;;
 esac
 
