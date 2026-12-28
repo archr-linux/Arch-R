@@ -1,0 +1,63 @@
+Arch R: keep /run/archr/fastforward while the game runs faster than normal
+
+Same file and meaning as RetroArch's 0016-archr-fastforward-mark.patch:
+archr-perf-probe leaves the seconds it exists out of a game's measure, so
+the ajuste-cpu module does not learn a clock from sped-up play.
+
+Fast-forward (hotkey + R2 here, a toggle with fftoggle 1) runs at "ffspeed"
+times; slow-forward does not count. RefreshThrottleFPS() follows the speed
+and CloseGame() removes the file once the game thread has stopped. Only a
+change touches it, errors are ignored.
+
+diff --git a/src/drivers/main.cpp b/src/drivers/main.cpp
+index bdaf261..91b552f 100644
+--- a/src/drivers/main.cpp
++++ b/src/drivers/main.cpp
+@@ -1185,6 +1185,30 @@ static int LoadGame(const char *force_module, const char *path)
+ }
+ 
+ /* Closes a game and frees memory. */
++// Arch R: /run/archr/fastforward exists while the game runs faster than
++// normal (fast-forward, "ffspeed" times), so the system's per-game measure
++// (archr-perf-probe) leaves those seconds out. RefreshThrottleFPS() follows
++// the speed and CloseGame() removes it; only a change touches the file, and
++// a failure to write it is ignored.
++static void ArchrFastForwardMark(bool on)
++{
++ static bool marked = false;
++ if(on == marked)
++  return;
++ marked = on;
++#if defined(__linux__) && !defined(__ANDROID__)
++ if(on)
++ {
++  mkdir("/run/archr", 0755);
++  const int fd = open("/run/archr/fastforward", O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
++  if(fd >= 0)
++   close(fd);
++ }
++ else
++  unlink("/run/archr/fastforward");
++#endif
++}
++
+ static void CloseGame(void)
+ {
+ 	if(!CurGame)
+@@ -1199,6 +1223,8 @@ static void CloseGame(void)
+ 	 MThreading::Thread_Wait(GameThread, NULL);
+ 	 GameThread = NULL;
+ 	}
++	// Arch R: after the game thread, the last to change the speed.
++	ArchrFastForwardMark(false);
+ 	//
+ 	//
+ 	//
+@@ -1748,6 +1774,7 @@ void PumpWrap(void)
+ void RefreshThrottleFPS(double multiplier)
+ {
+         CurGameSpeed = multiplier;
++        ArchrFastForwardMark(multiplier > 1);
+ }
+ 
+ void PrintCompilerVersion(void)

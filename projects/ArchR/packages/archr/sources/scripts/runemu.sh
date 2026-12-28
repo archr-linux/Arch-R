@@ -1532,9 +1532,12 @@ if [ "$(get_setting game.memory_guard)" != 0 ]; then
   MEMORY_GUARD=$!
 fi
 
-# RetroArch keeps this file while fast-forward is on (patch 0016) and
+# RetroArch (patch 0016) and the standalones with a fast-forward (PPSSPP,
+# Flycast, mupen64plus, melonDS, DSperate, mednafen: their
+# archr-fastforward-mark patch) keep this file while fast-forward is on, and
 # archr-perf-probe leaves those seconds out. None is left from another run:
-# one that crashed while fast-forwarding would spoil this run's measure.
+# one killed or crashed while fast-forwarding would spoil this run's measure
+# (the exit hotkey may kill a standalone with -9).
 FASTFORWARD_MARK=/run/archr/fastforward
 rm -f "${FASTFORWARD_MARK}"
 
