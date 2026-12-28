@@ -399,7 +399,7 @@ function quit() {
         resume_background_services
         restore_ksm
         set_kill set "archr-launcher"
-        rm -f "${CURRENT_GAME}"
+        rm -f "${CURRENT_GAME}" "${GAME_MARK:-/storage/.cache/error-reports/game-running}"
         # The launcher comes back at the screen's full size.
         archr-output-scale restore
         clear_screen
@@ -1110,6 +1110,12 @@ bluetooth disable
 # what archr-game-save-exit needs to save it: system, emulator and core.
 mkdir -p "${CURRENT_GAME%/*}" &&
   printf '%s\n%s\n%s\n%s\n%s\n' "${ROMNAME}" "$$" "${PLATFORM}" "${EMULATOR}" "${CORE}" >"${CURRENT_GAME}"
+# The same on the card, until the game ends: a boot that ends abruptly with
+# it still there was in that game, and the kernel report of the next boot
+# says which (archr-error-report reads and clears it at boot).
+GAME_MARK="/storage/.cache/error-reports/game-running"
+mkdir -p "${GAME_MARK%/*}" &&
+  printf '%s\n%s\n%s\n%s\n%s\n' "${ROMNAME}" "${PLATFORM}" "${EMULATOR}" "${CORE}" "$(date '+%Y-%m-%d %H:%M:%S %z')" >"${GAME_MARK}"
 # The exit shortcut's mark (input_sense) from an earlier run never counts.
 EXIT_SHORTCUT="/run/archr/exit-shortcut"
 rm -f "${EXIT_SHORTCUT}"
