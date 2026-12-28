@@ -1,0 +1,107 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
+
+# Settings › Power › Reset battery gauge: the RK817's fuel gauge starts over
+# as if a new battery had been fitted (issue #132, after the procedure of
+# ROCKNIX's rk817-fuelgauge reset).
+#
+# The PMIC keeps the gauge between boots: GG_STS (0x57) bit 4 (BAT_CON)
+# marks a battery the gauge has never seen, DATA0..2 (0x9d-0x9f) the charge
+# left in mAh and DATA3..5 (0xa0-0xa2) the full charge capacity. After a
+# crash or a wrong reading those can stay wrong for days. With BAT_CON set
+# and DATA cleared, the next boot takes the charge from the battery's
+# voltage at power-on and the design capacity as the full capacity, then
+# learns from there, the path of a battery's first boot.
+#
+# The driver writes GG_STS through a regmap cache and can put BAT_CON back
+# to 0, and it saves DATA while it runs: so the charger driver is unbound
+# first, the registers written behind it, and the console powered off. The
+# charger must be unplugged: the voltage read at the next power-on must be
+# the battery's at rest, not under charge.
+#
+#   archr-battery-reset --available   exit 0 when the console has an RK817
+#   archr-battery-reset --charging    exit 0 when a charger is plugged in
+#   archr-battery-reset --run         reset and power off (exit 2: charger)
+
+: "${I2C:=/sys/bus/i2c/devices}"
+: "${PS:=/sys/class/power_supply}"
+: "${DRIVER:=/sys/bus/platform/drivers/rk817-charger}"
+: "${LEARN:=/storage/.config/archr/battery-learn}"
+: "${CACHE:=/storage/.cache}"
+LOG=${CACHE}/archr-battery-reset.log
+
+log() {
+  mkdir -p "${CACHE}"
+  echo "$(date '+%F %T') $*" >>"${LOG}"
+}
+
+bus() {
+  for d in "${I2C}"/*-0020; do
+    [ "$(cat "${d}/name" 2>/dev/null)" = rk817 ] || continue
+    b=${d##*/}
+    echo "${b%%-*}"
+    return 0
+  done
+  return 1
+}
+
+charging() {
+  for s in "${PS}"/*; do
+    [ "$(cat "${s}/type" 2>/dev/null)" = Battery ] || continue
+    case "$(cat "${s}/status" 2>/dev/null)" in
+      Charging | Full) return 0 ;;
+    esac
+  done
+  for s in "${PS}"/*; do
+    case "$(cat "${s}/type" 2>/dev/null)" in
+      Mains | USB | USB_PD | USB_DCP | USB_CDP)
+        [ "$(cat "${s}/online" 2>/dev/null)" = 1 ] && return 0 ;;
+    esac
+  done
+  return 1
+}
+
+case "$1" in
+  --available)
+    bus >/dev/null
+    exit
+    ;;
+  --charging)
+    charging
+    exit
+    ;;
+  --run) ;;
+  *)
+    echo "usage: ${0##*/} --available | --charging | --run" >&2
+    exit 64
+    ;;
+esac
+
+BUS=$(bus) || { log "no RK817"; exit 1; }
+if charging; then
+  log "charger plugged in: nothing done"
+  exit 2
+fi
+
+sts=$(i2cget -f -y "${BUS}" 0x20 0x57) || { log "GG_STS unreadable"; exit 1; }
+regs="0x57=${sts}"
+for r in 0x9d 0x9e 0x9f 0xa0 0xa1 0xa2; do
+  regs="${regs} ${r}=$(i2cget -f -y "${BUS}" 0x20 "${r}" 2>/dev/null)"
+done
+log "before: ${regs}"
+
+# The gauge's driver stops saving and caching before the writes.
+for dev in "${DRIVER}"/*; do
+  [ -L "${dev}" ] || continue
+  echo "${dev##*/}" >"${DRIVER}/unbind" 2>/dev/null
+done
+
+i2cset -f -y "${BUS}" 0x20 0x57 $((sts | 0x10)) || { log "GG_STS write failed"; exit 1; }
+for r in 0x9d 0x9e 0x9f 0xa0 0xa1 0xa2; do
+  i2cset -f -y "${BUS}" 0x20 "${r}" 0x00 || { log "${r} write failed"; exit 1; }
+done
+rm -f "${LEARN}"
+log "reset: BAT_CON set, DATA0-5 cleared, learned capacity removed; powering off"
+sync
+systemctl --no-block poweroff
