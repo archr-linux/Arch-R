@@ -3,7 +3,7 @@
  * Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
  *
  * XiFan XF35H (RK3326, 640x480). The board is a variant of the EE clone:
- * same base, with its own panel, L3/R3 wiring, WiFi, rumble and an RGB
+ * same base, with its own panel, WiFi, rumble and an RGB
  * MCU on UART2 behind the analog sticks.
  *
  * It reads the same board ADC as the other clones, so it is not detected
@@ -16,6 +16,13 @@
 / {
     model = "XiFan XF35H";
     compatible = "xifan,xf35h", "gameconsole,eeclone", "rockchip,rk3326";
+
+    /* the motor switch is a plain GPIO, not a PWM pin */
+    pwm_rumble: pwm-rumble {
+        compatible = "pwm-gpio";
+        gpios = <&gpio3 RK_PA6 GPIO_ACTIVE_HIGH>;
+        #pwm-cells = <3>;
+    };
 
     sdio_pwrseq: sdio-pwrseq {
         compatible = "mmc-pwrseq-simple";
@@ -108,15 +115,11 @@
     abs_rx-n-tuning = <200>;
     abs_ry-p-tuning = <200>;
     abs_ry-n-tuning = <200>;
-    rumble-gpio = <&gpio3 RK_PA6 GPIO_ACTIVE_HIGH>;
-
-    /* stick clicks are swapped compared with the EE clone */
-    sw11 {
-        gpios = <&gpio2 RK_PB6 GPIO_ACTIVE_LOW>;
-    };
-    sw12 {
-        gpios = <&gpio2 RK_PB5 GPIO_ACTIVE_LOW>;
-    };
+    /* archr-joypad drives rumble through a PWM: see pwm_rumble */
+    pwms = <&pwm_rumble 0 20000000 0>;
+    pwm-names = "enable";
+    rumble-boost-weak = <0>;
+    rumble-boost-strong = <0>;
 };
 
 &spk_amp {
