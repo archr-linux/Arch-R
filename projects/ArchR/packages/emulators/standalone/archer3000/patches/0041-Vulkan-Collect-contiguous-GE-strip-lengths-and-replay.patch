@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 14:37:35 -0300
+Subject: [PATCH 41/63] Vulkan: Collect contiguous GE strip lengths and replay
+ on cache misses
+
+
+diff --git a/GPU/Common/DrawEngineCommon.cpp b/GPU/Common/DrawEngineCommon.cpp
+index c977167f28..4f5f9fb927 100644
+--- a/GPU/Common/DrawEngineCommon.cpp
++++ b/GPU/Common/DrawEngineCommon.cpp
+@@ -1402,6 +1402,26 @@ int DrawEngineCommon::ExtendNonIndexedTriangles(const uint32_t *cmd, const uint3
+ 	}
+ 	int seenPrims = 0;
+ 	int numDrawInds = numDrawInds_;
++	if (collectStripRuns_ && clockwise && !anyCCWOrIndexed_) {
++		const int available = std::min<int>((int)(stall - cmd), MAX_DEFERRED_DRAW_INDS - numDrawInds);
++		const auto run = IndexGenerator::CollectStrips(cmd, available, maxOffset - offset, stripLengths_ + numDrawInds);
++		if (run.draws) {
++			// All strips here share the same decode base. Preserve the original
++			// draw count so flush boundaries and the strip cache key stay intact.
++			DeferredInds &first = drawInds_[numDrawInds];
++			first.stripRun = (u16)run.draws;
++			first.prim = GE_PRIM_TRIANGLE_STRIP;
++			first.indexType = 0;
++			first.clockwise = true;
++			first.vertDecodeIndex = prevDrawVerts;
++			first.offset = offset;
++			first.vertexCount = run.vertices;
++			seenPrims |= 1 << GE_PRIM_TRIANGLE_STRIP;
++			offset += run.vertices;
++			numDrawInds += run.draws;
++			cmd += run.draws;
++		}
++	}
+ 	while (cmd != stall) {
+ 		uint32_t data = *cmd;
+ 		if ((data & 0xFFF80000) != 0x04000000) {
+@@ -1414,6 +1434,7 @@ int DrawEngineCommon::ExtendNonIndexedTriangles(const uint32_t *cmd, const uint3
+ 		if (numDrawInds >= MAX_DEFERRED_DRAW_INDS || offset + vertexCount > maxOffset)
+ 			break;
+ 		DeferredInds &di = drawInds_[numDrawInds++];
++		di.stripRun = 0;
+ 		di.indexType = 0;
+ 		di.prim = newPrim;
+ 		seenPrims |= (1 << newPrim);
+@@ -1552,6 +1573,7 @@ bool DrawEngineCommon::SubmitPrim(const void *verts, const void *inds, GEPrimiti
+ 	_dbg_assert_(numDrawInds_ <= MAX_DEFERRED_DRAW_INDS);
+ 
+ 	di.inds = inds;
++	di.stripRun = 0;
+ 	int indexType = (vertTypeID & GE_VTYPE_IDX_MASK) >> GE_VTYPE_IDX_SHIFT;
+ 	if (indexType) {
+ 		anyCCWOrIndexed_ = true;
+@@ -1653,6 +1675,11 @@ int DrawEngineCommon::DecodeInds() {
+ 
+ 		const int indexOffset = drawVertexOffsets_[di.vertDecodeIndex] + di.offset;
+ 		const bool clockwise = di.clockwise;
++		if (di.stripRun) {
++			indexGen.AddStrips(stripLengths_ + i, di.stripRun, indexOffset, clockwise);
++			i += di.stripRun - 1;
++			continue;
++		}
+ 		// We've already collapsed subsequent draws with the same vertex pointer, so no tricky logic here anymore.
+ 		// 2. Loop through the drawcalls, translating indices as we go.
+ 		switch (di.indexType) {
+diff --git a/GPU/Common/DrawEngineCommon.h b/GPU/Common/DrawEngineCommon.h
+index 955a090d99..0e641ed723 100644
+--- a/GPU/Common/DrawEngineCommon.h
++++ b/GPU/Common/DrawEngineCommon.h
+@@ -401,6 +401,7 @@ class DrawEngineCommon {
+ 		GEPrimitiveType prim;
+ 		bool clockwise;
+ 		u16 offset;
++		u16 stripRun;  // Zero for a single draw. Otherwise only the first record is populated.
+ 	};
+ 
+ 	enum { MAX_DEFERRED_DRAW_VERTS = 128 };  // If you change this to more than 256, change type of DeferredInds::vertDecodeIndex.
+@@ -411,6 +412,9 @@ class DrawEngineCommon {
+ 	bool BatchTrianglesReversed() const { return numDrawInds_ > 0 && !drawInds_[0].clockwise; }
+ 
+ 	DeferredInds drawInds_[MAX_DEFERRED_DRAW_INDS];
++	// A run occupies its original draw slots. Each slot still has one length.
++	u16 stripLengths_[MAX_DEFERRED_DRAW_INDS];
++	bool collectStripRuns_ = false;
+ 
+ 	const VertexDecoder *dec_ = nullptr;
+ 	u32 lastVType_ = -1;  // corresponds to dec_.  Could really just pick it out of dec_...
+diff --git a/GPU/Common/IndexGenerator.cpp b/GPU/Common/IndexGenerator.cpp
+index 099b2e9260..08c5baaf1c 100644
+--- a/GPU/Common/IndexGenerator.cpp
++++ b/GPU/Common/IndexGenerator.cpp
+@@ -34,6 +34,51 @@ const u8 IndexGenerator::indexedPrimitiveType[7] = {
+ 	GE_PRIM_RECTANGLES,
+ };
+ 
++// Only the low 16 bits vary across consecutive unindexed triangle strips.
++// The caller bounds available by both the list stall and the draw array.
++IndexGenerator::StripRun IndexGenerator::CollectStrips(const u32 *cmd, int available, int room, u16 *lengths) {
++	constexpr u32 strip = (GE_CMD_PRIM << 24) | (GE_PRIM_TRIANGLE_STRIP << 16);
++	if (available < 4 || (cmd[0] & 0xFFFF0000) != strip)
++		return {};
++
++	int draws = 0;
++	int vertices = 0;
++#if PPSSPP_ARCH(ARM64_NEON)
++	while (draws + 4 <= available) {
++		const uint32x4_t ops = vld1q_u32(cmd + draws);
++		const uint16x4_t counts = vmovn_u32(ops);
++		const int total = vaddlv_u16(counts);
++		if (vmaxvq_u32(veorq_u32(ops, vdupq_n_u32(strip))) > 0xFFFF || vertices + total > room)
++			break;
++		vst1_u16(lengths + draws, counts);
++		vertices += total;
++		draws += 4;
++	}
++	// If the first four do not fit, leave them all to the ordinary path.
++	if (!draws)
++		return {};
++#endif
++	while (draws < available && (cmd[draws] & 0xFFFF0000) == strip) {
++		const int count = cmd[draws] & 0xFFFF;
++		if (vertices + count > room)
++			break;
++		lengths[draws++] = (u16)count;
++		vertices += count;
++	}
++	if (draws < 4)
++		return {};
++	return {draws, vertices};
++}
++
++// Cache misses, CPU clipping and depth rasterization still need the original
++// winding and a fresh strip start at every command, including degenerate strips.
++void IndexGenerator::AddStrips(const u16 *lengths, int draws, int indexOffset, bool clockwise) {
++	for (int i = 0; i < draws; ++i) {
++		AddStrip(lengths[i], indexOffset, clockwise);
++		indexOffset += lengths[i];
++	}
++}
++
+ void IndexGenerator::AddPrim(int prim, int vertexCount, int indexOffset, bool clockwise) {
+ 	switch (prim) {
+ 	case GE_PRIM_POINTS: AddPoints(vertexCount, indexOffset); break;
+diff --git a/GPU/Common/IndexGenerator.h b/GPU/Common/IndexGenerator.h
+index 44c146338b..66575e8f9f 100644
+--- a/GPU/Common/IndexGenerator.h
++++ b/GPU/Common/IndexGenerator.h
+@@ -48,6 +48,12 @@ class IndexGenerator {
+ 		}
+ 	}
+ 
++	struct StripRun {
++		int draws;
++		int vertices;
++	};
++	static StripRun CollectStrips(const u32 *cmd, int available, int room, u16 *lengths);
++	void AddStrips(const u16 *lengths, int draws, int indexOffset, bool clockwise);
+ 	void AddPrim(int prim, int vertexCount, int indexOffset, bool clockwise);
+ 	void TranslatePrim(int prim, int numInds, const u8 *inds, int indexOffset, bool clockwise);
+ 	void TranslatePrim(int prim, int numInds, const u16_le *inds, int indexOffset, bool clockwise);
+diff --git a/GPU/Vulkan/DrawEngineVulkan.cpp b/GPU/Vulkan/DrawEngineVulkan.cpp
+index 44fb916550..c327b30c54 100644
+--- a/GPU/Vulkan/DrawEngineVulkan.cpp
++++ b/GPU/Vulkan/DrawEngineVulkan.cpp
+@@ -79,6 +79,8 @@ void DrawEngineVulkan::InitDeviceObjects() {
+ 	pushVertex_ = new VulkanPushPool(vulkan, "pushVertex", 4 * 1024 * 1024, 256, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+ 	const char *stripOption = std::getenv("PPSSPP_VULKAN_STRIP_CACHE");
+ 	stripCacheEnabled_ = stripOption && !strcmp(stripOption, "1");
++	const char *runs = std::getenv("PPSSPP_VULKAN_STRIP_RUNS");
++	collectStripRuns_ = stripCacheEnabled_ && runs && !strcmp(runs, "1");
+ 	pushIndex_ = new VulkanPushPool(vulkan, "pushIndex", 512 * 1024, 64, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+ 
+ 	VkSamplerCreateInfo samp{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+@@ -261,14 +263,18 @@ bool DrawEngineVulkan::CreateStripBuffer(VulkanContext *vulkan) {
+ // Decode vertices normally. Only the index sequence is independent of the
+ // vertex data, and only if the strips start at consecutive vertex offsets.
+ const StripIndexCache::Entry *DrawEngineVulkan::PrepareStripIndices(VulkanContext *vulkan) {
+-	u16 lengths[MAX_DEFERRED_DRAW_INDS];
++	u16 *lengths = stripLengths_;
+ 	u32 end = 0;
+ 	for (int i = 0; i < numDrawInds_; ++i) {
+ 		const DeferredInds &di = drawInds_[i];
+ 		if (di.offset + drawVertexOffsets_[di.vertDecodeIndex] != end || di.vertexCount > 65535) {
+ 			return nullptr;
+ 		}
+-		lengths[i] = (u16)di.vertexCount;
++		// CollectStrips already wrote the individual lengths for the run.
++		if (di.stripRun)
++			i += di.stripRun - 1;
++		else
++			lengths[i] = (u16)di.vertexCount;
+ 		end += di.vertexCount;
+ 	}
+ 	if (end != (u32)numDecodedVerts_ || (!stripCache_ && !CreateStripBuffer(vulkan))) {

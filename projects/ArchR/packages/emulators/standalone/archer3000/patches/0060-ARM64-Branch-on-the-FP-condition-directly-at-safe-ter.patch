@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 19:58:24 -0300
+Subject: [PATCH 60/63] ARM64: Branch on the FP condition directly at safe
+ terminal exits
+
+
+diff --git a/Core/MIPS/ARM64/Arm64IRJit.cpp b/Core/MIPS/ARM64/Arm64IRJit.cpp
+index a6d6cdf5f1..fcc331dba7 100644
+--- a/Core/MIPS/ARM64/Arm64IRJit.cpp
++++ b/Core/MIPS/ARM64/Arm64IRJit.cpp
+@@ -151,6 +151,23 @@ static void NoBlockExits() {
+ 	_assert_msg_(false, "Never exited block, invalid IR?");
+ }
+ 
++// Reuse the FP flag only for a terminal condition with no intervening
++// guest instruction. A regular delay slot can change the flag.
++static int FindTerminalFpCondCopy(const IRInst *ops, int count) {
++	if (count < 4 || ops[count - 1].op != IROp::ExitToConst)
++		return -1;
++	const IRInst &test = ops[count - 2];
++	if ((test.op != IROp::ExitToConstIfEq && test.op != IROp::ExitToConstIfNeq) ||
++		test.src1 != IRTEMP_LHS || test.src2 != MIPS_REG_ZERO)
++		return -1;
++	int i = count - 3;
++	while (i >= 2 && ops[i].op == IROp::SetConst && ops[i].dest > 0 && ops[i].dest < 32)
++		--i;
++	if (i < 1 || ops[i].op != IROp::Downcount || ops[i - 1].op != IROp::FpCondToReg || ops[i - 1].dest != IRTEMP_LHS)
++		return -1;
++	return i - 1;
++}
++
+ // TODO: Much of this function should be merged with the same function for the other backends.
+ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *instructions, int count) {
+ 	if (GetSpaceLeft() < 0x800)
+@@ -237,13 +254,22 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
+ 	addresses.reserve(count);
+ 	compilingInsts_ = instructions;
+ 	compilingCount_ = count;
++	const int flagCopy = FindTerminalFpCondCopy(instructions, count);
+ 	for (int i = 0; i < count; ++i) {
+ 		const IRInst &inst = instructions[i];
+ 		regs_.SetIRIndex(i);
+ 		compilingIndex_ = i;
+ 		addresses.push_back(GetCodePtr());
+ 
+-		CompileIRInst(inst);
++		if (i == flagCopy)
++			continue;
++		if (flagCopy >= 0 && i == count - 2) {
++			IRInst test = inst;
++			test.src1 = IRREG_FPCOND;
++			CompileIRInst(test);
++		} else {
++			CompileIRInst(inst);
++		}
+ 		if (skipNextInst_) {
+ 			// It was compiled together with this one.
+ 			skipNextInst_ = false;

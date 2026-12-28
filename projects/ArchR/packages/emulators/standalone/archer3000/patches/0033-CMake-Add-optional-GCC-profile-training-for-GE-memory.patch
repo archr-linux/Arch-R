@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 19:36:29 -0300
+Subject: [PATCH 33/63] CMake: Add optional GCC profile training for GE, memory
+ tracking and audio
+
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 928df53092..3ec143450e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1161,6 +1161,25 @@ else()
+ 	include_directories(ext/libchdr/include)
+ endif()
+ 
++# Profile only selected runtime paths. Keep third-party libraries and startup code
++# out of the training run, especially when collecting on a low-memory handheld.
++set(ARCHR_PGO "OFF" CACHE STRING "GCC profile-guided optimization for ArchR (OFF, GENERATE, USE)")
++set_property(CACHE ARCHR_PGO PROPERTY STRINGS OFF GENERATE USE)
++if(NOT ARCHR_PGO STREQUAL "OFF")
++	if(NOT ARCHR_PGO MATCHES "^(GENERATE|USE)$")
++		message(FATAL_ERROR "ARCHR_PGO must be OFF, GENERATE or USE")
++	endif()
++	if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11)
++		message(FATAL_ERROR "ARCHR_PGO needs GCC 11 or newer")
++	endif()
++	if(ARCHR_PGO STREQUAL "GENERATE")
++		set(ARCHR_PROFILE_FLAGS -fprofile-generate -fprofile-update=atomic)
++	else()
++		# Unseen functions still get the normal release optimizations.
++		set(ARCHR_PROFILE_FLAGS -fprofile-use -fprofile-partial-training -Werror=missing-profile -Werror=coverage-mismatch)
++	endif()
++endif()
++
+ add_subdirectory(GPU)
+ add_subdirectory(Core)
+ 
+diff --git a/Core/CMakeLists.txt b/Core/CMakeLists.txt
+index 55e2b70e5c..5af69f1046 100644
+--- a/Core/CMakeLists.txt
++++ b/Core/CMakeLists.txt
+@@ -741,6 +741,14 @@ endif()
+ 
+ list(APPEND CoreExtraLibs armips)
+ 
++if(ARCHR_PROFILE_FLAGS)
++	set_property(SOURCE Debugger/MemBlockInfo.cpp HW/SasAudio.cpp
++		APPEND PROPERTY COMPILE_OPTIONS ${ARCHR_PROFILE_FLAGS})
++	if(ARCHR_PGO STREQUAL "GENERATE")
++		target_link_options(Core INTERFACE -fprofile-generate)
++	endif()
++endif()
++
+ target_link_libraries(Core GPU Common chdr kirk cityhash sfmt19937 xbrz xxhash libdeflate rcheevos at3_standalone lua
+ 	aemu_postoffice_client aemu_postoffice_server ${CoreExtraLibs} ${CMAKE_DL_LIBS})
+ 
+diff --git a/GPU/CMakeLists.txt b/GPU/CMakeLists.txt
+index 7a23a6dc9a..fa48ba8840 100644
+--- a/GPU/CMakeLists.txt
++++ b/GPU/CMakeLists.txt
+@@ -213,6 +213,16 @@ set(GPU_SOURCES
+ 	Software/TransformUnit.h
+ )
+ 
++if(ARCHR_PROFILE_FLAGS)
++	set_property(SOURCE
++		GPUCommonHW.cpp GPUCommon.cpp
++		Common/DrawEngineCommon.cpp Common/FramebufferManagerCommon.cpp
++		Common/TextureCacheCommon.cpp Common/TextureDecoder.cpp
++		Common/IndexGenerator.cpp Common/VertexDecoderHandwritten.cpp Common/VertexDecoderCommon.cpp
++		Vulkan/DrawEngineVulkan.cpp Vulkan/TextureCacheVulkan.cpp
++		APPEND PROPERTY COMPILE_OPTIONS ${ARCHR_PROFILE_FLAGS})
++endif()
++
+ # GPU has a genuine two-way dependency with Core (Core/System.cpp calls GPU_Init(), while
+ # all of GPU/ calls back into Core for Memory/Config/CoreTiming/etc). An OBJECT library's
+ # object files are always included wherever it's consumed rather than being lazily pulled

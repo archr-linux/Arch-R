@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 23:13:55 -0300
+Subject: [PATCH 48/63] ARM64: Blend two animated vertices independently in the
+ optional pair loop
+
+
+diff --git a/GPU/Common/VertexDecoderArm64.cpp b/GPU/Common/VertexDecoderArm64.cpp
+index fe81152fe8..c73b6a8cd6 100644
+--- a/GPU/Common/VertexDecoderArm64.cpp
++++ b/GPU/Common/VertexDecoderArm64.cpp
+@@ -154,24 +154,55 @@ FixupBranch VertexDecoderJitCache::Jit_PairedFloatSkin() {
+ 	const int d = dec.decFmt.stride;  // Decoded stride.
+ 	CMP(counterReg, 2);
+ 	FixupBranch single = B(CC_LT);
+-	// Keep the first weight's bit pattern in W9. Using the normal multiply
+-	// also handles weights other than 1. Only Q16-Q19 hold a bone here.
+-	LDR(INDEX_UNSIGNED, W9, srcReg, 0);
+-	fp.FMOV(S3, W9);
+-	Jit_ApplyWeights();
+-	fp.DUP(64, Q20, Q0, 0);
+-	fp.DUP(64, Q21, Q1, 0);
++	const bool shared = dec.nweights == 1;
++	// With up to three bones Q16-Q27 hold the source matrices. Q4-Q7
++	// hold the first blend and Q28-Q31 are free for the second one.
++	const ARM64Reg second[] = {
++		shared ? Q4 : Q28, shared ? Q5 : Q29, shared ? Q6 : Q30, shared ? Q7 : Q31,
++	};
++	if (shared) {
++		LDR(INDEX_UNSIGNED, W9, srcReg, 0);
++		fp.FMOV(S3, W9);
++		Jit_ApplyWeights();
++	}
++	// Keep D0 and D1 intact for the ordinary loop on an odd tail.
++	const ARM64Reg uvScale = shared ? Q20 : Q0;
++	const ARM64Reg uvOffset = shared ? Q21 : Q1;
++	fp.DUP(64, uvScale, Q0, 0);
++	fp.DUP(64, uvOffset, Q1, 0);
+ 
+-	// Check both weights before touching the output. On a change, hand
+-	// the remaining vertices back to the ordinary loop with both pointers
+-	// and the accumulated alpha intact.
++	FixupBranch different{};
+ 	const u8 *pairStart = NopAlignCode16();
+-	LDR(INDEX_UNSIGNED, W10, srcReg, 0);
+-	LDR(INDEX_UNSIGNED, W11, srcReg, s);
+-	EOR(W10, W10, W9);
+-	EOR(W11, W11, W9);
+-	ORR(W10, W10, W11);
+-	FixupBranch different = CBNZ(W10);
++	if (shared) {
++		// On a change leave both vertices untouched for the ordinary loop.
++		LDR(INDEX_UNSIGNED, W10, srcReg, 0);
++		LDR(INDEX_UNSIGNED, W11, srcReg, s);
++		EOR(W10, W10, W9);
++		EOR(W11, W11, W9);
++		ORR(W10, W10, W11);
++		different = CBNZ(W10);
++	} else {
++		// For three weights the fourth lane contains UV and color and is unused.
++		if (dec.nweights == 2) {
++			fp.LDUR(64, D3, srcReg, 0);
++			fp.LDUR(64, D2, srcReg, s);
++		} else {
++			fp.LDUR(128, Q3, srcReg, 0);
++			fp.LDUR(128, Q2, srcReg, s);
++		}
++		// Interleave independent blends in the same order as Jit_ApplyWeights.
++		for (int j = 0; j < 4; ++j) {
++			fp.FMUL(32, (ARM64Reg)(Q4 + j), (ARM64Reg)(Q16 + j), Q3, 0);
++			fp.FMUL(32, second[j], (ARM64Reg)(Q16 + j), Q2, 0);
++		}
++		for (int i = 1; i < dec.nweights; ++i) {
++			for (int j = 0; j < 4; ++j) {
++				const ARM64Reg bone = (ARM64Reg)(Q16 + i * 4 + j);
++				fp.FMLA(32, (ARM64Reg)(Q4 + j), bone, Q3, i);
++				fp.FMLA(32, second[j], bone, Q2, i);
++			}
++		}
++	}
+ 
+ 	// Interleave two position and normal transforms. Pack both UVs in
+ 	// Q14, and expand the two RGBA4444 colors in the integer pipeline.
+@@ -183,7 +214,7 @@ FixupBranch VertexDecoderJitCache::Jit_PairedFloatSkin() {
+ 	fp.SXTL(8, D11, S3);
+ 	ORR(W7, W7, W8, ArithOption(W8, ST_LSL, 16));
+ 	fp.FMUL(32, Q8, Q4, Q2, 1);
+-	fp.FMUL(32, Q9, Q4, Q3, 1);
++	fp.FMUL(32, Q9, second[0], Q3, 1);
+ 	fp.FMOV(S14, W7);
+ 	fp.SXTL(16, Q10, D10);
+ 	fp.SXTL(16, Q11, D11);
+@@ -191,35 +222,35 @@ FixupBranch VertexDecoderJitCache::Jit_PairedFloatSkin() {
+ 	LDRH(INDEX_UNSIGNED, W4, srcReg, s + dec.coloff);
+ 	fp.UXTL(8, Q14, D14);
+ 	fp.FMLA(32, Q8, Q5, Q2, 2);
+-	fp.FMLA(32, Q9, Q5, Q3, 2);
++	fp.FMLA(32, Q9, second[1], Q3, 2);
+ 	fp.SCVTF(32, Q10, Q10, 7);
+ 	fp.SCVTF(32, Q11, Q11, 7);
+ 	ORR(W3, W3, W3, ArithOption(W3, ST_LSL, 8));
+ 	ORR(W4, W4, W4, ArithOption(W4, ST_LSL, 8));
+ 	fp.UXTL(16, Q14, D14);
+ 	fp.FMLA(32, Q8, Q6, Q2, 3);
+-	fp.FMLA(32, Q9, Q6, Q3, 3);
++	fp.FMLA(32, Q9, second[2], Q3, 3);
+ 	ANDI2R(W3, W3, 0x00FF00FF, scratchReg);
+ 	ANDI2R(W4, W4, 0x00FF00FF, scratchReg);
+ 	fp.FMUL(32, Q12, Q4, Q10, 0);
+-	fp.FMUL(32, Q13, Q4, Q11, 0);
++	fp.FMUL(32, Q13, second[0], Q11, 0);
+ 	fp.UCVTF(32, Q14, Q14, 7);
+ 	ORR(W3, W3, W3, ArithOption(W3, ST_LSL, 4));
+ 	ORR(W4, W4, W4, ArithOption(W4, ST_LSL, 4));
+ 	fp.FADD(32, Q8, Q8, Q7);
+-	fp.FADD(32, Q9, Q9, Q7);
+-	fp.MOV(Q15, Q21);
++	fp.FADD(32, Q9, Q9, second[3]);
++	fp.MOV(Q15, uvOffset);
+ 	ANDI2R(W3, W3, 0x0F0F0F0F, scratchReg);
+ 	ANDI2R(W4, W4, 0x0F0F0F0F, scratchReg);
+ 	fp.FMLA(32, Q12, Q5, Q10, 1);
+-	fp.FMLA(32, Q13, Q5, Q11, 1);
+-	fp.FMLA(32, Q15, Q14, Q20);
++	fp.FMLA(32, Q13, second[1], Q11, 1);
++	fp.FMLA(32, Q15, Q14, uvScale);
+ 	ORR(W3, W3, W3, ArithOption(W3, ST_LSL, 4));
+ 	ORR(W4, W4, W4, ArithOption(W4, ST_LSL, 4));
+ 	STR(INDEX_UNSIGNED, W3, dstReg, dec.decFmt.c0off);
+ 	STR(INDEX_UNSIGNED, W4, dstReg, d + dec.decFmt.c0off);
+ 	fp.FMLA(32, Q12, Q6, Q10, 2);
+-	fp.FMLA(32, Q13, Q6, Q11, 2);
++	fp.FMLA(32, Q13, second[2], Q11, 2);
+ 	AND(W3, W3, W4);
+ 	ORN(alphaNonFullReg, alphaNonFullReg, W3, ArithOption(W3, ST_ASR, 24));
+ 	// Keep the same store order as two iterations. Each position
+@@ -237,7 +268,8 @@ FixupBranch VertexDecoderJitCache::Jit_PairedFloatSkin() {
+ 	CMP(counterReg, 2);
+ 	B(CC_GE, pairStart);
+ 	FixupBranch done = CBZ(counterReg);
+-	SetJumpTarget(different);
++	if (shared)
++		SetJumpTarget(different);
+ 	SetJumpTarget(single);
+ 	return done;
+ }
+@@ -360,7 +392,8 @@ JittedVertexDecoder VertexDecoderJitCache::Compile(const VertexDecoder &dec, int
+ 	bool pairs = false;
+ #if PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
+ 	const char *pairOption = std::getenv("PPSSPP_ARM64_SKIN_PAIRS");
+-	pairs = pairOption && !std::strcmp(pairOption, "1") && dec.skinInDecode && dec.nweights == 1 && dec.morphcount == 1 &&
++	pairs = pairOption && !std::strcmp(pairOption, "1") && dec.skinInDecode &&
++		dec.nweights >= 1 && dec.nweights <= 3 && dec.morphcount == 1 &&
+ 		dec.numSteps_ == 5 && dec.steps_[0] == &VertexDecoder::Step_WeightsFloatSkin &&
+ 		dec.steps_[1] == &VertexDecoder::Step_TcU8Prescale && dec.steps_[2] == &VertexDecoder::Step_Color4444 &&
+ 		dec.steps_[3] == &VertexDecoder::Step_NormalS8Skin && dec.steps_[4] == &VertexDecoder::Step_PosFloatSkin &&

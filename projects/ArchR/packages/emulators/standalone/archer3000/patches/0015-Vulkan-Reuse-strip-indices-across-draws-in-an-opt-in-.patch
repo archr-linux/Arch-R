@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 12:37:40 -0300
+Subject: [PATCH 15/63] Vulkan: Reuse strip indices across draws in an opt-in
+ cache
+
+
+diff --git a/GPU/Common/IndexGenerator.cpp b/GPU/Common/IndexGenerator.cpp
+index e83eeb597c..099b2e9260 100644
+--- a/GPU/Common/IndexGenerator.cpp
++++ b/GPU/Common/IndexGenerator.cpp
+@@ -16,6 +16,7 @@
+ // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
+ 
+ #include <cstring>
++#include <iterator>
+ 
+ #include "ppsspp_config.h"
+ 
+@@ -354,3 +355,41 @@ void IndexGenerator::TranslatePrim(int prim, int numInds, const u32_le *inds, in
+ 	case GE_PRIM_RECTANGLES: TranslateRectangles<u32_le>(numInds, inds, indexOffset); break;  // Same
+ 	}
+ }
++
++StripIndexCache::Entry *StripIndexCache::FindSlot(const u16 *lengths, int draws, int verts) {
++	if (!lengths || draws < 2 || draws > (int)std::size(lengths_) || verts <= 0 || verts > 65535) {
++		return nullptr;
++	}
++	// Cheap bucket selection only. Compare every strip before reusing indices.
++	const u32 hash = verts * 1367U + draws * 239U + lengths[0] * 617U + lengths[draws / 2] * 109U + lengths[draws - 1] * 257U;
++	const u32 base = (hash * 2654435761U) >> 22;
++	for (u32 i = 0; i < 6; ++i) {
++		Entry &entry = entries_[(base + i) & (std::size(entries_) - 1)];
++		if (!entry.indexCount || (entry.draws == draws && entry.verts == verts &&
++			!memcmp(lengths_ + entry.firstLength, lengths, draws * sizeof(u16)))) {
++			return &entry;
++		}
++	}
++	return nullptr;
++}
++
++const StripIndexCache::Entry *StripIndexCache::Lookup(const u16 *lengths, int draws, int verts) {
++	Entry *entry = FindSlot(lengths, draws, verts);
++	return entry && entry->indexCount ? entry : nullptr;
++}
++
++const StripIndexCache::Entry *StripIndexCache::Insert(const u16 *lengths, int draws, int verts, int indexCount) {
++	if (indexCount <= 0 || (u32)indexCount > (BUFFER_BYTES - bytes_) / sizeof(u16) ||
++		draws < 2 || (u32)draws > std::size(lengths_) - used_) {
++		return nullptr;
++	}
++	Entry *entry = FindSlot(lengths, draws, verts);
++	if (!entry || entry->indexCount) {
++		return nullptr;
++	}
++	*entry = {bytes_, (u32)indexCount, used_, (u16)draws, (u16)verts};
++	memcpy(lengths_ + used_, lengths, draws * sizeof(u16));
++	used_ += draws;
++	bytes_ += (indexCount * sizeof(u16) + 3) & ~3U;
++	return entry;
++}
+diff --git a/GPU/Common/IndexGenerator.h b/GPU/Common/IndexGenerator.h
+index da8596997e..44c146338b 100644
+--- a/GPU/Common/IndexGenerator.h
++++ b/GPU/Common/IndexGenerator.h
+@@ -93,3 +93,27 @@ class IndexGenerator {
+ 	static const u8 indexedPrimitiveType[7];
+ };
+ 
++// Maps consecutive clockwise strips to immutable slices of a backend index
++// buffer. All offsets are relative to the first vertex of the current draw.
++class StripIndexCache {
++public:
++	static constexpr u32 BUFFER_BYTES = 512 * 1024;
++	struct Entry {
++		u32 byteOffset;
++		u32 indexCount;
++		u32 firstLength;
++		u16 draws;
++		u16 verts;
++	};
++
++	const Entry *Lookup(const u16 *lengths, int draws, int verts);
++	const Entry *Insert(const u16 *lengths, int draws, int verts, int indexCount);
++
++private:
++	Entry *FindSlot(const u16 *lengths, int draws, int verts);
++
++	Entry entries_[1024]{};
++	u16 lengths_[32768];
++	u32 bytes_ = 0;
++	u32 used_ = 0;
++};
+diff --git a/GPU/Vulkan/DrawEngineVulkan.cpp b/GPU/Vulkan/DrawEngineVulkan.cpp
+index d4f4d1047e..44fb916550 100644
+--- a/GPU/Vulkan/DrawEngineVulkan.cpp
++++ b/GPU/Vulkan/DrawEngineVulkan.cpp
+@@ -16,6 +16,8 @@
+ // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
+ 
+ #include "ppsspp_config.h"
++#include <cstdlib>
++#include <cstring>
+ #include <functional>
+ 
+ #include "Common/Profiler/Profiler.h"
+@@ -26,6 +28,7 @@
+ #include "GPU/GPUState.h"
+ #include "GPU/ge_constants.h"
+ 
++#include "Common/GPU/Vulkan/VulkanAlloc.h"
+ #include "Common/GPU/Vulkan/VulkanContext.h"
+ #include "Common/GPU/Vulkan/VulkanMemory.h"
+ 
+@@ -74,6 +77,8 @@ void DrawEngineVulkan::InitDeviceObjects() {
+ 
+ 	pushUBO_ = (VulkanPushPool *)draw_->GetNativeObject(Draw::NativeObject::PUSH_POOL);
+ 	pushVertex_ = new VulkanPushPool(vulkan, "pushVertex", 4 * 1024 * 1024, 256, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
++	const char *stripOption = std::getenv("PPSSPP_VULKAN_STRIP_CACHE");
++	stripCacheEnabled_ = stripOption && !strcmp(stripOption, "1");
+ 	pushIndex_ = new VulkanPushPool(vulkan, "pushIndex", 512 * 1024, 64, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+ 
+ 	VkSamplerCreateInfo samp{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+@@ -116,6 +121,13 @@ void DrawEngineVulkan::DestroyDeviceObjects() {
+ 		delete pushVertex_;
+ 		pushVertex_ = nullptr;
+ 	}
++	if (stripBuffer_) {
++		vulkan->Delete().QueueDeleteBufferAllocation(stripBuffer_, stripAllocation_);
++		stripCache_.reset();
++		stripBuffer_ = VK_NULL_HANDLE;
++		stripAllocation_ = VK_NULL_HANDLE;
++		stripData_ = nullptr;
++	}
+ 	if (pushIndex_) {
+ 		pushIndex_->Destroy();
+ 		delete pushIndex_;
+@@ -225,6 +237,58 @@ void DrawEngineVulkan::Invalidate(InvalidationCallbackFlags flags) {
+ 	}
+ }
+ 
++bool DrawEngineVulkan::CreateStripBuffer(VulkanContext *vulkan) {
++	VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++	info.size = StripIndexCache::BUFFER_BYTES;
++	info.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
++	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++
++	VmaAllocationCreateInfo alloc{};
++	alloc.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
++	alloc.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
++	alloc.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++	VmaAllocationInfo result{};
++	if (vmaCreateBuffer(vulkan->Allocator(), &info, &alloc, &stripBuffer_, &stripAllocation_, &result) != VK_SUCCESS) {
++		stripCacheEnabled_ = false;
++		return false;
++	}
++	stripData_ = (u8 *)result.pMappedData;
++	stripCache_ = std::make_unique<StripIndexCache>();
++	vulkan->SetDebugName(stripBuffer_, VK_OBJECT_TYPE_BUFFER, "stripIndices");
++	return true;
++}
++
++// Decode vertices normally. Only the index sequence is independent of the
++// vertex data, and only if the strips start at consecutive vertex offsets.
++const StripIndexCache::Entry *DrawEngineVulkan::PrepareStripIndices(VulkanContext *vulkan) {
++	u16 lengths[MAX_DEFERRED_DRAW_INDS];
++	u32 end = 0;
++	for (int i = 0; i < numDrawInds_; ++i) {
++		const DeferredInds &di = drawInds_[i];
++		if (di.offset + drawVertexOffsets_[di.vertDecodeIndex] != end || di.vertexCount > 65535) {
++			return nullptr;
++		}
++		lengths[i] = (u16)di.vertexCount;
++		end += di.vertexCount;
++	}
++	if (end != (u32)numDecodedVerts_ || (!stripCache_ && !CreateStripBuffer(vulkan))) {
++		return nullptr;
++	}
++	if (const auto *entry = stripCache_->Lookup(lengths, numDrawInds_, numDecodedVerts_)) {
++		return entry;
++	}
++
++	// DecodeInds resumes from its cursor, including when the cache is full and
++	// the caller falls back to DecodeIndsAndGetData.
++	const int count = DecodeInds();
++	const auto *entry = stripCache_->Insert(lengths, numDrawInds_, numDecodedVerts_, count);
++	if (entry) {
++		// Older frames can still reference any earlier slice. Never overwrite it.
++		memcpy(stripData_ + entry->byteOffset, decIndex_, count * sizeof(u16));
++	}
++	return entry;
++}
++
+ // The inline wrapper in the header checks for numDrawCalls_ == 0
+ void DrawEngineVulkan::Flush() {
+ 	if (!numDrawVerts_) {
+@@ -307,8 +371,20 @@ void DrawEngineVulkan::Flush() {
+ 			DecodeVerts(dec_, dest);
+ 		}
+ 
++		const StripIndexCache::Entry *strip = nullptr;
+ 		if (!cpuClip.active) {
+-			DecodeIndsAndGetData(&prim, &vertexCount, &maxIndex, &useElements, false);
++			if (stripCacheEnabled_ && !useDepthRaster_ && !decodeIndsCounter_ && !anyCCWOrIndexed_ &&
++				seenPrims_ == (1 << GE_PRIM_TRIANGLE_STRIP) && numDrawInds_ > 1 &&
++				numDecodedVerts_ >= 64 && numDecodedVerts_ <= 65535) {
++				strip = PrepareStripIndices(renderManager->GetVulkanContext());
++			}
++			if (strip) {
++				prim = GE_PRIM_TRIANGLES;
++				vertexCount = strip->indexCount;
++				useElements = true;
++			} else {
++				DecodeIndsAndGetData(&prim, &vertexCount, &maxIndex, &useElements, false);
++			}
+ 		}
+ 		gpuStats.perFrame.numVertsDrawn += vertexCount;
+ 
+@@ -413,7 +489,13 @@ void DrawEngineVulkan::Flush() {
+ 		if (useElements) {
+ 			if (vertexCount > 0) {
+ 				VkBuffer ibuf;
+-				u32 ibOffset = (uint32_t)pushIndex_->Push(decIndex_, sizeof(uint16_t) * vertexCount, 4, &ibuf);
++				u32 ibOffset;
++				if (strip) {
++					ibuf = stripBuffer_;
++					ibOffset = strip->byteOffset;
++				} else {
++					ibOffset = (uint32_t)pushIndex_->Push(decIndex_, sizeof(uint16_t) * vertexCount, 4, &ibuf);
++				}
+ 				renderManager->DrawIndexed(descSetIndex, ARRAY_SIZE(dynamicUBOOffsets), dynamicUBOOffsets, vbuf, vbOffset, ibuf, ibOffset, vertexCount, 1, cpuLitBuf, cpuLitOffset);
+ 			}
+ 		} else {
+diff --git a/GPU/Vulkan/DrawEngineVulkan.h b/GPU/Vulkan/DrawEngineVulkan.h
+index 31d0b8ab8b..d2d05b05c0 100644
+--- a/GPU/Vulkan/DrawEngineVulkan.h
++++ b/GPU/Vulkan/DrawEngineVulkan.h
+@@ -29,6 +29,8 @@
+ // The format of the various uniform buffers may vary though - vertex shaders that don't skin
+ // won't get any bone data, etc.
+ 
++#include <memory>
++
+ #include "Common/CommonTypes.h"
+ #include "Common/Data/Collections/Hashmaps.h"
+ 
+@@ -181,6 +183,14 @@ class DrawEngineVulkan : public DrawEngineCommon {
+ 
+ 	VulkanPushPool *pushVertex_ = nullptr;
+ 	VulkanPushPool *pushIndex_ = nullptr;
++
++	bool CreateStripBuffer(VulkanContext *vulkan);
++	const StripIndexCache::Entry *PrepareStripIndices(VulkanContext *vulkan);
++	bool stripCacheEnabled_ = false;
++	std::unique_ptr<StripIndexCache> stripCache_;
++	VkBuffer stripBuffer_ = VK_NULL_HANDLE;
++	VmaAllocation stripAllocation_ = VK_NULL_HANDLE;
++	u8 *stripData_ = nullptr;
+ 	// All zeroes, the stream of CPU-lit colors for draws with nothing lit on the CPU. Filled on first use.
+ 	VulkanBuffer zeroCpuLitStream_;
+ 	VkBuffer ZeroCpuLitStream(VulkanRenderManager *renderManager);

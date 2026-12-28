@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 10:32:48 -0300
+Subject: [PATCH 52/63] GE: Limit repeat searches to padding and sample lists
+ without long runs
+
+
+diff --git a/GPU/GPUCommonHW.cpp b/GPU/GPUCommonHW.cpp
+index 1154222e3e..c309a77334 100644
+--- a/GPU/GPUCommonHW.cpp
++++ b/GPU/GPUCommonHW.cpp
+@@ -836,12 +836,15 @@ void GPUCommonHW::ExecuteCommands(DisplayList &list) {
+ 				(this->*cmdFuncs_[cmd])(op, diff);
+ 				dc = downcount;
+ 			} else if constexpr (groupRepeats) {
+-				// Identical writes are inert only after the FLAG_EXECUTE check.
+-				// dc includes this word and is bounded by the stall and memory.
+-				const u32_le *src = (const u32_le *)(base + list.pc);
+-				const int extra = CountGERepeats(src + 1, dc - 1, op);
+-				list.pc += extra * 4;
+-				dc -= extra;
++				if (IsGEPaddingCommand(cmd)) {
++					// Long runs are mostly padding. Avoid looking ahead on isolated state writes.
++					// dc includes this word and is bounded by the stall and memory.
++					const u32_le *src = (const u32_le *)(base + list.pc);
++					const int extra = CountGERepeats(src + 1, dc - 1, op);
++					paddingProbe_.Observe(extra);
++					list.pc += extra * 4;
++					dc -= extra;
++				}
+ 			}
+ 		} else {
+ 			uint64_t flags = info.flags;
+@@ -878,7 +881,7 @@ void GPUCommonHW::FastRunLoop(DisplayList &list) {
+ 		const char *option = std::getenv("PPSSPP_GE_GROUP_REPEATS");
+ 		return option && option[0] == '1' && option[1] == '\0';
+ 	}();
+-	if (groupRepeats)
++	if (groupRepeats && paddingProbe_.BeginRun())
+ 		ExecuteCommands<true>(list);
+ 	else
+ 		ExecuteCommands<false>(list);
+diff --git a/GPU/GPUCommonHW.h b/GPU/GPUCommonHW.h
+index b489ba4c2d..7aefd98aec 100644
+--- a/GPU/GPUCommonHW.h
++++ b/GPU/GPUCommonHW.h
+@@ -4,6 +4,34 @@
+ 
+ class StringWriter;
+ 
++inline bool IsGEPaddingCommand(u32 cmd) {
++	return cmd == GE_CMD_NOP || cmd == GE_CMD_NOP_FF;
++}
++
++// A performance hint only. Both loops consume the same list and update the
++// same emulated state, so this history does not belong in save states.
++class GEPaddingProbe {
++public:
++	bool BeginRun() {
++		if (skip_ > 0) {
++			--skip_;
++			return false;
++		}
++		// Sample one in sixteen runs until a long span makes lookahead useful.
++		skip_ = 15;
++		return true;
++	}
++
++	void Observe(int extra) {
++		if (extra >= 16) {
++			skip_ = 0;
++		}
++	}
++
++private:
++	int skip_ = 0;
++};
++
+ // Count only the extra words after a known match in a bounded display list.
+ inline int CountGERepeats(const u32_le *next, int remaining, u32 op) {
+ 	int count = 0;
+@@ -89,6 +117,7 @@ class GPUCommonHW : public GPUCommon {
+ private:
+ 	template <bool groupRepeats>
+ 	void ExecuteCommands(DisplayList &list);
++	GEPaddingProbe paddingProbe_;
+ 
+ 	void CheckDepthUsage(VirtualFramebuffer *vfb) override;
+ 	void CheckFlushOp(int cmd, u32 diff);

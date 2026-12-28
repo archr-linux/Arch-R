@@ -1,0 +1,168 @@
+From c9f5cd6664236051389ed2478054555f85a3872d Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 01:22:44 -0300
+Subject: [PATCH 65/83] JIT: Skip impossible load forwarding and specialize
+ integer-only IR cleanup
+
+Check for possible address reuse before tracking aliases. Keep the full alias checks on a collision. Blocks with no FP operands can discard integer temporaries without the read history used for floating-point moves.
+---
+ Core/MIPS/IR/IRInst.cpp         |  9 +++++++
+ Core/MIPS/IR/IRInst.h           |  2 ++
+ Core/MIPS/IR/IRPassSimplify.cpp | 46 ++++++++++++++++++++++++++++-----
+ 3 files changed, 50 insertions(+), 7 deletions(-)
+
+diff --git a/Core/MIPS/IR/IRInst.cpp b/Core/MIPS/IR/IRInst.cpp
+index 7801d398c7..e3f6d69351 100644
+--- a/Core/MIPS/IR/IRInst.cpp
++++ b/Core/MIPS/IR/IRInst.cpp
+@@ -256,12 +256,21 @@ static u8 KindsOf(const IRMeta &m) {
+ 	case IROp::LoadVec4:
+ 		kinds |= IRKIND_PLAIN_LOAD;
+ 		break;
++	case IROp::Store8:
++	case IROp::Store16:
++	case IROp::Store32:
++	case IROp::StoreFloat:
++	case IROp::StoreVec4:
++		kinds |= IRKIND_PLAIN_STORE;
++		break;
+ 	default:
+ 		break;
+ 	}
+ 	for (int t = 0; t < 3; ++t) {
+ 		if (m.types[t] == 'V' || m.types[t] == 'M')
+ 			kinds |= IRKIND_VEC4;
++		if (m.types[t] == 'F' || m.types[t] == '2' || m.types[t] == 'V' || m.types[t] == 'M')
++			kinds |= IRKIND_FPR;
+ 	}
+ 	return kinds;
+ }
+diff --git a/Core/MIPS/IR/IRInst.h b/Core/MIPS/IR/IRInst.h
+index 1286ef91c3..9f362bc7dd 100644
+--- a/Core/MIPS/IR/IRInst.h
++++ b/Core/MIPS/IR/IRInst.h
+@@ -436,6 +436,8 @@ enum IROpKind : u8 {
+ 	IRKIND_VEC4 = 0x04,  // Has a Vec4 or matrix operand
+ 	IRKIND_FMOV_TO_GPR = 0x08,
+ 	IRKIND_PLAIN_LOAD = 0x10,  // A load of 1, 2, 4 or 16 bytes, not Left, Right or Linked
++	IRKIND_FPR = 0x20,  // Any scalar, pair, vector or matrix FP operand
++	IRKIND_PLAIN_STORE = 0x40,  // Stores tracked by OptimizeLoadsAfterStores
+ };
+ // Filled in by InitIR().
+ extern u8 irOpKinds[256];
+diff --git a/Core/MIPS/IR/IRPassSimplify.cpp b/Core/MIPS/IR/IRPassSimplify.cpp
+index a1d406d622..89f493f060 100644
+--- a/Core/MIPS/IR/IRPassSimplify.cpp
++++ b/Core/MIPS/IR/IRPassSimplify.cpp
+@@ -88,6 +88,22 @@ IROp ShiftToShiftImm(IROp op) {
+ 	}
+ }
+ 
++// A load can only reuse a value at the same base and offset as an earlier
++// load or store. Collisions just send the block through the full alias checks.
++static bool MayReuseLoad(const IRWriter &in) {
++	u64 seen = 0;
++	for (const IRInst &inst : in.GetInstructions()) {
++		const u8 kinds = irOpKinds[(int)inst.op];
++		if (!(kinds & (IRKIND_PLAIN_LOAD | IRKIND_PLAIN_STORE)))
++			continue;
++		const u64 bit = 1ULL << (((inst.constant >> 2) ^ inst.src1) & 63);
++		if ((kinds & IRKIND_PLAIN_LOAD) && (seen & bit))
++			return true;
++		seen |= bit;
++	}
++	return false;
++}
++
+ // Whether the pass would only copy the block: most act on just a few kinds of instruction (IROpKind),
+ // which most blocks don't have, and some don't run at all with some settings.
+ static bool PassOnlyCopies(IRPassFunc pass, const IRWriter &in, const IROptions &opts) {
+@@ -105,7 +121,7 @@ static bool PassOnlyCopies(IRPassFunc pass, const IRWriter &in, const IROptions
+ 	if (pass == &OptimizeFPMoves)
+ 		return lacks(IRKIND_FMOV_TO_GPR);
+ 	if (pass == &OptimizeLoadsAfterStores)
+-		return lacks(IRKIND_PLAIN_LOAD);
++		return lacks(IRKIND_PLAIN_LOAD) || !MayReuseLoad(in);
+ 	return false;
+ }
+ 
+@@ -1077,7 +1093,8 @@ static bool RedundantMask(const IRInst &prev, const IRInst &mask) {
+ 	}
+ }
+ 
+-bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
++template <bool hasFPR>
++static bool PurgeTempsImpl(const IRWriter &in, IRWriter &out, const IROptions &opts) {
+ 	CONDITIONAL_DISABLE;
+ 	// Reused, to not allocate for every block (see IRApplyPasses).
+ 	static std::vector<IRInst> insts;
+@@ -1106,7 +1123,8 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
+ 	int lastWrittenTo[256];
+ 	int lastReadFrom[256];
+ 	memset(lastWrittenTo, -1, sizeof(lastWrittenTo));
+-	memset(lastReadFrom, -1, sizeof(lastReadFrom));
++	if (hasFPR)
++		memset(lastReadFrom, -1, sizeof(lastReadFrom));
+ 	// Exits and barriers read every reg. Kept apart, rather than filling lastReadFrom at each one.
+ 	int lastReadAll = -1;
+ 
+@@ -1198,7 +1216,7 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
+ 					if ((inst.m.flags & IRFLAG_EXIT) == 0 || check.readByExit || readsDirectly)
+ 						check.reg = 0;
+ 				}
+-			} else if (check.fplen >= 1 && readsFromFPRCheck(inst, check, &readsDirectly)) {
++			} else if (hasFPR && check.fplen >= 1 && readsFromFPRCheck(inst, check, &readsDirectly)) {
+ 				// If one or the other is a Vec, they must match.
+ 				bool lenMismatch = false;
+ 
+@@ -1299,7 +1317,7 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
+ 				insts[check.index].dest = 0;
+ 				insts[check.index].src1 = 0;
+ 				check.reg = 0;
+-			} else if (check.fplen >= 1 && writesToFPRCheck(inst, check)) {
++			} else if (hasFPR && check.fplen >= 1 && writesToFPRCheck(inst, check)) {
+ 				IRReg destFPRs[4];
+ 				int numFPRs = IRDestFPRs(inst, destFPRs);
+ 
+@@ -1367,6 +1385,13 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
+ 			break;
+ 		}
+ 
++		// Only a floating-point move can consult lastReadFrom to change
++		// an earlier destination. Integer blocks need no read history.
++		if (!hasFPR) {
++			insts.push_back(inst.i);
++			continue;
++		}
++
+ 		// Most instructions have no FPR operands, so skip listing them.
+ 		auto isFPRType = [](char type) {
+ 			return type == 'F' || type == 'V' || type == '2' || type == 'M';
+@@ -1434,6 +1459,12 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
+ 	return logBlocks;
+ }
+ 
++bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
++	if (in.Kinds() & IRKIND_FPR)
++		return PurgeTempsImpl<true>(in, out, opts);
++	return PurgeTempsImpl<false>(in, out, opts);
++}
++
+ bool ReduceLoads(const IRWriter &in, IRWriter &out, const IROptions &opts) {
+ 	CONDITIONAL_DISABLE;
+ 	// This tells us to skip an AND op that has been optimized out.
+@@ -2381,8 +2412,9 @@ bool OptimizeLoadsAfterStores(const IRWriter &in, IRWriter &out, const IROptions
+ 	for (const IRInst &inst : in.GetInstructions()) {
+ 		const IRMeta *m = GetIRMeta(inst.op);
+ 		IRMemoryOpInfo info = IROpMemoryAccessSize(inst.op);
+-		const bool plainLoad = info.size != 0 && !info.isWrite && inst.op != IROp::Load32Left && inst.op != IROp::Load32Right && inst.op != IROp::Load32Linked;
+-		const bool plainStore = inst.op == IROp::Store8 || inst.op == IROp::Store16 || inst.op == IROp::Store32 || inst.op == IROp::StoreFloat || inst.op == IROp::StoreVec4;
++		const u8 kinds = irOpKinds[(int)inst.op];
++		const bool plainLoad = (kinds & IRKIND_PLAIN_LOAD) != 0;
++		const bool plainStore = (kinds & IRKIND_PLAIN_STORE) != 0;
+ 
+ 		bool replaced = false;
+ 		if (plainLoad) {
+-- 
+2.56.1
+

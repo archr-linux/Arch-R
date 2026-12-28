@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 09:48:28 -0300
+Subject: [PATCH 13/63] ARM64: Transform packed normals and float positions
+ together in the vertex JIT
+
+
+diff --git a/GPU/Common/VertexDecoderArm64.cpp b/GPU/Common/VertexDecoderArm64.cpp
+index b746b298fc..a553c76547 100644
+--- a/GPU/Common/VertexDecoderArm64.cpp
++++ b/GPU/Common/VertexDecoderArm64.cpp
+@@ -255,6 +255,29 @@ JittedVertexDecoder VertexDecoderJitCache::Compile(const VertexDecoder &dec, int
+ 
+ 	const u8 *loopStart = NopAlignCode16();
+ 	for (int i = 0; i < dec.numSteps_; i++) {
++		if (dec.skinInDecode && i + 1 < dec.numSteps_ &&
++			dec.steps_[i] == &VertexDecoder::Step_NormalS8Skin &&
++			dec.steps_[i + 1] == &VertexDecoder::Step_PosFloatSkin && dec.posoff == dec.nrmoff + 4) {
++			// One word of packed normal followed by three floats. Load exactly
++			// these 16 bytes, then overlap the two independent matrix products.
++			fp.LDUR(128, Q2, srcReg, dec.nrmoff);
++			fp.SXTL(8, D3, S2);
++			fp.FMUL(32, Q8, Q4, Q2, 1);
++			fp.SXTL(16, Q3, D3);
++			fp.SCVTF(32, Q3, Q3, 7);
++			fp.FMLA(32, Q8, Q5, Q2, 2);
++			fp.FMUL(32, Q9, Q4, Q3, 0);
++			fp.FMLA(32, Q8, Q6, Q2, 3);
++			fp.FMLA(32, Q9, Q5, Q3, 1);
++			fp.FADD(32, Q8, Q8, Q7);
++			fp.FMLA(32, Q9, Q6, Q3, 2);
++
++			// The position overwrites the unused fourth normal lane.
++			fp.STUR(128, Q9, dstReg, dec.decFmt.nrmoff);
++			fp.STUR(128, Q8, dstReg, dec.decFmt.posoff);
++			++i;
++			continue;
++		}
+ 		if (!CompileStep(dec, i)) {
+ 			EndWrite();
+ 			// Reset the code ptr (effectively undoing what we generated) and return zero to indicate that we failed.

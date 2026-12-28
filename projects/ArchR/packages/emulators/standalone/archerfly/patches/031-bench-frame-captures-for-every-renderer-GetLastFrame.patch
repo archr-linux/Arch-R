@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 00:24:07 -0300
+Subject: [PATCH 31/41] bench: frame captures for every renderer (GetLastFrame)
+
+---
+ core/bench.cpp | 24 ++++++++++++++++++++++--
+ core/bench.h   |  2 +-
+ 2 files changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/core/bench.cpp b/core/bench.cpp
+index 93045c2..8dba70f 100644
+--- a/core/bench.cpp
++++ b/core/bench.cpp
+@@ -22,6 +22,7 @@
+ #include "hw/pvr/pvr_mem.h"
+ #include "hw/aica/aica_if.h"
+ #include "cfg/option.h"
++#include "hw/pvr/Renderer_if.h"
+ #include "hw/maple/maple_cfg.h"
+ #include "input/gamepad.h"
+ #include <atomic>
+@@ -196,12 +197,31 @@ void vblank()
+ 
+ void beforePresent()
+ {
+-#ifdef USE_OPENGL
+-	if (!enabled || shotIdx >= shots.size() || !isOpenGL(config::RendererType))
++	if (!enabled || shotIdx >= shots.size())
+ 		return;
+ 	u64 v = shotByPresent ? presentNs.size() + 1 : vblankCount.load(std::memory_order_acquire);
+ 	if (v < shots[shotIdx])
+ 		return;
++	if (!isOpenGL(config::RendererType))
++	{
++		// Other renderers: the last emulated frame, RGB, top row first
++		std::vector<u8> rgb;
++		int w = 640, h = 0;
++		if (renderer != nullptr && renderer->GetLastFrame(rgb, w, h) && !rgb.empty())
++		{
++			std::string path = outDir + "/shot_" + std::to_string(shots[shotIdx]) + "_" + std::to_string(v) + ".ppm";
++			FILE *f = std::fopen(path.c_str(), "wb");
++			if (f != nullptr)
++			{
++				std::fprintf(f, "P6\n%d %d\n255\n", w, h);
++				std::fwrite(rgb.data(), 1, (size_t)w * h * 3, f);
++				std::fclose(f);
++			}
++		}
++		shotIdx++;
++		return;
++	}
++#ifdef USE_OPENGL
+ 	int w = settings.display.width;
+ 	int h = settings.display.height;
+ 	std::vector<u8> px((size_t)w * h * 4);
+diff --git a/core/bench.h b/core/bench.h
+index 5f08708..a90dbfd 100644
+--- a/core/bench.h
++++ b/core/bench.h
+@@ -24,7 +24,7 @@
+ // FLYCAST_BENCH_HASH=<k>       hash main RAM, audio RAM and VRAM every k vblanks
+ // FLYCAST_BENCH_INPUT=<a-b:BTN+BTN,...> scripted port A input by vblank range (replaces the pad)
+ //                              buttons A B X Y START UP DOWN LEFT RIGHT LT RT, stick SL SR SU SD
+-// FLYCAST_BENCH_SHOT=<a,b,..>  OpenGL only: save the frame presented after vblank a, b... as PPM
++// FLYCAST_BENCH_SHOT=<a,b,..>  save the frame presented after vblank a, b... as PPM
+ // FLYCAST_BENCH_RTC=<n>       start the real time clock at n (Dreamcast epoch seconds) for reproducible runs
+ // FLYCAST_BENCH_SHOT_BY=present  count FLYCAST_BENCH_SHOT in presented frames instead of vblanks
+ #pragma once

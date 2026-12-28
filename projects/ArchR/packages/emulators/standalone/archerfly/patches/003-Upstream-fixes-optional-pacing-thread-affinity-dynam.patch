@@ -1,0 +1,2248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: itskenny0 <0@kenny.cat>
+Date: Fri, 4 Dec 2026 21:59:53 +0000
+Subject: [PATCH 03/41] Upstream fixes, optional pacing, thread affinity,
+ dynamic resolution, two-entry dispatch, forward branch and self-loop paths,
+ all off by default
+
+---
+ core/audio/audiobackend_oboe.cpp              |   7 +-
+ core/cfg/option.cpp                           |  13 +
+ core/cfg/option.h                             |   9 +
+ core/emulator.cpp                             |   3 +
+ core/hw/aica/aica_command_queue.h             |  13 +
+ core/hw/gdrom/gdromv3.cpp                     |   4 +
+ core/hw/mem/addrspace.cpp                     |  31 +-
+ core/hw/pvr/Renderer_if.cpp                   |  44 ++-
+ core/hw/pvr/ta_ctx.cpp                        |   4 +-
+ core/hw/pvr/ta_ctx.h                          |   1 +
+ core/hw/pvr/ta_vtx.cpp                        |   5 +-
+ core/hw/sh4/dyna/blockmanager.cpp             |   4 +
+ core/hw/sh4/dyna/blockmanager.h               |   5 +
+ core/hw/sh4/dyna/decoder.cpp                  |  49 +++-
+ core/hw/sh4/dyna/driver.cpp                   |  33 +++
+ core/hw/sh4/dyna/ssa_regalloc.h               | 268 ++++++++++++++++++
+ core/hw/sh4/interpr/sh4_interpreter.cpp       |   5 +
+ core/hw/sh4/modules/modules.h                 |   3 +
+ core/hw/sh4/modules/serial.cpp                |   1 -
+ core/hw/sh4/sh4_core_regs.cpp                 |   3 +
+ core/hw/sh4/sh4_mmr.cpp                       |   2 +
+ core/linux/common.cpp                         |   8 +-
+ core/oslib/thread_affinity.h                  |  49 ++++
+ core/rec-ARM64/rec_arm64.cpp                  | 179 +++++++++++-
+ core/rend/sorter.cpp                          |  22 +-
+ core/rend/vulkan/commandpool.cpp              |  30 +-
+ core/rend/vulkan/commandpool.h                |   7 +
+ core/rend/vulkan/drawer.cpp                   | 146 +++++++++-
+ core/rend/vulkan/drawer.h                     |  29 ++
+ core/rend/vulkan/oit/oit_buffer.h             |  10 +
+ core/rend/vulkan/oit/oit_drawer.h             |   2 +-
+ core/rend/vulkan/oit/oit_renderpass.cpp       |  30 +-
+ core/rend/vulkan/vulkan_context.cpp           |  45 +--
+ core/rend/vulkan/vulkan_context.h             |   6 +-
+ core/serialize.cpp                            |  17 +-
+ core/ui/mainui.cpp                            |   5 +
+ core/wsi/egl.cpp                              |   2 +
+ .../flycast/src/main/jni/src/swappygl.cpp     |   4 +-
+ .../flycast/src/main/jni/src/swappyvk.cpp     |   8 +-
+ tests/CMakeLists.txt                          |   1 +
+ tests/src/SorterTest.cpp                      | 118 ++++++++
+ 41 files changed, 1138 insertions(+), 87 deletions(-)
+ create mode 100644 core/oslib/thread_affinity.h
+ create mode 100644 tests/src/SorterTest.cpp
+
+diff --git a/core/audio/audiobackend_oboe.cpp b/core/audio/audiobackend_oboe.cpp
+index 060f5a7..0a6859b 100644
+--- a/core/audio/audiobackend_oboe.cpp
++++ b/core/audio/audiobackend_oboe.cpp
+@@ -202,7 +202,12 @@ public:
+ 	u32 push(const void* frame, u32 samples, bool wait) override
+ 	{
+ 		while (!ringBuffer.write((const u8 *)frame, samples * 4) && wait)
+-			pushWait.Wait();
++		{
++			if (!pushWait.Wait(200)) {
++				WARN_LOG(AUDIO, "Oboe wait timeout");
++				return 0;
++			}
++		}
+ 
+ 		return 1;
+ 	}
+diff --git a/core/cfg/option.cpp b/core/cfg/option.cpp
+index 2453e77..93e7b6c 100644
+--- a/core/cfg/option.cpp
++++ b/core/cfg/option.cpp
+@@ -36,6 +36,9 @@ Option<bool, false> Sh4BranchState("Sh4BranchState", true);
+ Option<int, false> Sh4AuditJit("Sh4AuditJit", 0);
+ Option<bool, false> Sh4FastVector("Sh4FastVector", false);
+ Option<bool, false> Sh4VectorLanes("Sh4VectorLanes", false);
++Option<bool, false> Sh4TwoEntryDispatch("Sh4TwoEntryDispatch", false);
++Option<bool, false> Sh4FollowBranches("Sh4FollowBranches", false);
++Option<int, false> Sh4SelfLoops("Sh4SelfLoops", 0);
+ #endif
+ 
+ // General
+@@ -59,6 +62,7 @@ Option<int, false> UITheme("UITheme", 0);
+ Option<bool> DSPEnabled("aica.DSPEnabled", false);
+ #ifdef FLYCAST_A35
+ Option<bool> StretchAudio("aica.StretchAudio", true);
++Option<bool> A35ThreadAffinity("A35ThreadAffinity", false);
+ Option<bool> StretchConcealment("aica.StretchConcealment", false);
+ #endif
+ #ifdef FLYCAST_A35_AICA_DEFERRED
+@@ -115,6 +119,7 @@ Option<bool> PerStripSorting("rend.PerStripSorting");
+ // Do not block the SH4 at RENDER_DONE until the render thread has parsed the frame;
+ // wait at the next StartRender instead. Screen renders only.
+ Option<bool> DeferRenderDoneWait("pvr.DeferRenderDoneWait", false);
++Option<bool> NewSwapIntervalDetector("pvr.NewSwapIntervalDetector", false);
+ #ifdef FLYCAST_A35_MALI
+ Option<bool> MaliTiming("rend.MaliTiming", false);
+ Option<bool> MaliTextureDescriptors("rend.MaliTextureDescriptors", false);
+@@ -123,6 +128,14 @@ Option<bool> MaliHwDepth("rend.MaliHwDepth", false);
+ // Clear the colour target at the start of every frame instead of loading the old one
+ Option<bool> MaliClearFrame("rend.MaliClearFrame", false);
+ Option<bool> MaliSkipBinds("rend.MaliSkipBinds", false);
++// Pick the game pass size per frame from the measured GPU pass time
++Option<bool> MaliDynRes("rend.MaliDynRes", false);
++// GPU time allowed for the game pass, in microseconds, for a 60 fps game
++Option<int> MaliDynResBudget("rend.MaliDynResBudget", 13000);
++// Lowest ladder step the controller may use (0 = full size, 5 = half size on both axes)
++Option<int> MaliDynResFloor("rend.MaliDynResFloor", 5);
++// Fixed horizontal size of the game pass in percent (50-100). Height is not changed.
++Option<int> MaliRenderWidth("rend.MaliRenderWidth", 100);
+ #endif
+ #ifdef __APPLE__
+ Option<bool> DelayFrameSwapping("rend.DelayFrameSwapping", false);
+diff --git a/core/cfg/option.h b/core/cfg/option.h
+index 76ec17e..d988bd4 100644
+--- a/core/cfg/option.h
++++ b/core/cfg/option.h
+@@ -362,6 +362,9 @@ extern Option<bool, false> Sh4BranchState;
+ extern Option<int, false> Sh4AuditJit;
+ extern Option<bool, false> Sh4FastVector;
+ extern Option<bool, false> Sh4VectorLanes;
++extern Option<bool, false> Sh4TwoEntryDispatch;
++extern Option<bool, false> Sh4FollowBranches;
++extern Option<int, false> Sh4SelfLoops;
+ #endif
+ #endif
+ 
+@@ -387,6 +390,7 @@ constexpr bool LimitFPS = true;
+ extern Option<bool> DSPEnabled;
+ #ifdef FLYCAST_A35
+ extern Option<bool> StretchAudio;
++extern Option<bool> A35ThreadAffinity;
+ extern Option<bool> StretchConcealment;
+ #endif
+ #ifdef FLYCAST_A35_AICA_DEFERRED
+@@ -481,12 +485,17 @@ extern Option<bool> FloatVMUs;
+ extern Option<bool> Rotate90;
+ extern Option<bool> PerStripSorting;
+ extern Option<bool> DeferRenderDoneWait;
++extern Option<bool> NewSwapIntervalDetector;
+ #ifdef FLYCAST_A35_MALI
+ extern Option<bool> MaliTiming;
+ extern Option<bool> MaliTextureDescriptors;
+ extern Option<bool> MaliHwDepth;
+ extern Option<bool> MaliClearFrame;
+ extern Option<bool> MaliSkipBinds;
++extern Option<bool> MaliDynRes;
++extern Option<int> MaliDynResBudget;
++extern Option<int> MaliDynResFloor;
++extern Option<int> MaliRenderWidth;
+ #endif
+ extern Option<bool> DelayFrameSwapping;	// Delay swapping frame until FB_R_SOF matches FB_W_SOF
+ extern Option<bool> WidescreenGameHacks;
+diff --git a/core/emulator.cpp b/core/emulator.cpp
+index b985fef..90a2f7c 100644
+--- a/core/emulator.cpp
++++ b/core/emulator.cpp
+@@ -17,6 +17,7 @@
+     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
+  */
+ #include "emulator.h"
++#include "oslib/thread_affinity.h"
+ #include "types.h"
+ #include "stdclass.h"
+ #include "cfg/option.h"
+@@ -1008,6 +1009,8 @@ void Emulator::start()
+ 		threadResult = std::async(std::launch::async, [this] {
+ 				ThreadName _("Flycast-emu");
+ 				InitAudio();
++				// After InitAudio so the audio callback thread does not inherit the core.
++				oslib::pinThisThread(oslib::BusyThread::Emu);
+ 
+ 				try {
+ 					while (state == Running || singleStep || stepRangeTo != 0)
+diff --git a/core/hw/aica/aica_command_queue.h b/core/hw/aica/aica_command_queue.h
+index a01b75d..cde0802 100644
+--- a/core/hw/aica/aica_command_queue.h
++++ b/core/hw/aica/aica_command_queue.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "aica_batch.h"
++#include "oslib/thread_affinity.h"
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -34,6 +35,7 @@ public:
+ 		skipWake.store(fastJoin, std::memory_order_relaxed);
+ 		producerNice = getpriority(PRIO_PROCESS, 0);
+ 		requestedNice.store(producerNice, std::memory_order_relaxed);
++		affinityRequested.store(config::A35ThreadAffinity, std::memory_order_relaxed);
+ 	}
+ 
+ 	void addSample()
+@@ -249,6 +251,7 @@ private:
+ 	void consume(void (*runSamples)(u32), ApplyWrite apply)
+ 	{
+ 		ThreadName name("Flycast-aica");
++		bool affinity = false;
+ 		u32 next = 0;
+ 		u64 sampleIndex = 0;
+ 		int nice = getpriority(PRIO_PROCESS, 0);
+@@ -262,6 +265,15 @@ private:
+ 				waitForWork(next);
+ 				continue;
+ 			}
++			const bool requested = affinityRequested.load(std::memory_order_relaxed);
++			if (affinity != requested)
++			{
++				if (requested)
++					oslib::pinThisThread(oslib::BusyThread::Aica, true);
++				else
++					oslib::unpinThisThread();
++				affinity = requested;
++			}
+ 			const int target = requestedNice.load(std::memory_order_relaxed);
+ 			if (nice != target)
+ 			{
+@@ -322,6 +334,7 @@ private:
+ 	std::atomic_bool skipWake{false};
+ 	std::atomic<u32> spinNs{0};
+ 	std::atomic<int> requestedNice{0};
++	std::atomic<bool> affinityRequested{false};
+ 	std::atomic<int> appliedNice{0};
+ 	std::atomic<u64> finishedSamples{0};
+ 	std::atomic<u64> waitingSince{0};
+diff --git a/core/hw/gdrom/gdromv3.cpp b/core/hw/gdrom/gdromv3.cpp
+index 4021a25..cada497 100644
+--- a/core/hw/gdrom/gdromv3.cpp
++++ b/core/hw/gdrom/gdromv3.cpp
+@@ -154,6 +154,8 @@ void DmaBuffer::deserialize(Deserializer& deser)
+ 	{
+ 		index = 0;
+ 		deser >> size;
++		if (size > sizeof(cache))
++			throw Deserializer::Exception("Invalid GD-ROM DMA buffer size");
+ 		deser.deserialize(&cache[0], size);
+ 	}
+ }
+@@ -171,6 +173,8 @@ void PioBuffer::deserialize(Deserializer& deser)
+ 	deser >> next_state;
+ 	deser >> index;
+ 	deser >> size;
++	if (size > Capacity / sizeof(_data[0]) || index > size)
++		throw Deserializer::Exception("Invalid GD-ROM PIO buffer state");
+ 	if (deser.version() < Deserializer::V54)
+ 		deser >> _data;
+ 	else
+diff --git a/core/hw/mem/addrspace.cpp b/core/hw/mem/addrspace.cpp
+index 82c1ffa..c343ee5 100644
+--- a/core/hw/mem/addrspace.cpp
++++ b/core/hw/mem/addrspace.cpp
+@@ -61,8 +61,11 @@ void *readConst(u32 addr, bool& ismem, u32 sz)
+ 	else
+ 	{
+ 		ismem = true;
+-		addr <<= iirf;
+-		addr >>= iirf;
++		// Only the low bits of iirf hold the mask shift. Shifting a 32-bit value by the
++		// whole tagged pointer is undefined, and GCC 16 on 32-bit ARM drops the
++		// address entirely (every access hits offset 0).
++		addr <<= (iirf & HANDLER_MAX);
++		addr >>= (iirf & HANDLER_MAX);
+ 
+ 		return &(((u8 *)ptr)[addr]);
+ 	}
+@@ -94,8 +97,11 @@ void *writeConst(u32 addr, bool& ismem, u32 sz)
+ 	else
+ 	{
+ 		ismem = true;
+-		addr <<= iirf;
+-		addr >>= iirf;
++		// Only the low bits of iirf hold the mask shift. Shifting a 32-bit value by the
++		// whole tagged pointer is undefined, and GCC 16 on 32-bit ARM drops the
++		// address entirely (every access hits offset 0).
++		addr <<= (iirf & HANDLER_MAX);
++		addr >>= (iirf & HANDLER_MAX);
+ 
+ 		return &(((u8 *)ptr)[addr]);
+ 	}
+@@ -112,8 +118,11 @@ T DYNACALL readt(u32 addr)
+ 
+ 	if (likely(ptr != nullptr))
+ 	{
+-		addr <<= iirf;
+-		addr >>= iirf;
++		// Only the low bits of iirf hold the mask shift. Shifting a 32-bit value by the
++		// whole tagged pointer is undefined, and GCC 16 on 32-bit ARM drops the
++		// address entirely (every access hits offset 0).
++		addr <<= (iirf & HANDLER_MAX);
++		addr >>= (iirf & HANDLER_MAX);
+ 
+ 		return *(T *)&((u8 *)ptr)[addr];
+ 	}
+@@ -156,8 +165,11 @@ void DYNACALL writet(u32 addr, T data)
+ 
+ 	if (likely(ptr != nullptr))
+ 	{
+-		addr <<= iirf;
+-		addr >>= iirf;
++		// Only the low bits of iirf hold the mask shift. Shifting a 32-bit value by the
++		// whole tagged pointer is undefined, and GCC 16 on 32-bit ARM drops the
++		// address entirely (every access hits offset 0).
++		addr <<= (iirf & HANDLER_MAX);
++		addr >>= (iirf & HANDLER_MAX);
+ 
+ 		*(T *)&((u8 *)ptr)[addr] = data;
+ 	}
+@@ -398,6 +410,9 @@ static void termMappings()
+ 		aica::aica_ram.free();
+ 		free_pages(elan::RAM);
+ 		elan::RAM = nullptr;
++		// Don't leave the address map pointing at freed memory. A null entry
++		// routes accesses to handler 0 (not mapped), which touches nothing.
++		memset(memInfo_ptr, 0, sizeof(memInfo_ptr));
+ 	}
+ }
+ 
+diff --git a/core/hw/pvr/Renderer_if.cpp b/core/hw/pvr/Renderer_if.cpp
+index 8a88cd6..e1569a0 100644
+--- a/core/hw/pvr/Renderer_if.cpp
++++ b/core/hw/pvr/Renderer_if.cpp
+@@ -243,6 +243,8 @@ private:
+ 		if (taContext == nullptr)
+ 			return;
+ 
++		// tile clipping is used to calculate framebuffer size in RTT below
++		setTileClipping(taContext->rend);
+ 		int width, height;
+ 		getScaledFramebufferSize(taContext->rend, width, height);
+ 		taContext->rend.framebufferWidth = width;
+@@ -393,7 +395,10 @@ public:
+ 			{
+ 				// force 60/50 FPS now
+ 				lastInterval = 1;
+-				stability = std::max(stability, 10);
++				if (config::NewSwapIntervalDetector)
++					currentInterval = 1;
++				else
++					stability = std::max(stability, 10);
+ 				return;
+ 			}
+ 		}
+@@ -405,6 +410,33 @@ public:
+ 		int interval = std::round(avgRenderInterval / refreshRate);
+ 		float frac = std::abs(avgRenderInterval / refreshRate - interval);
+ 
++		if (config::NewSwapIntervalDetector)
++		{
++			if ((interval == 2 && frac <= .05f) || (interval == 1 && frac <= .2f))
++			{
++				if (lastInterval == interval)
++				{
++					if (++stability >= 10)
++						currentInterval = interval;
++					unstable = 0;
++				}
++				else
++				{
++					lastInterval = interval;
++					stability = 0;
++					++unstable;
++				}
++			}
++			else
++			{
++				stability = 0;
++				++unstable;
++			}
++			if (unstable >= 30 && avgRenderInterval < 2.f * refreshRate)
++				currentInterval = 1;
++			return;
++		}
++
+ 		if (frac <= .05f || (interval == 1 && frac <= .2f))
+ 		{
+ 			if (lastInterval == (int)interval) {
+@@ -420,8 +452,10 @@ public:
+ 		}
+ 	}
+ 
+-	int swapInterval()
++	int swapInterval() const
+ 	{
++		if (config::NewSwapIntervalDetector)
++			return currentInterval;
+ 		if (stability < 10)
+ 			return -1;
+ 		else
+@@ -432,6 +466,8 @@ public:
+ 	{
+ 		lastInterval = 1;
+ 		stability = 0;
++		unstable = 0;
++		currentInterval = 1;
+ 
+ 		lastRender = 0;
+ 		renderInterval = 0;
+@@ -445,10 +481,14 @@ private:
+ 		SwapIntervalDetector *self = (SwapIntervalDetector *)arg;
+ 		self->lastRender = 0;
+ 		self->lastInterval = 1;
++		if (config::NewSwapIntervalDetector)
++			self->reset();
+ 	}
+ 
+ 	int lastInterval;
+ 	int stability;
++	int unstable;
++	int currentInterval;
+ 
+ 	u64 lastRender;
+ 	u64 renderInterval;
+diff --git a/core/hw/pvr/ta_ctx.cpp b/core/hw/pvr/ta_ctx.cpp
+index db176ef..2ae5a3b 100644
+--- a/core/hw/pvr/ta_ctx.cpp
++++ b/core/hw/pvr/ta_ctx.cpp
+@@ -276,9 +276,11 @@ static void deserializeContext(Deserializer& deser, TA_context **pctx)
+ 		*pctx = nullptr;
+ 		return;
+ 	}
+-	*pctx = tactx_Find(address, true);
+ 	u32 size;
+ 	deser >> size;
++	if (size > TA_DATA_SIZE)
++		throw Deserializer::Exception("Invalid TA context size");
++	*pctx = tactx_Find(address, true);
+ 	tad_context& tad = (*pctx)->tad;
+ 	deser.deserialize(tad.thd_root, size);
+ 	tad.thd_data = tad.thd_root + size;
+diff --git a/core/hw/pvr/ta_ctx.h b/core/hw/pvr/ta_ctx.h
+index dd2a143..ec69495 100644
+--- a/core/hw/pvr/ta_ctx.h
++++ b/core/hw/pvr/ta_ctx.h
+@@ -415,6 +415,7 @@ u32 ta_get_list_type();
+ void ta_set_list_type(u32 listType);
+ void ta_parse_reset();
+ void getRegionTileAddrAndSize(u32& address, u32& size);
++void setTileClipping(rend_context& ctx);
+ 
+ void sortTriangles(rend_context& ctx, RenderPass& pass, const RenderPass& previousPass);
+ void sortPolyParams(std::vector<PolyParam>& polys, int first, int end, rend_context& ctx);
+diff --git a/core/hw/pvr/ta_vtx.cpp b/core/hw/pvr/ta_vtx.cpp
+index 50ba08a..22fca39 100644
+--- a/core/hw/pvr/ta_vtx.cpp
++++ b/core/hw/pvr/ta_vtx.cpp
+@@ -1207,7 +1207,7 @@ static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, re
+ 	}
+ }
+ 
+-static void setTileClipping(rend_context& ctx)
++void setTileClipping(rend_context& ctx)
+ {
+ 	u32 xmax, ymax;
+ 	getRegionTileClipping((u32&)ctx.tileClip.origin.x, xmax, (u32&)ctx.tileClip.origin.y, ymax);
+@@ -1277,7 +1277,6 @@ static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
+ 		pass++;
+ 	}
+ 
+-	setTileClipping(ctx->rend);
+ 	vd_ctx = nullptr;
+ }
+ 
+@@ -1321,8 +1320,6 @@ static void ta_parse_naomi2(TA_context* ctx, bool primRestart)
+ 		}
+ 		previousPass = pass;
+ 	}
+-
+-	setTileClipping(ctx->rend);
+ }
+ 
+ void ta_parse(TA_context *ctx, bool primRestart)
+diff --git a/core/hw/sh4/dyna/blockmanager.cpp b/core/hw/sh4/dyna/blockmanager.cpp
+index 64915b1..fa7bfdb 100644
+--- a/core/hw/sh4/dyna/blockmanager.cpp
++++ b/core/hw/sh4/dyna/blockmanager.cpp
+@@ -429,6 +429,10 @@ void bm_WriteBlockMap(const std::string& file)
+ #if defined(FLYCAST_A35_JIT_MAP) && HOST_CPU == CPU_ARM64
+ 		extern void dumpArm64FastmemFaults(FILE *file);
+ 		dumpArm64FastmemFaults(f);
++#ifdef FLYCAST_A35_FIGHT_JIT
++		extern void dumpArm64SelfLoopStats(FILE *file);
++		dumpArm64SelfLoopStats(f);
++#endif
+ #endif
+ 		fclose(f);
+ 		INFO_LOG(DYNAREC, "Finished writing block map");
+diff --git a/core/hw/sh4/dyna/blockmanager.h b/core/hw/sh4/dyna/blockmanager.h
+index d72d188..11f7c2e 100644
+--- a/core/hw/sh4/dyna/blockmanager.h
++++ b/core/hw/sh4/dyna/blockmanager.h
+@@ -40,9 +40,14 @@ struct RuntimeBlockInfo
+ 	u32 relink_offset;
+ 	u32 relink_data;
+ 
++#ifdef FLYCAST_A35_FIGHT_JIT
++	bool twoEntryDispatch = false;
++#endif
+ 	BlockEndType BlockType;
+ 	bool has_jcond;
+ 	bool read_only;
++	// The conditional branch that ends the block targets the block's own start
++	bool self_loop;
+ 
+ 	std::vector<shil_opcode> oplist;
+ 	//predecessors references
+diff --git a/core/hw/sh4/dyna/decoder.cpp b/core/hw/sh4/dyna/decoder.cpp
+index 9098f16..360ae12 100644
+--- a/core/hw/sh4/dyna/decoder.cpp
++++ b/core/hw/sh4/dyna/decoder.cpp
+@@ -25,6 +25,19 @@
+ static RuntimeBlockInfo* blk;
+ static Sh4Cycles cycleCounter;
+ 
++#if defined(FLYCAST_A35_FIGHT_JIT) && !defined(LIBRETRO)
++// Follow short forward BRA: decode the delay slot, then go on at the target
++// in the same block. Forward only, so sh4_code_size = end - vaddr covers
++// every decoded byte plus the skipped gap, and the SMC page protection,
++// block check and readm folding (all contiguous-span users) stay correct.
++#define FOLLOW_MAX_DISTANCE 512
++#define FOLLOW_MAX_COUNT 4
++static u32 followTarget = NullAddress;
++static u32 followCount;
++static u32 followMaxCycles;
++u64 dec_followedBranches;	// statistics: BRA followed since start
++#endif
++
+ static inline shil_param mk_imm(u32 immv)
+ {
+ 	return shil_param(immv);
+@@ -141,7 +154,23 @@ sh4dec(i1000_1101_iiii_iiii)
+ //bra <bdisp12>
+ sh4dec(i1010_iiii_iiii_iiii)
+ {
+-	dec_End(dec_jump_simm12(op),BET_StaticJump,true);
++	const u32 dst = dec_jump_simm12(op);
++#if defined(FLYCAST_A35_FIGHT_JIT) && !defined(LIBRETRO)
++	// dst >= rpc + 4: strictly past the delay slot, never backwards
++	if (config::Sh4FollowBranches && !mmu_enabled()
++			&& dst >= state.cpu.rpc + 4 && dst - state.cpu.rpc <= FOLLOW_MAX_DISTANCE
++			&& followCount < FOLLOW_MAX_COUNT
++			&& blk->oplist.size() < BLOCK_MAX_SH_OPS_SOFT - 32
++			&& blk->guest_cycles < followMaxCycles)
++	{
++		followTarget = dst;
++		followCount++;
++		state.NextOp = NDO_Delayslot;
++		state.DelayOp = NDO_NextOp;
++		return;
++	}
++#endif
++	dec_End(dst,BET_StaticJump,true);
+ }
+ //braf <REG_N>
+ sh4dec(i0000_nnnn_0010_0011)
+@@ -997,6 +1026,11 @@ bool dec_DecodeBlock(RuntimeBlockInfo* rbi,u32 max_cycles)
+ 	
+ 	blk->guest_opcodes = 0;
+ 	cycleCounter.reset();
++#if defined(FLYCAST_A35_FIGHT_JIT) && !defined(LIBRETRO)
++	followTarget = NullAddress;
++	followCount = 0;
++	followMaxCycles = max_cycles;
++#endif
+ 	// If full MMU, don't allow the block to extend past the end of the current 4K page
+ 	u32 max_pc = mmu_enabled() ? ((state.cpu.rpc >> 12) + 1) << 12 : 0xFFFFFFFF;
+ 	
+@@ -1057,6 +1091,16 @@ bool dec_DecodeBlock(RuntimeBlockInfo* rbi,u32 max_cycles)
+ 						OpDesc[op]->rec_oph(op);
+ 					}
+ 					state.cpu.rpc+=2;
++#if defined(FLYCAST_A35_FIGHT_JIT) && !defined(LIBRETRO)
++					if (followTarget != NullAddress && state.cpu.is_delayslot)
++					{
++						// Delay slot of a followed BRA done: continue at the target
++						state.cpu.rpc = followTarget;
++						state.cpu.is_delayslot = false;
++						followTarget = NullAddress;
++						dec_followedBranches++;
++					}
++#endif
+ 				}
+ 			}
+ 			break;
+@@ -1097,6 +1141,9 @@ _end:
+ 	blk->NextBlock=state.NextAddr;
+ 	blk->BranchBlock=state.JumpAddr;
+ 	blk->BlockType=state.BlockType;
++	// bt/bf/bt.s/bf.s back to the first instruction of this block
++	blk->self_loop = !mmu_enabled() && BET_GET_CLS(blk->BlockType) == BET_CLS_COND
++			&& blk->BranchBlock == blk->vaddr;
+ 
+ 	verify(blk->oplist.size() <= BLOCK_MAX_SH_OPS_HARD);
+ 	
+diff --git a/core/hw/sh4/dyna/driver.cpp b/core/hw/sh4/dyna/driver.cpp
+index c3c13e6..84f807c 100644
+--- a/core/hw/sh4/dyna/driver.cpp
++++ b/core/hw/sh4/dyna/driver.cpp
+@@ -108,6 +108,7 @@ bool RuntimeBlockInfo::Setup(u32 rpc,fpscr_t rfpu_cfg)
+ 	pBranchBlock=pNextBlock=0;
+ 	code=0;
+ 	has_jcond=false;
++	self_loop = false;
+ 	BranchBlock = NullAddress;
+ 	NextBlock = NullAddress;
+ 	BlockType = BET_SCL_Intr;
+@@ -307,6 +308,35 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
+ 		{
+ 			verify(rbi->relink_data == 0 || rbi->pBranchBlock == NULL);
+ 
++#ifdef FLYCAST_A35_FIGHT_JIT
++			if (rbi->twoEntryDispatch)
++			{
++				if (rbi->relink_data == 0)
++				{
++					RuntimeBlockInfoPtr next = bm_GetBlock(Sh4cntx.pc);
++					// Temporary blocks can be cleared without removing incoming links.
++					if (next == nullptr || rbi->temp_block || next->temp_block
++							|| (rbi->pBranchBlock != nullptr && rbi->pNextBlock != nullptr))
++					{
++						for (RuntimeBlockInfo **entry : { &rbi->pBranchBlock, &rbi->pNextBlock })
++						{
++							if (*entry == nullptr)
++								continue;
++							(*entry)->RemRef(rbi);
++							*entry = nullptr;
++						}
++						rbi->relink_data = 1;
++					}
++					else if (next.get() != rbi->pBranchBlock && next.get() != rbi->pNextBlock)
++					{
++						RuntimeBlockInfo*& entry = rbi->pBranchBlock == nullptr ? rbi->pBranchBlock : rbi->pNextBlock;
++						entry = next.get();
++						next->AddRef(rbi);
++					}
++				}
++			}
++			else
++#endif
+ 			if (rbi->pBranchBlock != NULL)
+ 			{
+ 				rbi->pBranchBlock->RemRef(rbi);
+@@ -355,6 +385,9 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
+ void Sh4Recompiler::Reset(bool hard)
+ {
+ 	super::Reset(hard);
++	if (hard)
++		// in case ram base has changed
++		sh4Dynarec->init(*getContext(), codeBuffer);
+ 	ResetCache();
+ 	if (hard)
+ 		bm_Reset();
+diff --git a/core/hw/sh4/dyna/ssa_regalloc.h b/core/hw/sh4/dyna/ssa_regalloc.h
+index 93df07a..0bfdaf7 100644
+--- a/core/hw/sh4/dyna/ssa_regalloc.h
++++ b/core/hw/sh4/dyna/ssa_regalloc.h
+@@ -25,7 +25,9 @@
+ #include "ssa.h"
+ 
+ #include <deque>
++#include <algorithm>
+ #include <map>
++#include <set>
+ #include <vector>
+ 
+ #define ssa_printf(...) DEBUG_LOG(DYNAREC, __VA_ARGS__)
+@@ -147,6 +149,216 @@ public:
+ 		}
+ 	}
+ 
++	// Self-loop blocks ("the conditional branch at the end targets the block's
++	// own start"). PlanLoop() decides whether the block can iterate with its
++	// guest registers kept in host registers and, if so, gives every such
++	// register one host register for the whole block ("pinned"). A pinned
++	// register is never spilled, never hard flushed and never written back by
++	// the per-op logic, so the mapping at the back edge is the mapping at the
++	// loop head by construction. No moves are needed at the back edge.
++	//
++	// Registers touched by a wide (vector) operand are read and written
++	// through the context by the backend. They are left to the normal
++	// allocation: written back inside the iteration, reloaded on first use.
++	// So are the least used registers when there are more than fit.
++	//
++	// Must be called right after DoAlloc() and before any code is emitted.
++	// Returns LoopOk or the reason for rejecting. Emits nothing.
++	enum LoopPlanResult { LoopOk, LoopBadOp, LoopControlReg, LoopTooManyGregs, LoopTooManyFregs, LoopEmpty };
++
++	LoopPlanResult PlanLoop()
++	{
++		verify(reg_alloced.empty() && pinned.empty());
++		if (block == nullptr || block->oplist.empty())
++			return LoopEmpty;
++
++		struct RegUse { bool liveIn; bool written; u32 count; };
++		std::map<Sh4RegType, RegUse> uses;	// registers with a scalar operand, in guest register order
++		std::set<Sh4RegType> unpinned;		// registers left to the normal allocation
++
++		for (shil_opcode& op : block->oplist)
++		{
++			if (!IsLoopSafeOp(op.op))
++				return LoopBadOp;
++			const shil_param *sources[] = { &op.rs1, &op.rs2, &op.rs3 };
++			for (const shil_param *param : sources)
++			{
++				if (!param->is_reg())
++					continue;
++				for (u32 i = 0; i < param->count(); i++)
++				{
++					Sh4RegType reg = (Sh4RegType)(param->_reg + i);
++					if (IsLoopControlReg(reg))
++						return LoopControlReg;
++					if (param->count() > MaxVecSize)
++						unpinned.insert(reg);
++					else
++					{
++						auto it = uses.find(reg);
++						if (it == uses.end())
++							uses[reg] = { true, false, 1 };
++						else
++						{
++							if (!it->second.written)
++								it->second.liveIn = true;
++							it->second.count++;
++						}
++					}
++				}
++			}
++			const shil_param *dests[] = { &op.rd, &op.rd2 };
++			for (const shil_param *param : dests)
++			{
++				if (!param->is_reg())
++					continue;
++				// The backend keeps the delayed branch condition in its own register
++				if (op.op == shop_jcond && param == &op.rd)
++					continue;
++				for (u32 i = 0; i < param->count(); i++)
++				{
++					Sh4RegType reg = (Sh4RegType)(param->_reg + i);
++					if (IsLoopControlReg(reg))
++						return LoopControlReg;
++					if (param->count() > MaxVecSize)
++						unpinned.insert(reg);
++					else
++					{
++						auto it = uses.find(reg);
++						if (it == uses.end())
++							uses[reg] = { false, true, 1 };
++						else
++						{
++							it->second.written = true;
++							it->second.count++;
++						}
++					}
++				}
++			}
++		}
++
++		// Pin the most used registers of each class. Every unpinned scalar
++		// operand of a single op must still find a host register, so that
++		// many are held back. Unpinned registers are correct at the back
++		// edge without help: the normal rules store them inside the
++		// iteration and the code after the loop head loads them again.
++		bool anyPinned = false;
++		for (int cls = 0; cls < 2; cls++)
++		{
++			const bool floats = cls == 1;
++			const size_t pool = floats ? host_fregs.size() : host_gregs.size();
++			std::vector<Sh4RegType> order;
++			for (const auto& use : uses)
++				if (IsFloat(use.first) == floats && unpinned.count(use.first) == 0)
++					order.push_back(use.first);
++			std::stable_sort(order.begin(), order.end(), [&uses](Sh4RegType a, Sh4RegType b) {
++				return uses[a].count > uses[b].count;
++			});
++			for (;;)
++			{
++				size_t reserve = 0;
++				for (shil_opcode& op : block->oplist)
++				{
++					size_t need = 0;
++					const shil_param *params[] = { &op.rs1, &op.rs2, &op.rs3, &op.rd, &op.rd2 };
++					for (const shil_param *param : params)
++					{
++						if (!param->is_reg() || param->count() > MaxVecSize)
++							continue;
++						if (op.op == shop_jcond && param == &op.rd)
++							continue;
++						for (u32 i = 0; i < param->count(); i++)
++						{
++							Sh4RegType reg = (Sh4RegType)(param->_reg + i);
++							if (IsFloat(reg) == floats && unpinned.count(reg) != 0)
++								need++;
++						}
++					}
++					reserve = std::max(reserve, need);
++				}
++				if (order.size() + reserve <= pool)
++					break;
++				if (order.empty())
++					return floats ? LoopTooManyFregs : LoopTooManyGregs;
++				// Drop the least used one and try again
++				unpinned.insert(order.back());
++				order.pop_back();
++			}
++			anyPinned = anyPinned || !order.empty();
++		}
++		if (!anyPinned)
++			return LoopTooManyGregs;
++
++		for (const auto& use : uses)
++		{
++			const Sh4RegType reg = use.first;
++			if (unpinned.count(reg) != 0)
++				continue;
++			u32 host_reg;
++			if (IsFloat(reg))
++			{
++				host_reg = host_fregs.back();
++				host_fregs.pop_back();
++			}
++			else
++			{
++				host_reg = host_gregs.back();
++				host_gregs.pop_back();
++			}
++			reg_alloced[reg] = { host_reg, 0, false, false };
++			pinned[reg] = { use.second.liveIn, use.second.written };
++		}
++		return LoopOk;
++	}
++
++	// Emit the loads of the pinned registers whose entry value is read.
++	// Goes after the block's entry code, right before the loop head label.
++	void LoopPreload()
++	{
++		for (const auto& pin : pinned)
++		{
++			if (!pin.second.liveIn)
++				continue;
++			const u32 host_reg = reg_alloced[pin.first].host_reg;
++			if (IsFloat(pin.first))
++				Preload_FPU(pin.first, (nregf_t)host_reg);
++			else
++				Preload(pin.first, (nreg_t)host_reg);
++		}
++	}
++
++	// Emit the stores of every pinned register the block writes. Goes on the
++	// way out of the loop. Every op of the block has run at least once by
++	// then, so each of these host registers holds the current guest value.
++	void LoopWriteback()
++	{
++		for (const auto& pin : pinned)
++		{
++			if (!pin.second.written)
++				continue;
++			const u32 host_reg = reg_alloced[pin.first].host_reg;
++			if (IsFloat(pin.first))
++				Writeback_FPU(pin.first, (nregf_t)host_reg);
++			else
++				Writeback(pin.first, (nreg_t)host_reg);
++		}
++	}
++
++	bool IsPinned(Sh4RegType reg) const
++	{
++		return pinned.find(reg) != pinned.end();
++	}
++
++	// Host register of a pinned integer guest register
++	bool PinnedHostReg(Sh4RegType reg, nreg_t& host) const
++	{
++		if (IsFloat(reg) || !IsPinned(reg))
++			return false;
++		host = (nreg_t)reg_alloced.find(reg)->second.host_reg;
++		return true;
++	}
++
++	size_t PinnedCount() const { return pinned.size(); }
++
+ 	void OpEnd(shil_opcode* op)
+ 	{
+ 		for (Sh4RegType reg : pending_flushes)
+@@ -279,6 +491,10 @@ public:
+ 	void Cleanup() {
+ 		verify(final_opend || block->oplist.empty());
+ 		final_opend = false;
++		// Pinned registers were stored by LoopWriteback()
++		for (const auto& pin : pinned)
++			verify(!reg_alloced[pin.first].write_back);
++		pinned.clear();
+ 		FlushAllRegs(true);
+ 		verify(reg_alloced.empty());
+ 		verify(pending_flushes.empty());
+@@ -368,6 +584,7 @@ private:
+ 			WriteBackReg(reg->first, reg->second);
+ 			if (hard)
+ 			{
++				verify(pinned.empty() || !IsPinned(reg_num));
+ 				u32 host_reg = reg->second.host_reg;
+ 				reg_alloced.erase(reg);
+ 				if (IsFloat(reg_num))
+@@ -443,6 +660,10 @@ private:
+ 
+ 	bool NeedsWriteBack(Sh4RegType reg, u32 version)
+ 	{
++		// Stored on the way out of the loop only. PlanLoop() made sure no op
++		// of the block reads this register from the context.
++		if (IsPinned(reg))
++			return false;
+ 		for (size_t i = opnum + 1; i < block->oplist.size(); i++)
+ 		{
+ 			shil_opcode* op = &block->oplist[i];
+@@ -528,6 +749,8 @@ private:
+ 		{
+ 			if (IsFloat(reg.first) != freg)
+ 				continue;
++			if (IsPinned(reg.first))
++				continue;
+ 			// Don't spill already spilled regs
+ 			bool pending = false;
+ 			for (auto& pending_reg : pending_flushes)
+@@ -596,6 +819,46 @@ private:
+ 		}
+ 	}
+ 
++	// Ops the backend compiles without reading or writing scalar guest
++	// registers through the context, without leaving the block and without
++	// raising a guest exception when the MMU is off. fipr and ftrv use the
++	// context for their vector operands only: PlanLoop() does not pin those.
++	static bool IsLoopSafeOp(shilop op)
++	{
++		switch (op)
++		{
++		case shop_mov32: case shop_mov64:
++		case shop_jcond:
++		case shop_readm: case shop_writem: case shop_pref:
++		case shop_and: case shop_or: case shop_xor: case shop_not:
++		case shop_add: case shop_sub: case shop_neg:
++		case shop_shl: case shop_shr: case shop_sar: case shop_ror:
++		case shop_adc: case shop_sbc: case shop_negc:
++		case shop_rocl: case shop_rocr: case shop_swaplb: case shop_xtrct:
++		case shop_shld: case shop_shad:
++		case shop_ext_s8: case shop_ext_s16:
++		case shop_mul_u16: case shop_mul_s16: case shop_mul_i32:
++		case shop_mul_u64: case shop_mul_s64:
++		case shop_test: case shop_seteq: case shop_setge: case shop_setgt:
++		case shop_setae: case shop_setab:
++		case shop_fadd: case shop_fsub: case shop_fmul: case shop_fdiv:
++		case shop_fabs: case shop_fneg: case shop_fsqrt: case shop_fmac:
++		case shop_fsetgt: case shop_fseteq:
++		case shop_cvt_f2i_t: case shop_cvt_i2f_n: case shop_cvt_i2f_z:
++		case shop_fipr: case shop_ftrv:
++			return true;
++		default:
++			return false;
++		}
++	}
++
++	// Registers with side effects or a second meaning for the dispatcher
++	static bool IsLoopControlReg(Sh4RegType reg)
++	{
++		return reg == reg_sr_status || reg == reg_fpscr || reg == reg_old_fpscr || reg == reg_pc_dyn
++				|| (reg >= reg_r0_Bank && reg <= reg_r7_Bank);
++	}
++
+ 	static bool IsPreloadSafeOp(shilop op)
+ 	{
+ 		switch (op)
+@@ -740,6 +1003,11 @@ private:
+ 	std::deque<nregf_t> host_fregs;
+ 	std::vector<Sh4RegType> pending_flushes;
+ 	std::map<Sh4RegType, reg_alloc> reg_alloced;
++	struct pinned_reg {
++		bool liveIn;	// read before it is written: loaded ahead of the loop head
++		bool written;	// stored on the way out of the loop
++	};
++	std::map<Sh4RegType, pinned_reg> pinned;
+ 	int opnum = 0;
+ 
+ 	bool final_opend = false;
+diff --git a/core/hw/sh4/interpr/sh4_interpreter.cpp b/core/hw/sh4/interpr/sh4_interpreter.cpp
+index 54a2b02..b6660e4 100644
+--- a/core/hw/sh4/interpr/sh4_interpreter.cpp
++++ b/core/hw/sh4/interpr/sh4_interpreter.cpp
+@@ -98,10 +98,15 @@ void Sh4Interpreter::Step()
+ 
+ void Sh4Interpreter::Reset(bool hard)
+ {
++	ctx = &p_sh4rcb->cntx;
+ 	verify(!ctx->CpuRunning);
+ 
+ 	if (hard)
+ 	{
++		// in case ram base has changed
++		sh4cycles.init(ctx);
++		icache.init(ctx);
++		ocache.init(ctx);
+ 		int schedNext = ctx->sh4_sched_next;
+ 		memset(ctx, 0, sizeof(*ctx));
+ 		ctx->sh4_sched_next = schedNext;
+diff --git a/core/hw/sh4/modules/modules.h b/core/hw/sh4/modules/modules.h
+index 57244e2..ed932d5 100644
+--- a/core/hw/sh4/modules/modules.h
++++ b/core/hw/sh4/modules/modules.h
+@@ -110,6 +110,9 @@ public:
+ 	void reset();
+ 	void serialize(Serializer& ser);
+ 	void deserialize(Deserializer& deser);
++	void postDeserialize() {
++		updateBaudRate();
++	}
+ 
+ 	u8 SCFRDR2_read();
+ 	void SCFTDR2_write(u8 data);
+diff --git a/core/hw/sh4/modules/serial.cpp b/core/hw/sh4/modules/serial.cpp
+index aca43a0..a36d95b 100644
+--- a/core/hw/sh4/modules/serial.cpp
++++ b/core/hw/sh4/modules/serial.cpp
+@@ -441,7 +441,6 @@ void SCIFSerialPort::deserialize(Deserializer& deser)
+ 		transmitting = false;
+ 	}
+ 	SCIF_SCBRR2 &= 0xff;	// work around previous issues with dynarecs
+-	updateBaudRate();
+ }
+ 
+ struct PTYPipe : public SerialPort::Pipe
+diff --git a/core/hw/sh4/sh4_core_regs.cpp b/core/hw/sh4/sh4_core_regs.cpp
+index 7542f13..88c1405 100644
+--- a/core/hw/sh4/sh4_core_regs.cpp
++++ b/core/hw/sh4/sh4_core_regs.cpp
+@@ -131,6 +131,9 @@ static void setHostRoundingMode(u32 roundingMode, u32 denorm2zero)
+ //called when fpscr is changed and we must check for reg banks etc..
+ void DYNACALL Sh4Context::UpdateFPSCR(Sh4Context *ctx)
+ {
++	// The FPU exception cause field is cleared by the next FPU instruction on real hardware.
++	// FPU instructions don't update it here, so a cause bit written by the guest would stick forever.
++	ctx->fpscr.full &= ~0x3f000u;
+ 	if (ctx->fpscr.FR != ctx->old_fpscr.FR)
+ 		// FPU bank change
+ 		std::swap(ctx->xf, ctx->fr);
+diff --git a/core/hw/sh4/sh4_mmr.cpp b/core/hw/sh4/sh4_mmr.cpp
+index 69c7b00..3ba3940 100644
+--- a/core/hw/sh4/sh4_mmr.cpp
++++ b/core/hw/sh4/sh4_mmr.cpp
+@@ -725,6 +725,8 @@ void deserialize(Deserializer& deser)
+ 		p_sh4rcb->cntx.cycle_counter = SH4_TIMESLICE;
+ 
+ 	sh4_sched_deserialize(deser);
++	// let the serial port reschedule its callback after the scheduler has been deserialized
++	SCIFSerialPort::Instance().postDeserialize();
+ }
+ 
+ void serialize2(Serializer& ser)
+diff --git a/core/linux/common.cpp b/core/linux/common.cpp
+index 9e20784..7bd1327 100644
+--- a/core/linux/common.cpp
++++ b/core/linux/common.cpp
+@@ -180,10 +180,12 @@ void common_linux_setup()
+ void os_SetThreadName(const char *name)
+ {
+ #ifdef __linux__
+-	if (strlen(name) > 16)
++	// The kernel takes 15 characters plus the terminator; longer names fail with ERANGE.
++	char tmp[16];
++	if (strlen(name) > 15)
+ 	{
+-		static char tmp[17];
+-		strncpy(tmp, name, 16);
++		strncpy(tmp, name, 15);
++		tmp[15] = 0;
+ 		name = tmp;
+ 	}
+ 	pthread_setname_np(pthread_self(), name);
+diff --git a/core/oslib/thread_affinity.h b/core/oslib/thread_affinity.h
+new file mode 100644
+index 0000000..cfa3935
+--- /dev/null
++++ b/core/oslib/thread_affinity.h
+@@ -0,0 +1,49 @@
++#pragma once
++// Optional one-core placement of Flycast's three busy threads (config A35ThreadAffinity,
++// default off). cpu0 is left to device interrupts, audio and the GPU driver.
++#include "cfg/option.h"
++#if defined(FLYCAST_A35) && defined(__linux__)
++#include <sched.h>
++#include <unistd.h>
++#endif
++
++namespace oslib
++{
++enum class BusyThread { Render = 1, Aica = 2, Emu = 3 };
++
++#if defined(FLYCAST_A35) && defined(__linux__)
++inline thread_local cpu_set_t originalAffinity;
++inline thread_local bool affinityPinned = false;
++#endif
++
++inline void pinThisThread(BusyThread role, bool enabled)
++{
++#if defined(FLYCAST_A35) && defined(__linux__)
++	const int core = static_cast<int>(role);
++	if (affinityPinned || !enabled || sysconf(_SC_NPROCESSORS_CONF) != 4
++			|| sched_getaffinity(0, sizeof(originalAffinity), &originalAffinity) != 0
++			|| !CPU_ISSET(core, &originalAffinity))
++		return;
++	cpu_set_t set;
++	CPU_ZERO(&set);
++	CPU_SET(core, &set);
++	affinityPinned = sched_setaffinity(0, sizeof(set), &set) == 0;
++#endif
++}
++
++inline void pinThisThread(BusyThread role)
++{
++#if defined(FLYCAST_A35) && defined(__linux__)
++	pinThisThread(role, config::A35ThreadAffinity);
++#endif
++}
++
++// Threads made by a pinned thread inherit its single core; call before creating any.
++inline void unpinThisThread()
++{
++#if defined(FLYCAST_A35) && defined(__linux__)
++	if (affinityPinned && sched_setaffinity(0, sizeof(originalAffinity), &originalAffinity) == 0)
++		affinityPinned = false;
++#endif
++}
++}
+diff --git a/core/rec-ARM64/rec_arm64.cpp b/core/rec-ARM64/rec_arm64.cpp
+index 427be06..aa7abdd 100644
+--- a/core/rec-ARM64/rec_arm64.cpp
++++ b/core/rec-ARM64/rec_arm64.cpp
+@@ -57,6 +57,11 @@ struct DynaRBI : RuntimeBlockInfo
+ 	Condition exitFlags = al;
+ 	bool dynamicLink = false;
+ 	bool inlineDispatch = false;
++	// Self-loop block: offsets from the start of the block's code.
++	// loopEdgeOffset is the one instruction that is patched when the block
++	// is linked to or unlinked from itself. 0 if not a self-loop block.
++	u32 loopEdgeOffset = 0;
++	u32 loopLeaveOffset = 0;
+ #endif
+ 
+ private:
+@@ -67,6 +72,31 @@ private:
+ static u64 jmp_stack;
+ static Arm64UnwindInfo unwinder;
+ 
++#ifdef FLYCAST_A35_FIGHT_JIT
++// Self-loop statistics. Blocks are counted when compiled. Iterations are
++// counted by generated code when Sh4SelfLoops is 2.
++struct SelfLoopStats
++{
++	u64 candidates;		// blocks whose conditional branch targets their own start
++	u64 compiled;		// compiled as in-register loops
++	u64 notEligible;	// unprotected page, temp block, cycle count, size
++	u64 rejected[6];	// by RegAlloc::LoopPlanResult
++	u64 pinnedRegs;		// sum over compiled loop blocks
++	u64 iterations;		// back edges taken with registers kept
++};
++static SelfLoopStats selfLoopStats;
++
++void dumpArm64SelfLoopStats(FILE *file)
++{
++	const SelfLoopStats& s = selfLoopStats;
++	fprintf(file, "selfloops: candidates %llu compiled %llu not_eligible %llu bad_op %llu control_reg %llu"
++			" too_many_gregs %llu too_many_fregs %llu pinned_regs %llu iterations %llu\n",
++			(unsigned long long)s.candidates, (unsigned long long)s.compiled, (unsigned long long)s.notEligible,
++			(unsigned long long)s.rejected[1], (unsigned long long)s.rejected[2], (unsigned long long)s.rejected[3],
++			(unsigned long long)s.rejected[4], (unsigned long long)s.pinnedRegs, (unsigned long long)s.iterations);
++}
++#endif
++
+ static void (*mainloop)(void *context);
+ static void (*handleException)();
+ 
+@@ -372,6 +402,32 @@ public:
+ 		// run register allocator
+ 		regalloc.DoAlloc(block);
+ 
++#ifdef FLYCAST_A35_FIGHT_JIT
++		// A block that branches back to its own start can iterate with its
++		// guest registers left in host registers. Not for blocks that compare
++		// their guest code at entry (the back edge would skip the compare).
++		bool selfLoop = false;
++		if (config::Sh4SelfLoops != 0 && block->self_loop && !mmu_enabled())
++		{
++			selfLoopStats.candidates++;
++			if (!optimise || force_checks || !usesCycleRegister() || block->temp_block
++					|| block->guest_cycles >= 4096 || block->oplist.size() > 96)
++				selfLoopStats.notEligible++;
++			else
++			{
++				const auto plan = regalloc.PlanLoop();
++				selfLoopStats.rejected[plan]++;
++				selfLoop = plan == Arm64RegAlloc::LoopOk;
++				if (selfLoop)
++				{
++					selfLoopStats.compiled++;
++					selfLoopStats.pinnedRegs += regalloc.PinnedCount();
++				}
++			}
++		}
++		Label loopHead;
++#endif
++
+ 		// scheduler
+ 		const Register& cycles = usesCycleRegister() ? w26 : w1;
+ 		if (!usesCycleRegister())
+@@ -411,14 +467,26 @@ public:
+ #ifdef FLYCAST_A35
+ 		// Issue the block's first guest register loads back to back so the
+ 		// in-order pipeline overlaps their latency.
++#ifdef FLYCAST_A35_FIGHT_JIT
++		if (selfLoop)
++		{
++			// Entry only: the back edge jumps to loopHead with these loaded
++			regalloc.LoopPreload();
++			Bind(&loopHead);
++		}
++		else
++#endif
+ 		if (optimise && useAuditJit(PreloadLiveIns))
+ 			regalloc.PreloadLiveIns(8, 2, 2);
+ #endif
+ 
+ #ifdef FLYCAST_A35_FIGHT_JIT
+-		const bool keepBranchState = config::Sh4BranchState && !mmu_enabled();
++		// A self-loop always keeps the delayed branch condition in w29: the
++		// synthetic pc_dyn register is then never allocated or stored.
++		const bool keepBranchState = (config::Sh4BranchState || selfLoop) && !mmu_enabled();
+ 		auto& armBlock = *static_cast<DynaRBI *>(block);
+ 		armBlock.dynamicLink = config::Sh4DynamicLink && !mmu_enabled();
++		block->twoEntryDispatch = armBlock.dynamicLink && config::Sh4TwoEntryDispatch;
+ 		armBlock.inlineDispatch = useAuditJit(InlineDispatch) && !mmu_enabled();
+ 		// In a non-delayed conditional block the final comparison can feed
+ 		// the exit directly. The allocator still writes the architectural T bit.
+@@ -1365,6 +1433,10 @@ public:
+ 			}
+ 			regalloc.OpEnd(&op);
+ 		}
++#ifdef FLYCAST_A35_FIGHT_JIT
++		if (selfLoop)
++			genLoopBackEdge(armBlock, loopHead);
++#endif
+ 		regalloc.Cleanup();
+ 
+ 		block->relink_offset = (u32)GetBuffer()->GetCursorOffset();
+@@ -1390,6 +1462,88 @@ public:
+ 		jitWriteProtect(codeBuffer, true);
+ 	}
+ 
++#ifdef FLYCAST_A35_FIGHT_JIT
++	// End of a self-loop block's body. Flags and w29 still hold the branch
++	// condition. Layout:
++	//     branch not taken        -> leave
++	//     cycle budget used up    -> leave
++	//   edge:
++	//     sub w26, w26, #cycles      (b leave while not linked to itself)
++	//     b loopHead
++	//   leave:
++	//     store the pinned registers
++	//     (the normal, relinkable exit code follows and tests the condition again)
++	// Nothing here changes the flags or w29, so the exit code sees them as usual.
++	// The budget test and the subtraction are the block entry's own: guest
++	// time advances exactly as it does when the block is entered each time.
++	void genLoopBackEdge(DynaRBI& armBlock, Label& loopHead)
++	{
++		Label leave;
++		const bool takenWhenSet = (block->BlockType & 1) != 0;
++		if (armBlock.exitFlags != al)
++			B(&leave, takenWhenSet ? InvertCondition(armBlock.exitFlags) : armBlock.exitFlags);
++		else
++		{
++			Register condition = w29;
++			if (!block->has_jcond)
++			{
++				eReg host;
++				if (regalloc.PinnedHostReg(reg_sr_T, host))
++					condition = Register(host, 32);
++				else
++				{
++					// T is not touched by this block, or only through the context
++					condition = w11;
++					Ldr(condition, sh4_context_mem_operand(&sh4ctx.sr.T));
++				}
++			}
++			if (takenWhenSet)
++				Tbz(condition, 0, &leave);
++			else
++				Tbnz(condition, 0, &leave);
++		}
++		Tbnz(w26, 31, &leave);
++
++		armBlock.loopEdgeOffset = (u32)GetBuffer()->GetCursorOffset();
++		auto *edge = GetCursorAddress<Instruction *>();
++		// Not linked yet: the first taken exit goes through the link stub,
++		// which sets pBranchBlock and calls Relink(), which patches this.
++		B(&leave);
++		EnsureCodeSize(edge, 1);
++		if (config::Sh4SelfLoops == 2)
++		{
++			Mov(x9, reinterpret_cast<uintptr_t>(&selfLoopStats.iterations));
++			Ldr(x10, MemOperand(x9));
++			Add(x10, x10, 1);
++			Str(x10, MemOperand(x9));
++		}
++		B(&loopHead);
++
++		Bind(&leave);
++		armBlock.loopLeaveOffset = (u32)GetBuffer()->GetCursorOffset();
++		regalloc.LoopWriteback();
++	}
++
++public:
++	// Rewrite the back edge instruction of a self-loop block. The loop only
++	// runs in registers while the block is linked to itself, so discarding
++	// the block (code page written, cache flush) ends it at the next back
++	// edge, the same point where a linked block stops being re-entered.
++	void PatchLoopEdge(DynaRBI *rbi)
++	{
++		auto *edge = GetCursorAddress<Instruction *>();
++		if (rbi->pBranchBlock == rbi)
++			Sub(w26, w26, rbi->guest_cycles);
++		else
++		{
++			Label leave;
++			BindToOffset(&leave, (ptrdiff_t)rbi->loopLeaveOffset - (ptrdiff_t)rbi->loopEdgeOffset);
++			B(&leave);
++		}
++		EnsureCodeSize(edge, 1);
++	}
++#endif
++
+ 	void canonStart(const shil_opcode *op)
+ 	{
+ 		CC_pars.clear();
+@@ -1813,17 +1967,20 @@ public:
+ #if defined(FLYCAST_A35_FIGHT_JIT) && !defined(NO_BLOCK_LINKING)
+ 			if (static_cast<DynaRBI *>(block)->dynamicLink)
+ 			{
+-				const bool perSite = static_cast<DynaRBI *>(block)->inlineDispatch;
++				const bool perSite = block->twoEntryDispatch || static_cast<DynaRBI *>(block)->inlineDispatch;
+ 				auto *start = GetCursorAddress<Instruction *>();
+ 				if (sh4ctx.CpuRunning && block->relink_data == 0)
+ 				{
+-					if (block->pBranchBlock != nullptr)
++					RuntimeBlockInfo *second = block->twoEntryDispatch ? block->pNextBlock : nullptr;
++					for (RuntimeBlockInfo *target : { block->pBranchBlock, second })
+ 					{
++						if (target == nullptr)
++							continue;
+ 						Label miss;
+-						Mov(w0, block->pBranchBlock->vaddr);
++						Mov(w0, target->vaddr);
+ 						Cmp(w29, w0);
+ 						B(&miss, ne);
+-						GenBranch((DynaCode *)block->pBranchBlock->code);
++						GenBranch((DynaCode *)target->code);
+ 						Bind(&miss);
+ 					}
+ 					GenCall(linkBlockGenericStub);
+@@ -1837,7 +1994,8 @@ public:
+ 				}
+ 				// Leave room for a guarded target after the first visit, or for
+ 				// the inline dispatch once the site is polymorphic.
+-				EnsureCodeSize(start, perSite ? dynamicExitSize : 6);
++				const int exitSize = block->twoEntryDispatch ? 12 : (perSite ? dynamicExitSize : 6);
++				EnsureCodeSize(start, exitSize);
+ 				break;
+ 			}
+ #endif
+@@ -3253,6 +3411,15 @@ u32 DynaRBI::Relink()
+ 	u32 code_size = compiler->RelinkBlock(this);
+ 	compiler->Finalize(true);
+ 	delete compiler;
++#ifdef FLYCAST_A35_FIGHT_JIT
++	if (loopEdgeOffset != 0)
++	{
++		compiler = new Arm64Assembler(sh4ctx, codeBuffer, (u8 *)this->code + loopEdgeOffset);
++		compiler->PatchLoopEdge(this);
++		compiler->Finalize(true);
++		delete compiler;
++	}
++#endif
+ 	jitWriteProtect(codeBuffer, true);
+ 
+ 	return code_size;
+diff --git a/core/rend/sorter.cpp b/core/rend/sorter.cpp
+index 787fba0..416ddde 100644
+--- a/core/rend/sorter.cpp
++++ b/core/rend/sorter.cpp
+@@ -18,8 +18,10 @@
+ 
+ #include <cstring>
+ 
+-// Vulkan and DirectX use the color values of the first vertex for flat shaded triangle strips.
+-// On Dreamcast the last vertex is the provoking one so we must copy it onto the first.
++// Vulkan and DirectX use the color values of the first vertex for flat shaded triangles.
++// On Dreamcast the last vertex is the provoking one, so for strips we copy its colors onto the
++// first vertex, and for the depth-sorted triangle list we rotate each triangle's indices instead
++// (the sorted list shares vertices between triangles, so copying would corrupt neighbors).
+ void setFirstProvokingVertex(rend_context& rendContext)
+ {
+ 	auto setProvokingVertex = [&rendContext](const std::vector<PolyParam>& list) {
+@@ -62,18 +64,22 @@ void setFirstProvokingVertex(rend_context& rendContext)
+ 	}
+ 	else
+ 	{
++		// Sorted triangles share vertices (tri0=(P0,P1,P2), tri1=(P2,P1,P3)), and
++		// they're processed in depth order, so copying colors can overwrite a
++		// source before it's read. Each triangle owns its 3 index slots though:
++		// rotate (a,b,c) -> (c,a,b), which keeps the winding and puts the
++		// provoking vertex first.
+ 		for (const SortedTriangle& tri : rendContext.sortedTriangles)
+ 		{
+ 			if (rendContext.global_param_tr[tri.polyIndex].pcw.Gouraud)
+ 				continue;
+ 			for (u32 i = 0; i + 2 < tri.count; i += 3)
+ 			{
+-				Vertex& vertex = rendContext.verts[rendContext.idx[tri.first + i]];
+-				Vertex& lastVertex = rendContext.verts[rendContext.idx[tri.first + i + 2]];
+-				memcpy(vertex.col, lastVertex.col, sizeof(vertex.col));
+-				memcpy(vertex.spc, lastVertex.spc, sizeof(vertex.spc));
+-				memcpy(vertex.col1, lastVertex.col1, sizeof(vertex.col1));
+-				memcpy(vertex.spc1, lastVertex.spc1, sizeof(vertex.spc1));
++				u32 *idx = &rendContext.idx[tri.first + i];
++				const u32 last = idx[2];
++				idx[2] = idx[1];
++				idx[1] = idx[0];
++				idx[0] = last;
+ 			}
+ 		}
+ 	}
+diff --git a/core/rend/vulkan/commandpool.cpp b/core/rend/vulkan/commandpool.cpp
+index a6acbe2..29be61a 100644
+--- a/core/rend/vulkan/commandpool.cpp
++++ b/core/rend/vulkan/commandpool.cpp
+@@ -44,7 +44,7 @@ void CommandPool::Init(size_t chainSize)
+ 	inFlightBuffers.resize(chainSize);
+ 	inFlightObjects.resize(chainSize);
+ #ifdef FLYCAST_A35_MALI
+-	if (config::MaliTiming)
++	if (config::MaliTiming || config::MaliDynRes)
+ 	{
+ 		const auto context = VulkanContext::Instance();
+ 		const auto physical = context->GetPhysicalDevice();
+@@ -95,22 +95,28 @@ void CommandPool::BeginFrame()
+ 	vk::Result res = device.waitForFences(fences[index].get(), true, UINT64_MAX);
+ #ifdef FLYCAST_A35_MALI
+ 	if (waitStart != 0)
+-	{
+ 		__android_log_print(ANDROID_LOG_INFO, "FlycastVulkanWait", "command_fence_us=%llu",
+ 				(unsigned long long)(gpu_probe::nowUs() - waitStart));
+-		if (gpuQueries && pendingGpuPass[index] != nullptr)
++	if (gpuQueries && pendingGpuPass[index] != nullptr)
++	{
++		std::array<u64, 2> timestamps;
++		const vk::Result query = device.getQueryPoolResults(*gpuQueries, index * 2, timestamps.size(),
++				sizeof(timestamps), timestamps.data(), sizeof(u64), vk::QueryResultFlagBits::e64);
++		if (query == vk::Result::eSuccess)
+ 		{
+-			std::array<u64, 2> timestamps;
+-			const vk::Result query = device.getQueryPoolResults(*gpuQueries, index * 2, timestamps.size(),
+-					sizeof(timestamps), timestamps.data(), sizeof(u64), vk::QueryResultFlagBits::e64);
+-			if (query == vk::Result::eSuccess)
+-			{
+-				const u64 ticks = (timestamps[1] - timestamps[0]) & gpuTimestampMask;
++			const u64 ticks = (timestamps[1] - timestamps[0]) & gpuTimestampMask;
++			const double microseconds = ticks * (double)gpuNanosecondsPerTick / 1000;
++			if (config::MaliTiming)
+ 				__android_log_print(ANDROID_LOG_INFO, "FlycastVulkanGpu", "pass=%s gpu_us=%.2f", pendingGpuPass[index],
+-						ticks * (double)gpuNanosecondsPerTick / 1000);
++						microseconds);
++			// Screen passes are named "screen-clear" and "screen-load"
++			if (pendingGpuPass[index][0] == 's' && microseconds < 1000000.0)
++			{
++				lastScreenPassUs = (u32)microseconds;
++				screenPassSerial++;
+ 			}
+-			pendingGpuPass[index] = nullptr;
+ 		}
++		pendingGpuPass[index] = nullptr;
+ 	}
+ #endif
+ 	if (res != vk::Result::eSuccess)
+@@ -127,7 +133,7 @@ void CommandPool::BeginFrame()
+ #ifdef FLYCAST_A35_MALI
+ void CommandPool::StartGpuTimer(vk::CommandBuffer buffer, const char *pass)
+ {
+-	if (gpuQueries && config::MaliTiming)
++	if (gpuQueries && (config::MaliTiming || config::MaliDynRes))
+ 	{
+ 		buffer.resetQueryPool(*gpuQueries, index * 2, 2);
+ 		buffer.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *gpuQueries, index * 2);
+diff --git a/core/rend/vulkan/commandpool.h b/core/rend/vulkan/commandpool.h
+index bb135d5..973d779 100644
+--- a/core/rend/vulkan/commandpool.h
++++ b/core/rend/vulkan/commandpool.h
+@@ -36,6 +36,11 @@ public:
+ #ifdef FLYCAST_A35_MALI
+ 	void StartGpuTimer(vk::CommandBuffer buffer, const char *pass);
+ 	void StopGpuTimer(vk::CommandBuffer buffer);
++	// Last finished screen pass. Returns a counter that changes with every new result.
++	u32 GetLastScreenPass(u32& microseconds) const {
++		microseconds = lastScreenPassUs;
++		return screenPassSerial;
++	}
+ #endif
+ 
+ 	int GetIndex() const {
+@@ -63,5 +68,7 @@ private:
+ 	std::vector<const char *> pendingGpuPass;
+ 	u64 gpuTimestampMask = 0;
+ 	float gpuNanosecondsPerTick = 0;
++	u32 lastScreenPassUs = 0;
++	u32 screenPassSerial = 0;
+ #endif
+ };
+diff --git a/core/rend/vulkan/drawer.cpp b/core/rend/vulkan/drawer.cpp
+index b64739e..413495b 100644
+--- a/core/rend/vulkan/drawer.cpp
++++ b/core/rend/vulkan/drawer.cpp
+@@ -21,6 +21,10 @@
+ #include "drawer.h"
+ #include "hw/pvr/pvr_mem.h"
+ #include "rend/sorter.h"
++#ifdef FLYCAST_A35_MALI
++#include <android/log.h>
++#include <chrono>
++#endif
+ 
+ TileClipping BaseDrawer::SetTileClip(vk::CommandBuffer cmdBuffer, u32 val, vk::Rect2D& clipRect)
+ {
+@@ -463,6 +467,8 @@ vk::CommandBuffer TextureDrawer::BeginRenderPass()
+ 		depthAttachment->Init(width, height, GetContext()->GetDepthFormat(),
+ 				vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eTransientAttachment,
+ 				"RTT DEPTH ATTACHMENT");
++		setImageLayout(commandBuffer, depthAttachment->GetImage(), GetContext()->GetDepthFormat(),
++				1, vk::ImageLayout::eUndefined, vk::ImageLayout::eDepthStencilAttachmentOptimal);
+ 	}
+ 	vk::Image colorImage;
+ 	vk::ImageView colorImageView;
+@@ -706,11 +712,132 @@ void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderMan
+ 	Drawer::Init(samplerManager, screenPipelineManager.get());
+ }
+ 
++#ifdef FLYCAST_A35_MALI
++namespace
++{
++// Game pass size in eighths of the full width and height. Width goes first:
++// the Dreamcast itself often rendered narrow and stretched, and it blurs less.
++struct DynResStep
++{
++	u8 width;
++	u8 height;
++};
++constexpr DynResStep dynResLadder[] = {
++		{ 8, 8 },	// 640x480	100 % of the pixels
++		{ 7, 8 },	// 560x480	87.5 %
++		{ 6, 8 },	// 480x480	75 %
++		{ 6, 6 },	// 480x360	56 %
++		{ 5, 5 },	// 400x300	39 %
++		{ 4, 4 },	// 320x240	25 %
++};
++constexpr int dynResSteps = (int)std::size(dynResLadder);
++// Part of the pass time that does not shrink with the pixel count (vertex and tiling work). Estimate.
++constexpr float dynResFixedUs = 4000.f;
++// Frames to wait after a change: results arrive two frames late
++constexpr int dynResHoldOff = 4;
++constexpr int dynResDownAfter = 2;
++constexpr int dynResUpAfter = 45;
++
++float dynResPixels(int step) {
++	return dynResLadder[step].width * dynResLadder[step].height / 64.f;
++}
++}
++
++void ScreenDrawer::chooseRenderExtent()
++{
++	renderExtent = viewport;
++	// Widescreen sets its scissor from the full size, rotation swaps the axes and
++	// framebuffer emulation reads the whole image back: leave those alone.
++	if (emulateFramebuffer || config::Widescreen || config::Rotate90)
++	{
++		dynStep = 0;
++		return;
++	}
++	if (!config::MaliDynRes)
++	{
++		dynStep = 0;
++		const int percent = std::min(std::max((int)config::MaliRenderWidth, 50), 100);
++		if (percent < 100)
++			renderExtent.width = std::min(viewport.width, std::max(2u, (viewport.width * percent / 100 + 1) & ~1u));
++		return;
++	}
++
++	const u64 now = std::chrono::duration_cast<std::chrono::microseconds>(
++			std::chrono::steady_clock::now().time_since_epoch()).count();
++	if (dynLastFrameUs != 0)
++	{
++		const float interval = std::min((float)(now - dynLastFrameUs), 100000.f);
++		dynFrameIntervalUs = dynFrameIntervalUs == 0.f ? interval : dynFrameIntervalUs * 0.875f + interval * 0.125f;
++	}
++	dynLastFrameUs = now;
++
++	const int floorStep = std::min(std::max((int)config::MaliDynResFloor, 0), dynResSteps - 1);
++	u32 passUs;
++	const u32 serial = commandPool->GetLastScreenPass(passUs);
++	if (dynHoldOff > 0)
++	{
++		dynHoldOff--;
++		dynSerial = serial;
++	}
++	else if (serial != dynSerial)
++	{
++		dynSerial = serial;
++		// A game known to run at half the refresh rate has twice the time
++		float budget = (float)std::max((int)config::MaliDynResBudget, 2000);
++		if (rendContext->swapInterval >= 2)
++			budget *= 2.f;
++		// Only shrink when the GPU pass fills most of the time between two frames.
++		// If the emulated CPU is the limit, a smaller picture would cost quality and gain nothing.
++		const bool gpuBound = dynFrameIntervalUs == 0.f || passUs > dynFrameIntervalUs * 0.8f;
++		const int oldStep = dynStep;
++		if (passUs > budget && gpuBound)
++		{
++			dynUnder = 0;
++			if (++dynOver >= dynResDownAfter && dynStep < floorStep)
++				dynStep++;
++		}
++		else
++		{
++			dynOver = 0;
++			if (dynStep > 0)
++			{
++				const float scaled = std::max(passUs - dynResFixedUs, 0.f) * dynResPixels(dynStep - 1) / dynResPixels(dynStep);
++				if (dynResFixedUs + scaled < budget * 0.85f)
++				{
++					if (++dynUnder >= dynResUpAfter)
++						dynStep--;
++				}
++				else {
++					dynUnder = 0;
++				}
++			}
++		}
++		if (dynStep != oldStep)
++		{
++			dynOver = 0;
++			dynUnder = 0;
++			dynHoldOff = dynResHoldOff;
++			if (config::MaliTiming)
++				__android_log_print(ANDROID_LOG_INFO, "FlycastVulkanDynRes", "step=%d was=%d gpu_us=%u budget_us=%.0f interval_us=%.0f",
++						dynStep, oldStep, passUs, budget, dynFrameIntervalUs);
++		}
++	}
++	dynStep = std::min(dynStep, floorStep);
++	renderExtent.width = std::min(viewport.width, std::max(2u, (viewport.width * dynResLadder[dynStep].width / 8 + 1) & ~1u));
++	renderExtent.height = std::min(viewport.height, std::max(2u, viewport.height * dynResLadder[dynStep].height / 8));
++}
++#endif
++
+ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
+ {
+ 	if (!renderPassStarted)
+ 	{
+ 		NewImage();
++#ifdef FLYCAST_A35_MALI
++		chooseRenderExtent();
++#else
++		renderExtent = viewport;
++#endif
+ 		frameRendered = false;
+ 		vk::CommandBuffer commandBuffer = commandPool->Allocate(true);
+ 		commandBuffer.begin(vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
+@@ -725,6 +852,12 @@ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
+ 
+ 		bool clear = clearNeeded[GetCurrentImage()] || rendContext->clearFramebuffer;
+ #ifdef FLYCAST_A35_MALI
++		// What this attachment holds was drawn at another size: it cannot be reused
++		if (drawnExtents.size() != colorAttachments.size())
++			drawnExtents.assign(colorAttachments.size(), vk::Extent2D());
++		if (drawnExtents[GetCurrentImage()] != renderExtent)
++			clear = true;
++		drawnExtents[GetCurrentImage()] = renderExtent;
+ 		// This DOA2 trial can clear the screen attachment before drawing.
+ 		// Keep guest framebuffer contents for other titles.
+ 		if (config::MaliClearFrame && !emulateFramebuffer && settings.content.gameId == "RDC-0140")
+@@ -737,15 +870,20 @@ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
+ 		commandPool->StartGpuTimer(commandBuffer, renderPass == *renderPassClear ? "screen-clear" : "screen-load");
+ #endif
+ 		commandBuffer.beginRenderPass(vk::RenderPassBeginInfo(renderPass, *framebuffers[GetCurrentImage()],
+-				vk::Rect2D( { 0, 0 }, viewport), clear_colors), vk::SubpassContents::eInline);
++				vk::Rect2D( { 0, 0 }, renderExtent), clear_colors), vk::SubpassContents::eInline);
+ 		currentCommandBuffer = commandBuffer;
+ 		renderPassStarted = true;
+ 	}
+-	currentCommandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)viewport.width, (float)viewport.height, UseHwDepth() ? 0.f : 1.f, UseHwDepth() ? 1.f : 0.f));
++	currentCommandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)renderExtent.width, (float)renderExtent.height, UseHwDepth() ? 0.f : 1.f, UseHwDepth() ? 1.f : 0.f));
+ 
+-	matrices.CalcMatrices(rendContext, viewport.width, viewport.height);
++	matrices.CalcMatrices(rendContext, renderExtent.width, renderExtent.height);
+ 
+-	SetBaseScissor(viewport);
++	SetBaseScissor(renderExtent);
++	// Nothing may be drawn outside the render area of the pass
++	baseScissor.extent.width = std::min(baseScissor.extent.width,
++			renderExtent.width - std::min((u32)baseScissor.offset.x, renderExtent.width));
++	baseScissor.extent.height = std::min(baseScissor.extent.height,
++			renderExtent.height - std::min((u32)baseScissor.offset.y, renderExtent.height));
+ 	currentCommandBuffer.setScissor(0, baseScissor);
+ 
+ 	return currentCommandBuffer;
+diff --git a/core/rend/vulkan/drawer.h b/core/rend/vulkan/drawer.h
+index 7f770e2..4f5c778 100644
+--- a/core/rend/vulkan/drawer.h
++++ b/core/rend/vulkan/drawer.h
+@@ -315,8 +315,21 @@ public:
+ 		if (!frameRendered)
+ 			return false;
+ 		frameRendered = false;
++#ifdef FLYCAST_A35_MALI
++		// The game pass may have used only the top-left part of the attachment.
++		// Stop half a texel short so the linear filter never reads outside it.
++		float uMax = 1.f;
++		float vMax = 1.f;
++		if (renderExtent.width < viewport.width)
++			uMax = (renderExtent.width - 0.5f) / viewport.width;
++		if (renderExtent.height < viewport.height)
++			vMax = (renderExtent.height - 0.5f) / viewport.height;
++		GetContext()->PresentFrame(colorAttachments[GetCurrentImage()]->GetImage(),
++				colorAttachments[GetCurrentImage()]->GetImageView(), viewport, aspectRatio, uMax, vMax);
++#else
+ 		GetContext()->PresentFrame(colorAttachments[GetCurrentImage()]->GetImage(),
+ 				colorAttachments[GetCurrentImage()]->GetImageView(), viewport, aspectRatio);
++#endif
+ 
+ 		return true;
+ 	}
+@@ -340,6 +353,22 @@ private:
+ 	bool frameRendered = false;
+ 	float aspectRatio = 0.f;
+ 	bool emulateFramebuffer = false;
++	// Part of the attachments used by the current game pass. Equal to viewport unless
++	// rend.MaliDynRes or rend.MaliRenderWidth reduce it.
++	vk::Extent2D renderExtent;
++#ifdef FLYCAST_A35_MALI
++	void chooseRenderExtent();
++
++	// Size last drawn into each colour attachment
++	std::vector<vk::Extent2D> drawnExtents;
++	int dynStep = 0;
++	int dynOver = 0;
++	int dynUnder = 0;
++	int dynHoldOff = 0;
++	u32 dynSerial = 0;
++	u64 dynLastFrameUs = 0;
++	float dynFrameIntervalUs = 0.f;
++#endif
+ };
+ 
+ class TextureDrawer : public Drawer
+diff --git a/core/rend/vulkan/oit/oit_buffer.h b/core/rend/vulkan/oit/oit_buffer.h
+index 8d19fb0..354af6b 100644
+--- a/core/rend/vulkan/oit/oit_buffer.h
++++ b/core/rend/vulkan/oit/oit_buffer.h
+@@ -84,8 +84,18 @@ public:
+ 
+ 	void ResetPixelCounter(vk::CommandBuffer commandBuffer)
+ 	{
++		// Previous render passes and frames in flight must be done with the counter
++		vk::BufferMemoryBarrier barrier(vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eTransferWrite,
++				vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *pixelCounter->buffer, 0, vk::WholeSize);
++		commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eTransfer,
++				{}, nullptr, barrier, nullptr);
+     	vk::BufferCopy copy(0, 0, sizeof(int));
+     	commandBuffer.copyBuffer(*pixelCounterReset->buffer, *pixelCounter->buffer, copy);
++		// The reset must be visible to the fragment shaders of the next render pass
++		barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
++		barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
++		commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader,
++				{}, nullptr, barrier, nullptr);
+ 	}
+ 
+ 	void Term()
+diff --git a/core/rend/vulkan/oit/oit_drawer.h b/core/rend/vulkan/oit/oit_drawer.h
+index 7ea1a56..5937a72 100644
+--- a/core/rend/vulkan/oit/oit_drawer.h
++++ b/core/rend/vulkan/oit/oit_drawer.h
+@@ -231,7 +231,7 @@ protected:
+ 	vk::CommandBuffer NewFrame() override;
+ 	vk::Framebuffer getFramebuffer(int renderPass, int renderPassCount) override;
+ 	vk::ImageLayout getAttachmentInitialLayout() override {
+-		return config::RenderToTextureBuffer ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::eShaderReadOnlyOptimal;
++		return vk::ImageLayout::eShaderReadOnlyOptimal;
+ 	}
+ 
+ private:
+diff --git a/core/rend/vulkan/oit/oit_renderpass.cpp b/core/rend/vulkan/oit/oit_renderpass.cpp
+index de4c15a..6ca63bb 100644
+--- a/core/rend/vulkan/oit/oit_renderpass.cpp
++++ b/core/rend/vulkan/oit/oit_renderpass.cpp
+@@ -77,11 +77,37 @@ vk::UniqueRenderPass RenderPasses::MakeRenderPass(bool initial, bool last, bool
+     std::vector<vk::SubpassDependency> dependencies = GetSubpassDependencies();
+     dependencies.emplace_back(vk::SubpassExternal, 1, vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eColorAttachmentOutput,
+     		vk::AccessFlagBits::eInputAttachmentRead, vk::AccessFlagBits::eColorAttachmentWrite, vk::DependencyFlagBits::eByRegion);
++    // The OP+PT color and depth/stencil attachments and the OIT storage buffers are shared by consecutive
++    // render passes and by all the frames in flight. Previous reads (input attachments) and writes (color, depth, a-buffers)
++    // must be done before these attachments are cleared or loaded and the a-buffers are written again.
++    // Attachments 1 and 2 are first used in subpass 0 and depth attachment 3 in subpass 1.
++    constexpr vk::PipelineStageFlags oitStages = vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests
++			| vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eColorAttachmentOutput;
++    for (u32 subpass : { 0u, 1u })
++		dependencies.emplace_back(vk::SubpassExternal, subpass, oitStages, oitStages,
++				vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eDepthStencilAttachmentWrite | vk::AccessFlagBits::eShaderWrite,
++				vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite
++					| vk::AccessFlagBits::eDepthStencilAttachmentRead | vk::AccessFlagBits::eDepthStencilAttachmentWrite
++					| vk::AccessFlagBits::eInputAttachmentRead | vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite);
++    // Attachment 0 is first used in subpass 2. With multiple render passes, it was the OP+PT color attachment
++    // of the previous render pass (written as color and read as input attachment).
++    dependencies.emplace_back(vk::SubpassExternal, 2,
++			vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eColorAttachmentOutput,
++			vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eColorAttachmentOutput,
++			vk::AccessFlagBits::eColorAttachmentWrite,
++			vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite);
+     dependencies.emplace_back(0, 1, vk::PipelineStageFlagBits::eLateFragmentTests, vk::PipelineStageFlagBits::eFragmentShader,
+     		vk::AccessFlagBits::eDepthStencilAttachmentRead | vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+ 			vk::AccessFlagBits::eInputAttachmentRead | vk::AccessFlagBits::eShaderRead, vk::DependencyFlagBits::eByRegion);
+-    dependencies.emplace_back(1, 2, vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eFragmentShader,
+-    		vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eInputAttachmentRead, vk::DependencyFlagBits::eByRegion);
++    // Chains the external dependency above with the OP+PT color attachment transition to subpass 2
++    dependencies.emplace_back(0, 1, vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eColorAttachmentOutput,
++			vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite,
++			vk::DependencyFlagBits::eByRegion);
++    // The OP+PT color attachment is stored at the end of subpass 2
++    dependencies.emplace_back(1, 2, vk::PipelineStageFlagBits::eColorAttachmentOutput,
++			vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eColorAttachmentOutput,
++			vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eInputAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite,
++			vk::DependencyFlagBits::eByRegion);
+     // This dependency is only needed if the render pass isn't the last: it's needed for the depth-only Tr pass
+     // Unfortunately we want all render passes to be compatible, and that means all attachments must be identical
+     dependencies.emplace_back(1, 2, vk::PipelineStageFlagBits::eFragmentShader,
+diff --git a/core/rend/vulkan/vulkan_context.cpp b/core/rend/vulkan/vulkan_context.cpp
+index 50b3e9f..533960b 100644
+--- a/core/rend/vulkan/vulkan_context.cpp
++++ b/core/rend/vulkan/vulkan_context.cpp
+@@ -872,7 +872,7 @@ void VulkanContext::CreateSwapChain()
+ 	    		nullptr, nullptr);
+ 
+ 	    renderPass = device->createRenderPassUnique(vk::RenderPassCreateInfo(vk::RenderPassCreateFlags(),
+-	    		attachmentDescription,	subpass));
++				attachmentDescription, subpass));
+ 
+ 	    // Framebuffers, fences, semaphores
+ 
+@@ -884,13 +884,14 @@ void VulkanContext::CreateSwapChain()
+ 	    			view.get(), width, height, 1)));
+ 	    	drawFences.push_back(device->createFenceUnique(vk::FenceCreateInfo(vk::FenceCreateFlagBits::eSignaled)));
+ 	    }
+-	    renderCompleteSemaphores.reserve(imageViews.size() + 1);
++	    // indexed with currentImage
++	    renderCompleteSemaphores.reserve(imageViews.size());
++	    for (unsigned i = 0; i < imageViews.size(); i++)
++			renderCompleteSemaphores.push_back(device->createSemaphoreUnique(vk::SemaphoreCreateInfo()));
++	    // indexed with currentSemaphore
+ 	    imageAcquiredSemaphores.reserve(imageViews.size() + 1);
+ 	    for (unsigned i = 0; i < imageViews.size() + 1; i++)
+-	    {
+-	    	renderCompleteSemaphores.push_back(device->createSemaphoreUnique(vk::SemaphoreCreateInfo()));
+ 	    	imageAcquiredSemaphores.push_back(device->createSemaphoreUnique(vk::SemaphoreCreateInfo()));
+-	    }
+ 	    inFlightObjects.resize(imageViews.size());
+ 	    currentSemaphore = 0;
+ 	    quadPipeline->Init(shaderManager.get(), *renderPass, 0);
+@@ -1045,9 +1046,10 @@ void VulkanContext::EndFrame(vk::CommandBuffer overlayCmdBuffer)
+ 	if (overlayCmdBuffer)
+ 		allCmdBuffers.push_back(overlayCmdBuffer);
+ 	allCmdBuffers.push_back(commandBuffer);
+-	vk::SubmitInfo submitInfo(*imageAcquiredSemaphores[currentSemaphore], wait_stage, allCmdBuffers, *renderCompleteSemaphores[currentSemaphore]);
++	vk::SubmitInfo submitInfo(*imageAcquiredSemaphores[currentSemaphore], wait_stage, allCmdBuffers, *renderCompleteSemaphores[currentImage]);
+ 	device->resetFences(*drawFences[currentImage]);
+ 	graphicsQueue.submit(submitInfo, *drawFences[currentImage]);
++	currentSemaphore = (currentSemaphore + 1) % imageAcquiredSemaphores.size();
+ 	assert(rendering);
+ 	rendering = false;
+ 	renderDone = true;
+@@ -1062,7 +1064,7 @@ void VulkanContext::Present() noexcept
+ #ifdef FLYCAST_A35_MALI
+ 			const u64 presentStart = config::MaliTiming ? gpu_probe::nowUs() : 0;
+ #endif
+-			vk::Result res = swappyvk::present(presentQueue, vk::PresentInfoKHR(1, &(*renderCompleteSemaphores[currentSemaphore]), 1, &(*swapChain), &currentImage));
++			vk::Result res = swappyvk::present(presentQueue, vk::PresentInfoKHR(1, &(*renderCompleteSemaphores[currentImage]), 1, &(*swapChain), &currentImage));
+ #ifdef FLYCAST_A35_MALI
+ 			if (presentStart != 0)
+ 				__android_log_print(ANDROID_LOG_INFO, "FlycastVulkanWait", "present_us=%llu",
+@@ -1080,25 +1082,19 @@ void VulkanContext::Present() noexcept
+ 			if (res == vk::Result::eSuboptimalKHR)
+ 				resized = true;
+ #endif
+-			currentSemaphore = (currentSemaphore + 1) % renderCompleteSemaphores.size();
+ #ifndef SWAPPY
+ 			if (lastFrameView && IsValid() && !gui_is_open()
+ 					&& swapOnVSync && config::DupeFrames)
+ 			{
+ 				const int interval = swapInterval * gameSwapInterval;
+-				for (int i = 1; i < interval; i++)
++				for (int i = 1; i < interval && !resized; i++)
+ 				{
+-					PresentFrame(vk::Image(), lastFrameView, lastFrameExtent, lastFrameAR);
+-					res = presentQueue.presentKHR(vk::PresentInfoKHR(1, &(*renderCompleteSemaphores[currentSemaphore]), 1, &(*swapChain), &currentImage));
+-					currentSemaphore = (currentSemaphore + 1) % renderCompleteSemaphores.size();
++					PresentFrame(vk::Image(), lastFrameView, lastFrameExtent, lastFrameAR, lastFrameUMax, lastFrameVMax);
++					res = presentQueue.presentKHR(vk::PresentInfoKHR(1, &(*renderCompleteSemaphores[currentImage]), 1, &(*swapChain), &currentImage));
++#if defined(VK_USE_PLATFORM_METAL_EXT) || defined(__APPLE__)
+ 					if (res == vk::Result::eSuboptimalKHR)
+-					{
+-						// Stop queuing additional dupe presents into a swap
+-						// chain that we are about to tear down: the extra
+-						// in-flight semaphores would just delay waitIdle().
+ 						resized = true;
+-						break;
+-					}
++#endif
+ 				}
+ 			}
+ #endif
+@@ -1137,6 +1133,8 @@ void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& exten
+ 	vtx[1].x = vtx[3].x = vtx[0].x + 2;
+ 	vtx[0].y = vtx[1].y = -1.f + shiftY * 2.f / extent.height;
+ 	vtx[2].y = vtx[3].y = vtx[0].y + 2;
++	vtx[1].u = vtx[3].u = lastFrameUMax;
++	vtx[2].v = vtx[3].v = lastFrameVMax;
+ 
+ 	vk::CommandBuffer commandBuffer = GetCurrentCommandBuffer();
+ 
+@@ -1183,11 +1181,14 @@ vk::CommandBuffer VulkanContext::PrepareOverlay(bool vmu, bool crosshair)
+ 
+ extern Renderer *renderer;
+ 
+-void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio) noexcept
++void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
++		float uMax, float vMax) noexcept
+ {
+ 	lastFrameView = imageView;
+ 	lastFrameExtent = extent;
+ 	lastFrameAR = aspectRatio;
++	lastFrameUMax = uMax;
++	lastFrameVMax = vMax;
+ 
+ 	if (imageView && IsValid())
+ 	{
+@@ -1559,9 +1560,9 @@ bool VulkanContext::GetLastFrame(std::vector<u8>& data, int& width, int& height)
+ 	// Draw
+ 	QuadVertex vtx[4] {
+ 		{ -1, -1, 0, 0, 0 },
+-		{  1, -1, 0, 1, 0 },
+-		{ -1,  1, 0, 0, 1 },
+-		{  1,  1, 0, 1, 1 },
++		{  1, -1, 0, lastFrameUMax, 0 },
++		{ -1,  1, 0, 0, lastFrameVMax },
++		{  1,  1, 0, lastFrameUMax, lastFrameVMax },
+ 	};
+ 
+ 	vk::Viewport viewport(0, 0, width, height);
+diff --git a/core/rend/vulkan/vulkan_context.h b/core/rend/vulkan/vulkan_context.h
+index f2d8293..35d92f5 100644
+--- a/core/rend/vulkan/vulkan_context.h
++++ b/core/rend/vulkan/vulkan_context.h
+@@ -108,7 +108,9 @@ public:
+ 	void BeginRenderPass();
+ 	void EndFrame(vk::CommandBuffer cmdBuffer = vk::CommandBuffer());
+ 	void Present() noexcept;
+-	void PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio) noexcept;
++	// uMax and vMax: part of the image that holds the picture
++	void PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
++			float uMax = 1.f, float vMax = 1.f) noexcept;
+ 	void PresentLastFrame();
+ 	bool GetLastFrame(std::vector<u8>& data, int& width, int& height);
+ 
+@@ -277,6 +279,8 @@ private:
+ 	vk::ImageView lastFrameView;
+ 	vk::Extent2D lastFrameExtent;
+ 	float lastFrameAR = 0.f;
++	float lastFrameUMax = 1.f;
++	float lastFrameVMax = 1.f;
+ 
+ 	std::unique_ptr<VulkanOverlay> overlay;
+ 	std::vector<std::vector<std::unique_ptr<Deletable>>> inFlightObjects;
+diff --git a/core/serialize.cpp b/core/serialize.cpp
+index 7491265..87ff605 100644
+--- a/core/serialize.cpp
++++ b/core/serialize.cpp
+@@ -85,12 +85,17 @@ void dc_deserialize(Deserializer& deser)
+ 
+ 	naomi_Deserialize(deser);
+ 
+-	deser >> config::Broadcast.get();
+-	verify(config::Broadcast >= 0 && config::Broadcast <= 4);
+-	deser >> config::Cable.get();
+-	verify(config::Cable >= 0 && config::Cable <= 3);
+-	deser >> config::Region.get();
+-	verify(config::Region >= 0 && config::Region <= 3);
++	// Validate before applying: a corrupt or incompatible state shouldn't
++	// abort the process or leave invalid settings behind.
++	int broadcast, cable, region;
++	deser >> broadcast;
++	deser >> cable;
++	deser >> region;
++	if (broadcast < 0 || broadcast > 4 || cable < 0 || cable > 3 || region < 0 || region > 3)
++		throw Deserializer::Exception("Invalid broadcast, cable or region");
++	config::Broadcast.get() = broadcast;
++	config::Cable.get() = cable;
++	config::Region.get() = region;
+ 
+ 	naomi_cart_deserialize(deser);
+ 	reios_deserialize(deser);
+diff --git a/core/ui/mainui.cpp b/core/ui/mainui.cpp
+index b79559c..a2361a4 100644
+--- a/core/ui/mainui.cpp
++++ b/core/ui/mainui.cpp
+@@ -18,6 +18,7 @@
+ */
+ 
+ #include "mainui.h"
++#include "oslib/thread_affinity.h"
+ #include "hw/pvr/Renderer_if.h"
+ #include "gui.h"
+ #include "oslib/oslib.h"
+@@ -99,6 +100,7 @@ void mainui_loop(bool forceStart)
+ 	if (forceStart)
+ 		mainui_enabled = true;
+ 	mainui_init();
++	oslib::pinThisThread(oslib::BusyThread::Render);
+ 	RenderType currentRenderer = config::RendererType;
+ 
+ 	while (mainui_enabled)
+@@ -118,6 +120,8 @@ void mainui_loop(bool forceStart)
+ 
+ 		if (config::RendererType != currentRenderer || forceReinit)
+ 		{
++			// A new device starts GPU driver threads; let them use every core.
++			oslib::unpinThisThread();
+ 			mainui_term();
+ 			int prevApi = isOpenGL(currentRenderer) ? 0 : isVulkan(currentRenderer) ? 1 : currentRenderer == RenderType::DirectX9 ? 2 : 3;
+ 			int newApi = isOpenGL(config::RendererType) ? 0 : isVulkan(config::RendererType) ? 1 : config::RendererType == RenderType::DirectX9 ? 2 : 3;
+@@ -142,6 +146,7 @@ void mainui_loop(bool forceStart)
+ 				}
+ 			}
+ 			mainui_init();
++			oslib::pinThisThread(oslib::BusyThread::Render);
+ 			forceReinit = false;
+ 			currentRenderer = config::RendererType;
+ 		}
+diff --git a/core/wsi/egl.cpp b/core/wsi/egl.cpp
+index f61caf1..5ead80e 100644
+--- a/core/wsi/egl.cpp
++++ b/core/wsi/egl.cpp
+@@ -185,6 +185,8 @@ void EGLGraphicsContext::term()
+ 
+ 	if (display != EGL_NO_DISPLAY)
+ 	{
++		glFlush();
++		glFinish();
+ 		eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+ 
+ 		if (context != EGL_NO_CONTEXT)
+diff --git a/shell/android-studio/flycast/src/main/jni/src/swappygl.cpp b/shell/android-studio/flycast/src/main/jni/src/swappygl.cpp
+index 61fa1c1..0b65b4f 100644
+--- a/shell/android-studio/flycast/src/main/jni/src/swappygl.cpp
++++ b/shell/android-studio/flycast/src/main/jni/src/swappygl.cpp
+@@ -74,7 +74,9 @@ void SwappyGLGC::activate(bool enable)
+ 			SwappyGL_setAutoPipelineMode(false);
+ 		}
+ 	}
+-	else {
++	else
++	{
++		SwappyGL_setWindow(nullptr);
+ 		SwappyGL_destroy();
+ 		swappyAvailable = false;
+ 	}
+diff --git a/shell/android-studio/flycast/src/main/jni/src/swappyvk.cpp b/shell/android-studio/flycast/src/main/jni/src/swappyvk.cpp
+index 97a0f75..e709cff 100644
+--- a/shell/android-studio/flycast/src/main/jni/src/swappyvk.cpp
++++ b/shell/android-studio/flycast/src/main/jni/src/swappyvk.cpp
+@@ -52,6 +52,8 @@ static void activate(bool enable)
+ 	{
+ 		if (settings.input.fastForwardMode || !config::VSync || !googleTimingSupported)
+ 			return;
++		if (g_activity == nullptr)
++			return;
+ 
+ 		// Fake call to make swappy use google timing for this device
+ 		VkExtensionProperties prop { { VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME } };
+@@ -83,9 +85,9 @@ static void activate(bool enable)
+ 		SwappyVk_setAutoPipelineMode(false);
+ 		SwappyVk_setSwapIntervalNS((VkDevice)device, (VkSwapchainKHR)swapchain, SWAPPY_SWAP_60FPS);
+ 	}
+-	else {
+-		if (swapchain)
+-			SwappyVk_destroySwapchain((VkDevice)device, (VkSwapchainKHR)swapchain);
++	else if (swapchain) {
++		SwappyVk_setWindow((VkDevice)device, (VkSwapchainKHR)swapchain, nullptr);
++		SwappyVk_destroySwapchain((VkDevice)device, (VkSwapchainKHR)swapchain);
+ 	}
+ }
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index c0f858c..6503b13 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -15,6 +15,7 @@ target_sources(${PROJECT_NAME} PRIVATE
+         src/serialize_test.cpp
+         src/AicaArmTest.cpp
+         src/Sh4InterpreterTest.cpp
++        src/SorterTest.cpp
+         src/MmuTest.cpp
+         src/HttpTest.cpp
+         src/IniFileTest.cpp
+diff --git a/tests/src/SorterTest.cpp b/tests/src/SorterTest.cpp
+new file mode 100644
+index 0000000..cab7b8e
+--- /dev/null
++++ b/tests/src/SorterTest.cpp
+@@ -0,0 +1,118 @@
++#include <gtest/gtest.h>
++
++#include "rend/sorter.h"
++#include "hw/pvr/ta_ctx.h"
++
++// setFirstProvokingVertex adapts Dreamcast flat shading (provoking vertex =
++// LAST vertex of each triangle) to backends whose rasterizer reads the FIRST
++// vertex (Vulkan without VK_EXT_provoking_vertex, D3D).
++//
++// For triangle strips the vertex colors are copied in place (each strip
++// triangle k has a unique first vertex k, and the forward pass reads every
++// source before overwriting it). For the depth-sorted triangle list this is
++// unsound: strip emission shares vertices between triangles — tri0=(P0,P1,P2)
++// tri1=(P2,P1,P3) — so P2 is tri0's source AND tri1's destination, and the
++// depth-sorted processing order decides which wins. Consecutive triangles can
++// even share their first vertex outright, which can't hold two different flat
++// colors at all. The sorted path must therefore rotate each triangle's
++// indices (a,b,c) -> (c,a,b) instead of copying colors: winding is preserved
++// and every triangle keeps its own provoking color.
++// Regression coverage for the THPS2 / Mat Hoffman shadow-decal bug.
++
++namespace {
++
++class SorterTest : public ::testing::Test
++{
++protected:
++	rend_context ctx;
++
++	void addVertex(u8 colorSeed)
++	{
++		Vertex v{};
++		for (int i = 0; i < 4; i++) {
++			v.col[i] = colorSeed;
++			v.spc[i] = colorSeed + 0x40;
++			v.col1[i] = colorSeed + 0x80;
++			v.spc1[i] = colorSeed + 0xC0;
++		}
++		ctx.verts.push_back(v);
++	}
++
++	PolyParam makeTrPoly(bool gouraud, u32 first, u32 count)
++	{
++		PolyParam pp{};
++		pp.pcw.Gouraud = gouraud;
++		pp.first = first;
++		pp.count = count;
++		return pp;
++	}
++};
++
++// Flat poly in the depth-sorted list: indices must be rotated so the DC
++// provoking (last) vertex becomes the first, and NO vertex data may change —
++// the vertices are shared between triangles.
++TEST_F(SorterTest, SortedFlatRotatesIndicesWithoutTouchingVertices)
++{
++	for (u8 seed = 0; seed < 4; seed++)
++		addVertex(seed + 1);
++	// 4-vertex strip (a shadow decal quad) emitted as a sorted triangle list:
++	// tri0 = (P0,P1,P2), tri1 = (P2,P1,P3) — same emission order as
++	// ta_util.cpp sortTriangles().
++	ctx.idx = { 0, 1, 2, 2, 1, 3 };
++	ctx.global_param_tr.push_back(makeTrPoly(false, 0, 4));
++	ctx.sortedTriangles.push_back({ 0, 0, 6 });
++
++	const std::vector<Vertex> vertsBefore = ctx.verts;
++
++	setFirstProvokingVertex(ctx);
++
++	// (a,b,c) -> (c,a,b): provoking vertex first, winding preserved.
++	const std::vector<u32> expected = { 2, 0, 1, 3, 2, 1 };
++	EXPECT_EQ(ctx.idx, expected);
++
++	for (size_t i = 0; i < ctx.verts.size(); i++) {
++		EXPECT_EQ(0, memcmp(ctx.verts[i].col, vertsBefore[i].col, 4)) << "vertex " << i;
++		EXPECT_EQ(0, memcmp(ctx.verts[i].spc, vertsBefore[i].spc, 4)) << "vertex " << i;
++		EXPECT_EQ(0, memcmp(ctx.verts[i].col1, vertsBefore[i].col1, 4)) << "vertex " << i;
++		EXPECT_EQ(0, memcmp(ctx.verts[i].spc1, vertsBefore[i].spc1, 4)) << "vertex " << i;
++	}
++}
++
++// Gouraud polys are interpolated; neither indices nor vertices may change.
++TEST_F(SorterTest, SortedGouraudUntouched)
++{
++	for (u8 seed = 0; seed < 4; seed++)
++		addVertex(seed + 1);
++	ctx.idx = { 0, 1, 2, 2, 1, 3 };
++	ctx.global_param_tr.push_back(makeTrPoly(true, 0, 4));
++	ctx.sortedTriangles.push_back({ 0, 0, 6 });
++
++	setFirstProvokingVertex(ctx);
++
++	const std::vector<u32> expected = { 0, 1, 2, 2, 1, 3 };
++	EXPECT_EQ(ctx.idx, expected);
++}
++
++// Strip path (no sorted triangles): flat strips still copy the last vertex's
++// colors onto each triangle's first vertex.
++TEST_F(SorterTest, StripFlatCopiesProvokingColorForward)
++{
++	for (u8 seed = 0; seed < 4; seed++)
++		addVertex(seed + 1);
++	ctx.idx = { 0, 1, 2, 3 };
++	ctx.global_param_tr.push_back(makeTrPoly(false, 0, 4));
++
++	setFirstProvokingVertex(ctx);
++
++	// tri0 = (0,1,2) -> v0 takes v2's original color; tri1 = (1,2,3) -> v1
++	// takes v3's. Sources v2/v3 keep their own colors.
++	EXPECT_EQ(3, ctx.verts[0].col[0]);
++	EXPECT_EQ(4, ctx.verts[1].col[0]);
++	EXPECT_EQ(3, ctx.verts[2].col[0]);
++	EXPECT_EQ(4, ctx.verts[3].col[0]);
++	// Indices are untouched on the strip path.
++	const std::vector<u32> expected = { 0, 1, 2, 3 };
++	EXPECT_EQ(ctx.idx, expected);
++}
++
++} // namespace

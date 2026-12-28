@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 17:27:13 -0300
+Subject: [PATCH 57/63] SAS: Specialize VAG prediction and unpack unfiltered
+ blocks with NEON on Linux ARM64
+
+
+diff --git a/Core/HW/SasAudio.cpp b/Core/HW/SasAudio.cpp
+index b2ab886521..cc4254758b 100644
+--- a/Core/HW/SasAudio.cpp
++++ b/Core/HW/SasAudio.cpp
+@@ -95,19 +95,51 @@ void VagDecoder::DecodeBlock(const u8 *&read_pointer) {
+ 	int s1 = s_1;
+ 	int s2 = s_2;
+ 
+-	int coef1 = f[predict_nr][0];
+-	int coef2 = -f[predict_nr][1];
+-
+-	// TODO: Unroll once more and interleave the unpacking with the decoding more?
+-	for (int i = 0; i < 28; i += 2) {
+-		u8 d = *readp++;
+-		int sample1 = (short)((d & 0xf) << 12) >> shift_factor;
+-		int sample2 = (short)((d & 0xf0) << 8) >> shift_factor;
+-		s2 = clamp_s16(sample1 + ((s1 * coef1 + s2 * coef2) >> 6));
+-		s1 = clamp_s16(sample2 + ((s2 * coef1 + s1 * coef2) >> 6));
+-		samples[i] = s2;
+-		samples[i + 1] = s1;
++	auto decode = [&](int coef1, int coef2, auto limit) {
++		for (int i = 0; i < 28; i += 2) {
++			u8 d = *readp++;
++			int sample1 = (short)((d & 0xf) << 12) >> shift_factor;
++			int sample2 = (short)((d & 0xf0) << 8) >> shift_factor;
++			s2 = limit(sample1 + ((s1 * coef1 + s2 * coef2) >> 6));
++			s1 = limit(sample2 + ((s2 * coef1 + s1 * coef2) >> 6));
++			samples[i] = s2;
++			samples[i + 1] = s1;
++		}
++	};
++
++#if PPSSPP_ARCH(ARM64_NEON) && PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID) && !defined(__AARCH64EB__)
++	// Keep the predictor in 32-bit registers. One unsigned range check
++	// covers both limits, and every sample is clipped before reuse.
++	auto limit = [](int value) {
++		if ((unsigned)value + 32768u > 65535u)
++			return value < 0 ? -32768 : 32767;
++		return value;
++	};
++	if (predict_nr == 0) {
++		// No prediction. Two overlapping 8-byte loads cover the 14-byte
++		// payload exactly. Both stores produce the same four middle samples.
++		const int16x8_t shifts = vdupq_n_s16(-shift_factor);
++		auto expand = [&](int offset) {
++			const int16x8_t data = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(readp + offset)));
++			const int16x8_t lo = vshlq_n_s16(data, 12);
++			const int16x8_t hi = vshlq_n_s16(vandq_s16(data, vdupq_n_s16(0xF0)), 8);
++			const int16x8x2_t values = {vshlq_s16(lo, shifts), vshlq_s16(hi, shifts)};
++			vst2q_s16(samples + 2 * offset, values);
++		};
++		expand(0);
++		expand(6);
++		readp += 14;
++		s1 = samples[27];
++		s2 = samples[26];
++	} else if (predict_nr == 1) {
++		// The second coefficient is zero, so only one history tap is needed.
++		decode(f[1][0], -f[1][1], limit);
++	} else {
++		decode(f[predict_nr][0], -f[predict_nr][1], limit);
+ 	}
++#else
++	decode(f[predict_nr][0], -f[predict_nr][1], clamp_s16);
++#endif
+ 
+ 	s_1 = s1;
+ 	s_2 = s2;

@@ -1,0 +1,135 @@
+From 0c3a5f2212d2b1d6c7763150e881ba5667f9da85 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 16:54:38 -0300
+Subject: [PATCH 82/83] GPU: Remember texture map misses and keep two recent
+ lookups per bucket
+
+---
+ GPU/Common/TextureCacheCommon.cpp | 36 ++++++++++++++++++++++---------
+ GPU/Common/TextureCacheCommon.h   | 18 +++++++++++++---
+ 2 files changed, 41 insertions(+), 13 deletions(-)
+
+diff --git a/GPU/Common/TextureCacheCommon.cpp b/GPU/Common/TextureCacheCommon.cpp
+index 4a4c790189..60d564259b 100644
+--- a/GPU/Common/TextureCacheCommon.cpp
++++ b/GPU/Common/TextureCacheCommon.cpp
+@@ -3028,18 +3028,34 @@ void TextureCacheCommon::Invalidate(u32 addr, int size, GPUInvalidationType type
+ }
+ 
+ TexCache::const_iterator TexCacheMap::Find(u64 key) {
+-	auto &slot = recent_[LookupIndex(key)];
+-	if (slot && (*slot)->first == key) {
+-		return *slot;
++	// Reserve zero for an empty slot, but keep zero a valid key in the map.
++	if (key == 0) {
++		return map_.find(key);
+ 	}
+-	auto it = map_.find(key);
+-	if (it != map_.end()) {
+-		slot = it;
++	auto &bucket = recent_[LookupIndex(key)];
++	if (bucket.first.key == key) {
++		return bucket.first.it;
++	}
++	if (bucket.second.key == key) {
++		return bucket.second.it;
+ 	}
++	auto it = map_.find(key);
++	bucket.second = bucket.first;
++	bucket.first = {key, it};
+ 	return it;
+ }
+ 
++void TexCacheMap::ForgetLookup(u64 key) {
++	auto &bucket = recent_[LookupIndex(key)];
++	if (bucket.first.key == key) {
++		bucket.first = {};
++	} else if (bucket.second.key == key) {
++		bucket.second = {};
++	}
++}
++
+ void TexCacheMap::Insert(u64 key, TexCacheEntry *entry) {
++	ForgetLookup(key);  // A previous lookup may have missed.
+ 	std::unique_ptr<TexCacheEntry> &slot = map_[key];
+ 	_dbg_assert_msg_(!slot, "Texture %08x already in the cache", entry->addr);
+ 	if (slot) {
+@@ -3051,7 +3067,7 @@ void TexCacheMap::Insert(u64 key, TexCacheEntry *entry) {
+ 
+ TexCache::const_iterator TexCacheMap::Erase(TexCache::const_iterator it) {
+ 	RemoveRange(it->second.get());
+-	recent_[LookupIndex(it->first)].reset();
++	ForgetLookup(it->first);
+ 	return map_.erase(it);
+ }
+ 
+@@ -3060,14 +3076,14 @@ TexCacheEntry *TexCacheMap::Release(TexCache::const_iterator it) {
+ 	TexCache::iterator mutableIt = map_.erase(it, it);
+ 	TexCacheEntry *entry = mutableIt->second.release();
+ 	RemoveRange(entry);
+-	recent_[LookupIndex(mutableIt->first)].reset();
++	ForgetLookup(mutableIt->first);
+ 	map_.erase(mutableIt);
+ 	return entry;
+ }
+ 
+ void TexCacheMap::Clear() {
+-	for (auto &slot : recent_) {
+-		slot.reset();
++	for (auto &bucket : recent_) {
++		bucket = {};
+ 	}
+ 	map_.clear();
+ 	ranges_.clear();
+diff --git a/GPU/Common/TextureCacheCommon.h b/GPU/Common/TextureCacheCommon.h
+index 2d4e4f5e5d..5ebef32a6e 100644
+--- a/GPU/Common/TextureCacheCommon.h
++++ b/GPU/Common/TextureCacheCommon.h
+@@ -19,7 +19,6 @@
+ 
+ #include <algorithm>
+ #include <map>
+-#include <optional>
+ #include <unordered_set>
+ #include <vector>
+ #include <memory>
+@@ -246,6 +245,10 @@ typedef std::map<u64, std::unique_ptr<TexCacheEntry>> TexCache;
+ // stay in step, and the map is only handed out const.
+ class TexCacheMap {
+ public:
++	TexCacheMap() = default;
++	// A cached miss holds this map's end iterator, which cannot move with the nodes.
++	TexCacheMap(TexCacheMap &&) = delete;
++
+ 	const TexCache &Map() const { return map_; }
+ 	TexCache::const_iterator Find(u64 key);
+ 	size_t size() const { return map_.size(); }
+@@ -277,14 +280,23 @@ class TexCacheMap {
+ 	void AddRange(TexCacheEntry *entry);
+ 	void RemoveRange(TexCacheEntry *entry);
+ 
+-	// std::map insertions preserve iterators. Forget the affected slot before removing a node.
++	// Cache only the tree lookup. Framebuffer matching and texture checks still run on every use.
++	struct Lookup {
++		u64 key = 0;
++		TexCache::const_iterator it{};
++	};
++	struct Bucket {
++		Lookup first;
++		Lookup second;
++	};
++	void ForgetLookup(u64 key);
+ 	static constexpr int LOOKUP_BITS = 8;
+ 	static size_t LookupIndex(u64 key) {
+ 		return (key * 0x9E3779B97F4A7C15ULL) >> (64 - LOOKUP_BITS);
+ 	}
+ 
+ 	TexCache map_;
+-	std::optional<TexCache::const_iterator> recent_[1 << LOOKUP_BITS];
++	Bucket recent_[1 << LOOKUP_BITS];
+ 	std::vector<Range> ranges_;
+ 	std::vector<Range> bigRanges_;
+ };
+-- 
+2.56.1
+

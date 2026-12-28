@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 10:45:41 -0300
+Subject: [PATCH 26/41] sdl: Dreamcast triggers on L1/R1 when L2/R2 are buttons
+
+A pad whose L2/R2 are plain buttons in its SDL mapping (the R36S family,
+ODROID-GO and the other handhelds) got the Dreamcast triggers on L2/R2
+and Z/C, which a Dreamcast pad does not have, on L1/R1: with no mapping
+file of its own, L1/R1 did nothing and players found no accelerator or
+brake in Crazy Taxi 2. The triggers now go on L1/R1 and L2/R2 take Z/C.
+Pads with analog triggers, arcade layouts and saved mappings are
+unchanged.
+---
+ core/sdl/sdl_gamepad.cpp | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/core/sdl/sdl_gamepad.cpp b/core/sdl/sdl_gamepad.cpp
+index ce19f67..742ee66 100644
+--- a/core/sdl/sdl_gamepad.cpp
++++ b/core/sdl/sdl_gamepad.cpp
+@@ -176,11 +176,30 @@ public:
+ 			map_button(SDL_CONTROLLER_BUTTON_B, DC_BTN_B);
+ 			map_button(SDL_CONTROLLER_BUTTON_X, DC_BTN_X);
+ 			map_button(SDL_CONTROLLER_BUTTON_Y, DC_BTN_Y);
+-			if (!map_axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT, DC_AXIS_LT, true))
++			// A pad whose L2/R2 are plain buttons (the handhelds: R36S family,
++			// ODROID-GO and others) has nothing analog to give the Dreamcast
++			// triggers: they go on L1/R1, where the player reaches for L and R,
++			// and L2/R2 take Z/C. Pads with analog triggers keep them as L/R.
++			auto digitalTrigger = [&](SDL_GameControllerAxis trigger, SDL_GameControllerButton shoulder) {
++				SDLControllerMappingParser parser(sdlController);
++				return parser.getBindForAxis(trigger, 0).bindType == SDL_CONTROLLER_BINDTYPE_BUTTON
++						&& SDL_GameControllerGetBindForButton(sdlController, shoulder).bindType != SDL_CONTROLLER_BINDTYPE_NONE;
++			};
++			if (digitalTrigger(SDL_CONTROLLER_AXIS_TRIGGERLEFT, SDL_CONTROLLER_BUTTON_LEFTSHOULDER))
++			{
++				map_button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER, DC_AXIS_LT);
++				map_axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT, DC_BTN_Z, true);
++			}
++			else if (!map_axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT, DC_AXIS_LT, true))
+ 				map_button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER, DC_AXIS_LT);
+ 			else
+ 				map_button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER, DC_BTN_Z);
+-			if (!map_axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, DC_AXIS_RT, true))
++			if (digitalTrigger(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER))
++			{
++				map_button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, DC_AXIS_RT);
++				map_axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, DC_BTN_C, true);
++			}
++			else if (!map_axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, DC_AXIS_RT, true))
+ 				map_button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, DC_AXIS_RT);
+ 			else
+ 				map_button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, DC_BTN_C);

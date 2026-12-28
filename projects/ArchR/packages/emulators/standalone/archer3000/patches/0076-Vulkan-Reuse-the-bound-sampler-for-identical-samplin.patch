@@ -1,0 +1,43 @@
+From fda19159e43fa65175603c8ac396b327323c9e72 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 15:10:25 -0300
+Subject: [PATCH 76/83] Vulkan: Reuse the bound sampler for identical sampling
+ keys
+
+---
+ GPU/Vulkan/TextureCacheVulkan.cpp | 5 +++++
+ GPU/Vulkan/TextureCacheVulkan.h   | 1 +
+ 2 files changed, 6 insertions(+)
+
+diff --git a/GPU/Vulkan/TextureCacheVulkan.cpp b/GPU/Vulkan/TextureCacheVulkan.cpp
+index 011b644bbd..6397acd642 100644
+--- a/GPU/Vulkan/TextureCacheVulkan.cpp
++++ b/GPU/Vulkan/TextureCacheVulkan.cpp
+@@ -539,7 +539,12 @@ void TextureCacheVulkan::BindTexture(TexCacheEntry *entry) {
+ }
+ 
+ void TextureCacheVulkan::ApplySamplerByKey(const SamplerCacheKey &key) {
++	// The same sampler often spans many textures. Unbind() invalidates this on device loss.
++	if (curSampler_ != VK_NULL_HANDLE && curSamplerKey_ == key.fullKey) {
++		return;
++	}
+ 	curSampler_ = samplerCache_.GetOrCreateSampler(key);
++	curSamplerKey_ = key.fullKey;
+ }
+ 
+ void TextureCacheVulkan::Unbind() {
+diff --git a/GPU/Vulkan/TextureCacheVulkan.h b/GPU/Vulkan/TextureCacheVulkan.h
+index c14c05d276..e970a1c953 100644
+--- a/GPU/Vulkan/TextureCacheVulkan.h
++++ b/GPU/Vulkan/TextureCacheVulkan.h
+@@ -135,6 +135,7 @@ class TextureCacheVulkan : public TextureCacheCommon {
+ 	// Bound state to emulate an API similar to the others
+ 	VkImageView imageView_ = VK_NULL_HANDLE;
+ 	VkSampler curSampler_ = VK_NULL_HANDLE;
++	uint64_t curSamplerKey_ = 0;
+ 
+ 	VkSampler samplerNearest_ = VK_NULL_HANDLE;
+ 
+-- 
+2.56.1
+

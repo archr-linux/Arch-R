@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: itskenny0 <0@kenny.cat>
+Date: Sat, 5 Dec 2026 19:18:40 +0000
+Subject: [PATCH 07/41] Crazy Taxi 2, Soul Reaver, Marvel vs. Capcom 2: Mali
+ hardware depth by default, deferred render waits for Soul Reaver too
+
+---
+ core/cfg/game_defaults.h                      | 18 ++++++--
+ core/cfg/option.cpp                           | 41 ++++++++++++++++++-
+ core/cfg/option.h                             |  3 +-
+ core/emulator.cpp                             | 11 +++++
+ shell/android-studio/flycast/build.gradle.kts |  2 +-
+ 5 files changed, 69 insertions(+), 6 deletions(-)
+
+diff --git a/core/cfg/game_defaults.h b/core/cfg/game_defaults.h
+index f40ad21..287e76e 100644
+--- a/core/cfg/game_defaults.h
++++ b/core/cfg/game_defaults.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cstring>
++#include <string>
+ #include <string_view>
+ #include "types.h"
+ 
+@@ -12,14 +13,25 @@ inline constexpr bool isDeadOrAlive2(std::string_view gameId)
+ 			|| gameId == "T8116D  50" || gameId == "T3602M";
+ }
+ 
+-inline bool resolveDeferRenderDoneWait(std::string_view gameId, const std::string& policy)
++inline bool resolveGameToggle(const std::string& policy, bool gameDefault)
+ {
+ 	const char *value = policy.c_str();
+ 	if (policy == "-1" || stricmp("auto", value) == 0)
+-		return isDeadOrAlive2(gameId);
+-	// Accept the spellings used by the previous boolean option.
++		return gameDefault;
+ 	return policy == "1" || stricmp("yes", value) == 0
+ 			|| stricmp("true", value) == 0 || stricmp("on", value) == 0;
+ }
+ 
++inline bool resolveDeferRenderDoneWait(std::string_view gameId, const std::string& policy)
++{
++	return resolveGameToggle(policy, isDeadOrAlive2(gameId) || gameId == "T36802N");
++}
++
++inline constexpr bool defaultMaliHwDepth(std::string_view gameId)
++{
++	return gameId == "MK-5113650"
++			|| gameId == "T36802N"
++			|| gameId == "T1212N";
++}
++
+ } // namespace config
+diff --git a/core/cfg/option.cpp b/core/cfg/option.cpp
+index 357f2b1..14c0351 100644
+--- a/core/cfg/option.cpp
++++ b/core/cfg/option.cpp
+@@ -135,7 +135,46 @@ Option<bool> NewSwapIntervalDetector("pvr.NewSwapIntervalDetector", false);
+ Option<bool> MaliTiming("rend.MaliTiming", false);
+ Option<bool> MaliTextureDescriptors("rend.MaliTextureDescriptors", false);
+ // Hardware depth instead of gl_FragDepth so the GPU can reject hidden pixels before shading
+-Option<bool> MaliHwDepth("rend.MaliHwDepth", false);
++bool MaliHwDepth = false;
++
++class MaliHwDepthPolicy : public OptionString
++{
++public:
++	MaliHwDepthPolicy() : OptionString("rend.MaliHwDepth", "-1") {}
++
++	void load() override
++	{
++		OptionString::load();
++		update();
++	}
++
++	void reset() override
++	{
++		OptionString::reset();
++		setGameDefault(false);
++	}
++
++	void setGameDefault(bool enabled)
++	{
++		gameDefault = enabled;
++		update();
++	}
++
++private:
++	void update()
++	{
++		MaliHwDepth = resolveGameToggle(get(), gameDefault);
++	}
++
++	bool gameDefault = false;
++};
++
++static MaliHwDepthPolicy maliHwDepthPolicy;
++
++void setMaliHwDepthGameDefault(bool enabled)
++{
++	maliHwDepthPolicy.setGameDefault(enabled);
++}
+ // Clear the colour target at the start of every frame instead of loading the old one
+ Option<bool> MaliClearFrame("rend.MaliClearFrame", false);
+ Option<bool> MaliSkipBinds("rend.MaliSkipBinds", false);
+diff --git a/core/cfg/option.h b/core/cfg/option.h
+index 5a5f85e..49aa5f6 100644
+--- a/core/cfg/option.h
++++ b/core/cfg/option.h
+@@ -496,7 +496,8 @@ extern Option<bool> NewSwapIntervalDetector;
+ #ifdef FLYCAST_A35_MALI
+ extern Option<bool> MaliTiming;
+ extern Option<bool> MaliTextureDescriptors;
+-extern Option<bool> MaliHwDepth;
++extern bool MaliHwDepth;
++void setMaliHwDepthGameDefault(bool enabled);
+ extern Option<bool> MaliClearFrame;
+ extern Option<bool> MaliSkipBinds;
+ extern Option<bool> MaliDynRes;
+diff --git a/core/emulator.cpp b/core/emulator.cpp
+index f92ef36..70ea8c2 100644
+--- a/core/emulator.cpp
++++ b/core/emulator.cpp
+@@ -21,6 +21,9 @@
+ #include "types.h"
+ #include "stdclass.h"
+ #include "cfg/option.h"
++#ifdef FLYCAST_A35_MALI
++#include "cfg/game_defaults.h"
++#endif
+ #include "hw/aica/aica_if.h"
+ #include "imgread/common.h"
+ #include "hw/naomi/naomi_cart.h"
+@@ -676,6 +679,11 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
+ 		NOTICE_LOG(BOOT, "pvr.DeferRenderDoneWait game=[%s] policy=%s enabled=%d",
+ 				settings.content.gameId.c_str(), config::DeferRenderDoneWait.get().c_str(),
+ 				(int)config::deferRenderDoneWaitEnabled());
++#endif
++#ifdef FLYCAST_A35_MALI
++		NOTICE_LOG(BOOT, "A35 game settings [%s] depth=%d autoSkip=%d fastVector=%d",
++				settings.content.gameId.c_str(), (int)config::MaliHwDepth,
++				config::AutoSkipFrame.get(), (int)config::Sh4FastVector.get());
+ #endif
+ 		NetworkHandshake::init();
+ 		settings.input.fastForwardMode = false;
+@@ -881,6 +889,9 @@ void loadGameSpecificSettings()
+ 
+ 	// Reload per-game settings
+ 	config::Settings::instance().load(true);
++#ifdef FLYCAST_A35_MALI
++	config::setMaliHwDepthGameDefault(config::defaultMaliHwDepth(settings.content.gameId));
++#endif
+ 
+ 	if (config::GGPOEnable || settings.raHardcoreMode)
+ 		config::Sh4Clock.override(200);
+diff --git a/shell/android-studio/flycast/build.gradle.kts b/shell/android-studio/flycast/build.gradle.kts
+index 1d6430b..ede2b22 100644
+--- a/shell/android-studio/flycast/build.gradle.kts
++++ b/shell/android-studio/flycast/build.gradle.kts
+@@ -21,7 +21,7 @@ android {
+         applicationId = "com.flycast.emulator"
+         minSdk = 21
+         targetSdk = 35
+-        versionCode = 3304
++        versionCode = 3305
+         versionName = "${gitVersionName()}-andr36oid"
+         vectorDrawables.useSupportLibrary = true
+         ndk {

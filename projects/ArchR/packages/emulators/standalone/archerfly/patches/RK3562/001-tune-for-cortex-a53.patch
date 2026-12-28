@@ -1,0 +1,21 @@
+RK3562: schedule the A35 build for the Cortex-A53
+
+The RK3562 runs Cortex-A53 cores (ARMv8.0-A, the same ISA as the A35):
+only -mtune changes; -march and the A35 code paths stay as they are.
+
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -293,10 +293,11 @@
+ 		CMAKE_CXX_STANDARD 20
+ 		CMAKE_CXX_STANDARD_REQUIRED ON)
+ 
+-# Cortex-A35 build (the app, the RetroArch core and the aarch64 host test core)
++# Cortex-A35 build (the app, the RetroArch core and the aarch64 host test core),
++# scheduled for the Cortex-A53 of the RK3562
+ if(FLYCAST_A35 AND (CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a" OR (NOT ANDROID AND CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")))
+ 	target_compile_options(${PROJECT_NAME} PRIVATE
+-		-march=armv8-a -mtune=cortex-a35 -mno-outline-atomics
++		-march=armv8-a -mtune=cortex-a53 -mno-outline-atomics
+ 		-fomit-frame-pointer $<$<C_COMPILER_ID:Clang>:-fno-slp-vectorize>)
+ 	target_compile_definitions(${PROJECT_NAME} PRIVATE FLYCAST_A35)
+ 	if(ANDROID)

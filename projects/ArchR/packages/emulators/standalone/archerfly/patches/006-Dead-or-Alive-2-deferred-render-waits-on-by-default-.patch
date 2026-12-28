@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: itskenny0 <0@kenny.cat>
+Date: Sat, 5 Dec 2026 05:28:19 +0000
+Subject: [PATCH 06/41] Dead or Alive 2: deferred render waits on by default
+ for this game, a setting still overrides
+
+---
+ core/cfg/game_defaults.h                      | 25 +++++++++++++++++++
+ core/cfg/option.cpp                           |  9 ++++++-
+ core/cfg/option.h                             |  7 +++++-
+ core/emulator.cpp                             |  5 ++++
+ core/hw/aica/aica.cpp                         |  6 ++---
+ core/hw/pvr/Renderer_if.cpp                   |  4 +--
+ shell/android-studio/flycast/build.gradle.kts |  2 +-
+ 7 files changed, 49 insertions(+), 9 deletions(-)
+ create mode 100644 core/cfg/game_defaults.h
+
+diff --git a/core/cfg/game_defaults.h b/core/cfg/game_defaults.h
+new file mode 100644
+index 0000000..f40ad21
+--- /dev/null
++++ b/core/cfg/game_defaults.h
+@@ -0,0 +1,25 @@
++#pragma once
++
++#include <cstring>
++#include <string_view>
++#include "types.h"
++
++namespace config {
++
++inline constexpr bool isDeadOrAlive2(std::string_view gameId)
++{
++	return gameId == "RDC-0140" || gameId == "T3601N"
++			|| gameId == "T8116D  50" || gameId == "T3602M";
++}
++
++inline bool resolveDeferRenderDoneWait(std::string_view gameId, const std::string& policy)
++{
++	const char *value = policy.c_str();
++	if (policy == "-1" || stricmp("auto", value) == 0)
++		return isDeadOrAlive2(gameId);
++	// Accept the spellings used by the previous boolean option.
++	return policy == "1" || stricmp("yes", value) == 0
++			|| stricmp("true", value) == 0 || stricmp("on", value) == 0;
++}
++
++} // namespace config
+diff --git a/core/cfg/option.cpp b/core/cfg/option.cpp
+index d182b95..357f2b1 100644
+--- a/core/cfg/option.cpp
++++ b/core/cfg/option.cpp
+@@ -17,6 +17,7 @@
+     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
+ */
+ #include "option.h"
++#include "game_defaults.h"
+ #include "network/net_handshake.h"
+ #include "debug/gdb_server.h"
+ 
+@@ -122,7 +123,13 @@ Option<bool> Rotate90("rend.Rotate90");
+ Option<bool> PerStripSorting("rend.PerStripSorting");
+ // Do not block the SH4 at RENDER_DONE until the render thread has parsed the frame;
+ // wait at the next StartRender instead. Screen renders only.
+-Option<bool> DeferRenderDoneWait("pvr.DeferRenderDoneWait", false);
++OptionString DeferRenderDoneWait("pvr.DeferRenderDoneWait", "-1");
++
++bool deferRenderDoneWaitEnabled()
++{
++	return resolveDeferRenderDoneWait(settings.content.gameId, DeferRenderDoneWait.get());
++}
++
+ Option<bool> NewSwapIntervalDetector("pvr.NewSwapIntervalDetector", false);
+ #ifdef FLYCAST_A35_MALI
+ Option<bool> MaliTiming("rend.MaliTiming", false);
+diff --git a/core/cfg/option.h b/core/cfg/option.h
+index a4a35f8..5a5f85e 100644
+--- a/core/cfg/option.h
++++ b/core/cfg/option.h
+@@ -486,7 +486,12 @@ extern Option<bool> Fog;
+ extern Option<bool> FloatVMUs;
+ extern Option<bool> Rotate90;
+ extern Option<bool> PerStripSorting;
+-extern Option<bool> DeferRenderDoneWait;
++#ifndef LIBRETRO
++extern OptionString DeferRenderDoneWait;
++bool deferRenderDoneWaitEnabled();
++#else
++inline bool deferRenderDoneWaitEnabled() { return false; }
++#endif
+ extern Option<bool> NewSwapIntervalDetector;
+ #ifdef FLYCAST_A35_MALI
+ extern Option<bool> MaliTiming;
+diff --git a/core/emulator.cpp b/core/emulator.cpp
+index 90a2f7c..f92ef36 100644
+--- a/core/emulator.cpp
++++ b/core/emulator.cpp
+@@ -672,6 +672,11 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
+ 		}
+ 		// reload settings so that all settings can be overridden
+ 		loadGameSpecificSettings();
++#ifndef LIBRETRO
++		NOTICE_LOG(BOOT, "pvr.DeferRenderDoneWait game=[%s] policy=%s enabled=%d",
++				settings.content.gameId.c_str(), config::DeferRenderDoneWait.get().c_str(),
++				(int)config::deferRenderDoneWaitEnabled());
++#endif
+ 		NetworkHandshake::init();
+ 		settings.input.fastForwardMode = false;
+ 		EventManager::event(Event::Start);
+diff --git a/core/hw/aica/aica.cpp b/core/hw/aica/aica.cpp
+index 7c10e41..45c66fd 100644
+--- a/core/hw/aica/aica.cpp
++++ b/core/hw/aica/aica.cpp
+@@ -17,6 +17,7 @@
+ #include "aica_batch.h"
+ #endif
+ #include "cfg/option.h"
++#include "cfg/game_defaults.h"
+ #include "hw/gdrom/gdromv3.h"
+ #include <memory>
+ #endif
+@@ -360,11 +361,8 @@ static int AicaUpdate(int tag, int cycles, int jitter, void *arg)
+ #ifdef FLYCAST_A35_AICA_DEFERRED
+ 	if (!workerConfigured && aicaBatch != nullptr)
+ 	{
+-		const auto& gameId = settings.content.gameId;
+-		const bool doa2 = gameId == "RDC-0140" || gameId == "T3601N"
+-				|| gameId == "T8116D  50" || gameId == "T3602M";
+ 		const int policy = config::AicaWorker;
+-		workerEnabled = policy < 0 ? doa2 : policy != 0;
++		workerEnabled = policy < 0 ? config::isDeadOrAlive2(settings.content.gameId) : policy != 0;
+ 		workerMode = static_cast<WorkerMode>(std::clamp<int>(config::AicaWorkerMode, 0, 3));
+ 		workerTickBatch = std::clamp<int>(config::AicaTickBatch, 1, 44);
+ 		aicaBatch->configure(workerMode == WorkerMode::DeferredSpin ? 80 : 0, config::AicaFastJoin);
+diff --git a/core/hw/pvr/Renderer_if.cpp b/core/hw/pvr/Renderer_if.cpp
+index e1569a0..486df0b 100644
+--- a/core/hw/pvr/Renderer_if.cpp
++++ b/core/hw/pvr/Renderer_if.cpp
+@@ -65,7 +65,7 @@ static void waitRenderEnd()
+ 	if (++renderDoneWaitFrames % 600 == 0)
+ 		NOTICE_LOG(PVR, "render_done_wait frames=%llu waits=%llu wait_ms=%llu deferred=%d",
+ 				(unsigned long long)renderDoneWaitFrames, (unsigned long long)renderDoneWaits,
+-				(unsigned long long)(renderDoneWaitNs / 1000000), (int)config::DeferRenderDoneWait);
++				(unsigned long long)(renderDoneWaitNs / 1000000), (int)config::deferRenderDoneWaitEnabled());
+ }
+ 
+ // With pvr.DeferRenderDoneWait the SH4 continues after RENDER_DONE while the
+@@ -718,7 +718,7 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg)
+ 	if (pend_rend && config::ThreadedRendering)
+ 	{
+ 		// RTT and emulated framebuffers write VRAM that the game reads next: keep the join.
+-		if (config::DeferRenderDoneWait && pendRendScreen && !ggpo::active())
++		if (pendRendScreen && !ggpo::active() && config::deferRenderDoneWaitEnabled())
+ 			renderWaitDeferred = true;
+ 		else
+ 			waitRenderEnd();
+diff --git a/shell/android-studio/flycast/build.gradle.kts b/shell/android-studio/flycast/build.gradle.kts
+index 37fb76f..1d6430b 100644
+--- a/shell/android-studio/flycast/build.gradle.kts
++++ b/shell/android-studio/flycast/build.gradle.kts
+@@ -21,7 +21,7 @@ android {
+         applicationId = "com.flycast.emulator"
+         minSdk = 21
+         targetSdk = 35
+-        versionCode = 3303
++        versionCode = 3304
+         versionName = "${gitVersionName()}-andr36oid"
+         vectorDrawables.useSupportLibrary = true
+         ndk {

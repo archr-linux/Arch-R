@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 23:00:23 -0300
+Subject: [PATCH 24/41] bench: frame captures by presented frame number
+ (FLYCAST_BENCH_SHOT_BY=present)
+
+---
+ core/bench.cpp | 5 ++++-
+ core/bench.h   | 1 +
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/core/bench.cpp b/core/bench.cpp
+index ff26a93..d773e47 100644
+--- a/core/bench.cpp
++++ b/core/bench.cpp
+@@ -54,6 +54,7 @@ static std::vector<HashRec> hashes;
+ static std::atomic<u64> vblankCount;
+ static std::atomic<bool> exitFlag;
+ static size_t shotIdx;
++static bool shotByPresent;
+ struct InputRec { u64 from, to; u32 buttons; bool lt, rt; int lx, ly; };
+ static std::vector<InputRec> inputs;
+ 
+@@ -142,6 +143,8 @@ void init()
+ 	s = std::getenv("FLYCAST_BENCH_INPUT");
+ 	if (s != nullptr)
+ 		parseInputs(s);
++	s = std::getenv("FLYCAST_BENCH_SHOT_BY");
++	shotByPresent = s != nullptr && std::strcmp(s, "present") == 0;
+ 	s = std::getenv("FLYCAST_BENCH_SHOT");
+ 	while (s != nullptr && *s != '\0')
+ 	{
+@@ -196,7 +199,7 @@ void beforePresent()
+ #ifdef USE_OPENGL
+ 	if (!enabled || shotIdx >= shots.size() || !isOpenGL(config::RendererType))
+ 		return;
+-	u64 v = vblankCount.load(std::memory_order_acquire);
++	u64 v = shotByPresent ? presentNs.size() + 1 : vblankCount.load(std::memory_order_acquire);
+ 	if (v < shots[shotIdx])
+ 		return;
+ 	int w = settings.display.width;
+diff --git a/core/bench.h b/core/bench.h
+index 725c3cf..76cdff3 100644
+--- a/core/bench.h
++++ b/core/bench.h
+@@ -25,6 +25,7 @@
+ // FLYCAST_BENCH_INPUT=<a-b:BTN+BTN,...> scripted port A input by vblank range (replaces the pad)
+ //                              buttons A B X Y START UP DOWN LEFT RIGHT LT RT, stick SL SR SU SD
+ // FLYCAST_BENCH_SHOT=<a,b,..>  OpenGL only: save the frame presented after vblank a, b... as PPM
++// FLYCAST_BENCH_SHOT_BY=present  count FLYCAST_BENCH_SHOT in presented frames instead of vblanks
+ #pragma once
+ #include "types.h"
+ struct MapleInputState;

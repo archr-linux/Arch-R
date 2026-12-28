@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: itskenny0 <0@kenny.cat>
+Date: Thu, 10 Dec 2026 03:41:38 +0000
+Subject: [PATCH 14/41] x86-64 dynarec: precise code change tracking takes the
+ store rewrite too, for host tests
+
+---
+ core/rec-x64/rec_x64.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/core/rec-x64/rec_x64.cpp b/core/rec-x64/rec_x64.cpp
+index b78ffc9..e3206c3 100644
+--- a/core/rec-x64/rec_x64.cpp
++++ b/core/rec-x64/rec_x64.cpp
+@@ -977,6 +977,9 @@ private:
+ 		u32 addr;
+ 		if (!rdv_writeMemImmediate(op.rs1._imm, op.size, ptr, isram, addr, block))
+ 			return false;
++		// config::KeepCodeProtected: RAM stores take the fast path, whose fault on code can be rewritten
++		if (isram && bm_KeepCodeProtected())
++			return false;
+ 		if (isram)
+ 		{
+ 			// Immediate pointer to RAM: super-duper fast access
+@@ -1387,6 +1390,12 @@ public:
+ 		return rc;
+ 	}
+ 
++	// config::KeepCodeProtected: rewriteMemAccess only takes the fast memory handlers' faults
++	bool rewriteCodeStore(host_context_t &context, void *faultAddress) override
++	{
++		return rewrite(context, faultAddress);
++	}
++
+ 	void handleException(host_context_t &context) override
+ 	{
+ 		context.pc = (uintptr_t)::handleException;

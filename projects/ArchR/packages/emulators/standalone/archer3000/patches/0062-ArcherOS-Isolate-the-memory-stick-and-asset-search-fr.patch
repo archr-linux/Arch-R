@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 23:08:37 -0300
+Subject: [PATCH 62/63] ArcherOS: Isolate the memory stick and asset search
+ from stock PPSSPP
+
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 73b020e62d..eec1c3fb43 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -115,7 +115,7 @@ list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake/Modules)
+ include(CheckCXXSourceCompiles)
+ include(GNUInstallDirs)
+ 
+-add_compile_definitions(ASSETS_DIR="${CMAKE_INSTALL_FULL_DATADIR}/ppsspp/assets/")
++add_compile_definitions(ASSETS_DIR="/usr/config/archer-3000/assets/")
+ 
+ if(OPENXR AND NOT ARMV7_DEVICE)
+ 	add_compile_definitions(OPENXR)
+diff --git a/UI/NativeApp.cpp b/UI/NativeApp.cpp
+index cbc19417e2..a6e6bd5e5e 100644
+--- a/UI/NativeApp.cpp
++++ b/UI/NativeApp.cpp
+@@ -696,7 +696,8 @@ void NativeInit(int argc, const char *argv[], const CommandLineOptions &cmdLineO
+ #endif
+ #if defined(ASSETS_DIR)
+ 	g_VFS.Register("", new DirectoryReader(Path(ASSETS_DIR)));
+-#endif
++#else
++	// /usr/bin/assets belongs to the separate stock PPSSPP package.
+ #if !defined(MOBILE_DEVICE) && !defined(_WIN32) && !PPSSPP_PLATFORM(SWITCH)
+ 	g_VFS.Register("", new DirectoryReader(File::GetExeDirectory() / "assets"));
+ 	g_VFS.Register("", new DirectoryReader(File::GetExeDirectory()));
+@@ -717,6 +718,7 @@ void NativeInit(int argc, const char *argv[], const CommandLineOptions &cmdLineO
+ 	g_VFS.Register("", new DirectoryReader(Path("assets")));
+ #endif
+ 	g_VFS.Register("", new DirectoryReader(Path(savegame_dir)));
++#endif
+ 
+ #if PPSSPP_PLATFORM(WINDOWS) || PPSSPP_PLATFORM(MAC)
+ 	g_Config.defaultCurrentDirectory = Path(System_GetProperty(SYSPROP_USER_DOCUMENTS_DIR));
+@@ -804,7 +806,7 @@ void NativeInit(int argc, const char *argv[], const CommandLineOptions &cmdLineO
+ #elif PPSSPP_PLATFORM(WINDOWS)
+ 	// ...
+ #else
+-	g_Config.memStickDirectory = GetDefaultDesktopMemStickDirectory();
++	g_Config.memStickDirectory = Path("/storage/.config/archer-3000");
+ 	if (getenv("HOME") != nullptr) {
+ 		g_Config.defaultCurrentDirectory = Path(getenv("HOME"));
+ 	} else {

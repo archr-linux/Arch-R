@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 13:58:26 -0300
+Subject: [PATCH 38/41] bench: per vblank emulation thread CPU time and waits
+ (sound thread, renderer, pacing)
+
+vblank.csv gains cumulative columns: the emulation thread's CPU time, its
+waits for the sound thread and for the renderer at the end of a render,
+its pacing sleeps and the sound thread's run time, to see where a window
+of a run spends its time.
+---
+ core/bench.cpp              | 19 +++++++++++++++++--
+ core/bench.h                |  3 ++-
+ core/hw/pvr/Renderer_if.cpp |  5 +++++
+ 3 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/core/bench.cpp b/core/bench.cpp
+index 93c5595..c02b07c 100644
+--- a/core/bench.cpp
++++ b/core/bench.cpp
+@@ -62,6 +62,11 @@ static std::vector<u64> shots;
+ 
+ static std::vector<u64> vblankNs;
+ static std::vector<u64> vblankCycles;
++// per vblank, cumulative: emulation thread CPU time, its waits for the sound thread and for the
++// renderer, its pacing sleeps, and the sound thread's run time (ns)
++struct VblankCost { u64 cpu, aicaWait, rendWait, pacing, aicaRun; };
++static std::vector<VblankCost> vblankCost;
++std::atomic<u64> rendWaitNs;
+ static std::vector<u64> presentNs;
+ static std::vector<u64> presentVblank;
+ struct HashRec { u64 vblank; u64 ram, aram, vram; };
+@@ -190,6 +195,7 @@ void init()
+ 	size_t reserve = maxFrames != 0 ? maxFrames + 16 : 200000;
+ 	vblankNs.reserve(reserve);
+ 	vblankCycles.reserve(reserve);
++	vblankCost.reserve(reserve);
+ 	presentNs.reserve(reserve);
+ 	presentVblank.reserve(reserve);
+ 	hashes.reserve(hashEvery != 0 ? reserve / hashEvery + 2 : 0);
+@@ -209,6 +215,10 @@ void vblank()
+ 	{
+ 		vblankNs.push_back(nowNs());
+ 		vblankCycles.push_back(sh4_sched_now64());
++		timespec ts;
++		clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
++		vblankCost.push_back({ (u64)ts.tv_sec * 1000000000ull + ts.tv_nsec, aica::thread::stats.waitNs,
++				rendWaitNs.load(std::memory_order_relaxed), pacingSleepNs, aica::thread::stats.runNs });
+ 	}
+ 	if (fastForward)
+ 		settings.input.fastForwardMode = true;
+@@ -382,9 +392,14 @@ void term()
+ 	FILE *f = std::fopen(p.c_str(), "w");
+ 	if (f != nullptr)
+ 	{
+-		std::fprintf(f, "indice,ns,ciclos\n");
++		std::fprintf(f, "indice,ns,ciclos,cpu,aica_wait,rend_wait,pacing,aica_run\n");
+ 		for (size_t i = 0; i < vblankNs.size(); i++)
+-			std::fprintf(f, "%zu,%llu,%llu\n", i + 1, (unsigned long long)vblankNs[i], (unsigned long long)vblankCycles[i]);
++		{
++			const VblankCost& c = vblankCost[i];
++			std::fprintf(f, "%zu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", i + 1, (unsigned long long)vblankNs[i], (unsigned long long)vblankCycles[i],
++					(unsigned long long)c.cpu, (unsigned long long)c.aicaWait, (unsigned long long)c.rendWait,
++					(unsigned long long)c.pacing, (unsigned long long)c.aicaRun);
++		}
+ 		std::fclose(f);
+ 	}
+ 	p = outDir + "/present.csv";
+diff --git a/core/bench.h b/core/bench.h
+index 6e2c24c..01baf94 100644
+--- a/core/bench.h
++++ b/core/bench.h
+@@ -42,7 +42,8 @@ extern bool enabled;
+ extern bool audioDump;	// FLYCAST_BENCH_AUDIO=1
+ extern u64 audioPushNs;	// time spent in the audio backend push
+ extern std::atomic<u64> audioUnderruns;	// audio callbacks without enough samples (SDL backend)
+-extern u64 pacingSleepNs;	// rend.EvenFramePacing sleeps
++extern u64 pacingSleepNs;
++extern std::atomic<u64> rendWaitNs;	// emulation thread waiting for the renderer (rend_end_render)	// rend.EvenFramePacing sleeps
+ void pacingSample(int fill);	// audio queue fill seen by the pacing (1/1000)
+ u64 nowNs();
+ void init();
+diff --git a/core/hw/pvr/Renderer_if.cpp b/core/hw/pvr/Renderer_if.cpp
+index 921d31f..be3c283 100644
+--- a/core/hw/pvr/Renderer_if.cpp
++++ b/core/hw/pvr/Renderer_if.cpp
+@@ -2,6 +2,7 @@
+ #ifdef FLYCAST_A35_TA_WORKER
+ #include "ta.h"
+ #endif
++#include "bench.h"
+ #include "spg.h"
+ #include <chrono>
+ #ifdef FLYCAST_A35_MALI
+@@ -695,6 +696,10 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg)
+ 			renderWaitDeferred = true;
+ 		else
+ 			waitRenderEnd();
++		const u64 t0 = bench::enabled ? bench::nowNs() : 0;
++		renderEnd.Wait();
++		if (t0 != 0)
++			bench::rendWaitNs.fetch_add(bench::nowNs() - t0, std::memory_order_relaxed);
+ 	}
+ 
+ 	return 0;

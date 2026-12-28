@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 09:43:48 -0300
+Subject: [PATCH 11/63] ARM64: Let register jumps fall through to a compiled
+ destination
+
+
+diff --git a/Core/MIPS/ARM64/Arm64IRCompBranch.cpp b/Core/MIPS/ARM64/Arm64IRCompBranch.cpp
+index 60d0de1a41..74182cea9f 100644
+--- a/Core/MIPS/ARM64/Arm64IRCompBranch.cpp
++++ b/Core/MIPS/ARM64/Arm64IRCompBranch.cpp
+@@ -50,23 +50,22 @@ void Arm64JitBackend::CompIR_Exit(IRInst inst) {
+ 	case IROp::ExitToReg:
+ 		exitReg = regs_.MapGPR(inst.src1);
+ 		FlushAll();
+-		MOV(SCRATCH1, exitReg);
+-		// The dispatcher's lookup, here: each of these then has its own indirect branch, which the
+-		// CPU predicts far better than one shared by every jr. Anything unusual goes the long way.
+-		MovToPC(SCRATCH1);
++		// Store the full guest PC before masking the lookup address. Keep the
++		// common case (in time, compiled target) straight through to its own BR.
++		MovToPC(exitReg);
+ 		{
+-			// Out of the downcount, or no block yet: the dispatcher, with the PC stored.
+-			FixupBranch inTime = TBZ(DOWNCOUNTREG, 31);
+-			B(hooks_.dispatcher);
+-			SetJumpTarget(inTime);
+-			ANDI2R(SCRATCH1, SCRATCH1, Memory::BLOCK_SHADOW_ENTRY_MASK);
++			FixupBranch outOfTime = TBNZ(DOWNCOUNTREG, 31);
++			ANDI2R(SCRATCH1, exitReg, Memory::BLOCK_SHADOW_ENTRY_MASK);
+ 			MOVP2R(SCRATCH2_64, mips_->space->blockShadow);
+ 			LDR(SCRATCH1, SCRATCH2_64, SCRATCH1_64);
+-			FixupBranch found = CBNZ(SCRATCH1);
+-			B(dispatcherNoCheck_);
+-			SetJumpTarget(found);
++			FixupBranch missing = CBZ(SCRATCH1);
+ 			ADD(SCRATCH1_64, JITBASEREG, SCRATCH1_64);
+ 			BR(SCRATCH1_64);
++
++			// The dispatcher handles both the time check and an uncached PC.
++			SetJumpTarget(outOfTime);
++			SetJumpTarget(missing);
++			B(hooks_.dispatcher);
+ 		}
+ 		break;
+ 

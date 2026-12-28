@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 09:43:48 -0300
+Subject: [PATCH 12/63] ARM64: Branch out of linked blocks only when the time
+ slice expires
+
+
+diff --git a/Core/MIPS/ARM64/Arm64IRJit.cpp b/Core/MIPS/ARM64/Arm64IRJit.cpp
+index 8489b8e5b0..7c8da1e253 100644
+--- a/Core/MIPS/ARM64/Arm64IRJit.cpp
++++ b/Core/MIPS/ARM64/Arm64IRJit.cpp
+@@ -170,16 +170,17 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
+ 
+ 	bool wroteCheckedOffset = false;
+ 	if (jo.enableBlocklink && !jo.useBackJump) {
+-		SetBlockCheckedOffset(block_num, (int)GetOffset(GetCodePointer()));
++		// Keep the timeout stub close enough for a single TBNZ even on large blocks.
++		// Linked branches enter below it and normally fall through into the block.
++		const u8 *expired = GetCodePointer();
++		MOVI2R(SCRATCH1, startPC);
++		B(outerLoopPCInSCRATCH1_);
++
++		SetBlockCheckedOffset(block_num, (int)GetOffset(GetCodePointer()), (u16)(GetCodePointer() - expired));
+ 		wroteCheckedOffset = true;
+ 
+ 		WriteDebugPC(startPC);
+-
+-		// Check the sign bit to check if negative.
+-		FixupBranch normalEntry = TBZ(DOWNCOUNTREG, 31);
+-		MOVI2R(SCRATCH1, startPC);
+-		B(outerLoopPCInSCRATCH1_);
+-		SetJumpTarget(normalEntry);
++		TBNZ(DOWNCOUNTREG, 31, expired);
+ 	}
+ 
+ 	// Don't worry, the codespace isn't large enough to overflow offsets.
+diff --git a/Core/MIPS/IR/IRNativeCommon.cpp b/Core/MIPS/IR/IRNativeCommon.cpp
+index b9d5a9d709..cd7f3aa8d3 100644
+--- a/Core/MIPS/IR/IRNativeCommon.cpp
++++ b/Core/MIPS/IR/IRNativeCommon.cpp
+@@ -1067,7 +1067,7 @@ void IRNativeBackend::FinalizeBlock(int block_num, const JitOptions &jo) {
+ 
+ int IRNativeBackend::GetBlockCodeStart(int block_num) const {
+ 	const IRNativeBlock &nativeBlock = nativeBlocks_[block_num];
+-	return std::min(nativeBlock.entryOffset, nativeBlock.checkedOffset);
++	return std::min(nativeBlock.entryOffset, nativeBlock.checkedOffset - nativeBlock.checkedPrefixSize);
+ }
+ 
+ const IRNativeBlock *IRNativeBackend::GetNativeBlock(int block_num) const {
+@@ -1076,11 +1076,12 @@ const IRNativeBlock *IRNativeBackend::GetNativeBlock(int block_num) const {
+ 	return &nativeBlocks_[block_num];
+ }
+ 
+-void IRNativeBackend::SetBlockCheckedOffset(int block_num, int offset) {
++void IRNativeBackend::SetBlockCheckedOffset(int block_num, int offset, u16 prefixSize) {
+ 	if (block_num >= (int)nativeBlocks_.size())
+ 		nativeBlocks_.resize(block_num + 1);
+ 
+ 	nativeBlocks_[block_num].checkedOffset = offset;
++	nativeBlocks_[block_num].checkedPrefixSize = prefixSize;
+ }
+ 
+ void IRNativeBackend::SetBlockEntry(int block_num, u32 startPC, int offset) {
+diff --git a/Core/MIPS/IR/IRNativeCommon.h b/Core/MIPS/IR/IRNativeCommon.h
+index 474cf5d869..5e3c7e2f94 100644
+--- a/Core/MIPS/IR/IRNativeCommon.h
++++ b/Core/MIPS/IR/IRNativeCommon.h
+@@ -77,7 +77,9 @@ struct IRNativeBlock {
+ 	// past, and two at the end. Any more (a debugging feature might make them) go to the dispatcher.
+ 	static constexpr int MAX_EXITS = IR_MAX_CONTINUED_BRANCHES + 2;
+ 	IRNativeBlockExit exits[MAX_EXITS];
+-	int numExits = 0;
++	u16 numExits = 0;
++	// Count any code just before the checked entry towards this block in the profiler.
++	u16 checkedPrefixSize = 0;
+ 	// Code offset of each IR instruction, only kept when profiling.
+ 	std::vector<int> irOffsets;
+ };
+@@ -123,10 +125,10 @@ class IRNativeBackend {
+ 	int GetBlockEntry(int block_num) const {
+ 		return nativeBlocks_[block_num].entryOffset;
+ 	}
+-	// Where the block's code starts: its entry, or its checked entry if that comes first. Blocks'
+-	// code follows in block order.
++	// First code belonging to this block, including any stub before the checked entry.
++	// Blocks are emitted in order.
+ 	int GetBlockCodeStart(int block_num) const;
+-	void SetBlockCheckedOffset(int block_num, int offset);
++	void SetBlockCheckedOffset(int block_num, int offset, u16 prefixSize = 0);
+ 	void SetProfiling(bool profiling) {
+ 		profiling_ = profiling;
+ 	}

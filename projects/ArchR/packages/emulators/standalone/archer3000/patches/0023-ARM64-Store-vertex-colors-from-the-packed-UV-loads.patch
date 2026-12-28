@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 15:22:22 -0300
+Subject: [PATCH 23/63] ARM64: Store vertex colors from the packed UV loads
+
+
+diff --git a/GPU/Common/VertexDecoderHandwritten.cpp b/GPU/Common/VertexDecoderHandwritten.cpp
+index ce45e5f648..f193392fea 100644
+--- a/GPU/Common/VertexDecoderHandwritten.cpp
++++ b/GPU/Common/VertexDecoderHandwritten.cpp
+@@ -109,11 +109,11 @@ void VtxDec_Tu16_C8888_Pfloat(const u8 *srcp, u8 *dstp, int count, const UVScale
+ 	int i = 0;
+ #if PPSSPP_ARCH(ARM64_NEON)
+ 	// Take the UV word from each UV/color pair, then scale both vertices at once.
+-	// Keep the colors in registers before writing the expanded output.
++	// Store each color straight from lane 1 to avoid loading it a second time.
+ 	const float32x4_t pairScale = vcombine_f32(uvScale, uvScale);
+ 	const float32x4_t pairOff = vcombine_f32(uvOff, uvOff);
+ 	// Each load has packed UV in lane 0 and color in lane 1. Accumulate both
+-	// lanes and extract only the color once, before the odd vertex below.
++	// lanes and extract the combined alpha once, before the odd vertex below.
+ 	uint32x2_t pairAlpha = vdup_n_u32(0xFFFFFFFF);
+ 	for (; i + 1 < count; i += 2) {
+ 		const uint32x2_t a = vld1_u32(&src[i].packed_uv);
+@@ -122,14 +122,12 @@ void VtxDec_Tu16_C8888_Pfloat(const u8 *srcp, u8 *dstp, int count, const UVScale
+ 		const float32x4_t finalUV = vfmaq_f32(pairOff, vcvtq_f32_u32(vmovl_u16(uv)), pairScale);
+ 		const uint32x4_t pos0 = loadNormalPos(&src[i].nrm);
+ 		const uint32x4_t pos1 = loadNormalPos(&src[i + 1].nrm);
+-		const u32 col0 = src[i].col;
+-		const u32 col1 = src[i + 1].col;
+ 		pairAlpha = vand_u32(pairAlpha, vand_u32(a, b));
+ 		vst1_f32(&dst[i].u, vget_low_f32(finalUV));
+-		dst[i].col = col0;
++		vst1_lane_u32(&dst[i].col, a, 1);
+ 		vst1q_u32(&dst[i].nrm, pos0);
+ 		vst1_f32(&dst[i + 1].u, vget_high_f32(finalUV));
+-		dst[i + 1].col = col1;
++		vst1_lane_u32(&dst[i + 1].col, b, 1);
+ 		vst1q_u32(&dst[i + 1].nrm, pos1);
+ 	}
+ 	alpha = vget_lane_u32(pairAlpha, 1);

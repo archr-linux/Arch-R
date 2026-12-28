@@ -1,0 +1,71 @@
+From 2d10f1113d63d026afb4581b56a3faf335eae550 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 01:34:58 -0300
+Subject: [PATCH 66/83] ARM64: Fold adjacent shifts and low masks into bitfield
+ operations
+
+Use a single signed or unsigned extraction, or a high mask, when the second operation overwrites the shift result. Keep sign-fill bits and all intermediate values visible to other instructions. Test fresh and cached blocks against the interpreter.
+---
+ Core/MIPS/ARM64/Arm64IRCompALU.cpp | 39 +++++++++++++++++++++++++++++-
+ 1 file changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/Core/MIPS/ARM64/Arm64IRCompALU.cpp b/Core/MIPS/ARM64/Arm64IRCompALU.cpp
+index ac5ab6d0e2..2845622b61 100644
+--- a/Core/MIPS/ARM64/Arm64IRCompALU.cpp
++++ b/Core/MIPS/ARM64/Arm64IRCompALU.cpp
+@@ -19,6 +19,7 @@
+ // In other words, PPSSPP_ARCH(ARM64) || DISASM_ALL.
+ #if PPSSPP_ARCH(ARM64) || (PPSSPP_PLATFORM(WINDOWS) && !defined(__LIBRETRO__))
+ 
++#include "Common/BitScan.h"
+ #include "Common/CPUDetect.h"
+ #include "Core/MemMap.h"
+ #include "Core/MIPS/ARM64/Arm64IRJit.h"
+@@ -437,7 +438,43 @@ bool Arm64JitBackend::TryCompileShiftedOperand(IRInst inst) {
+ 	if (compilingIndex_ + 1 >= compilingCount_ || inst.dest == MIPS_REG_ZERO || inst.src2 == 0 || inst.src2 >= 32)
+ 		return false;
+ 	IRInst op = compilingInsts_[compilingIndex_ + 1];
+-	if (op.dest != inst.dest || (op.src1 == inst.dest) == (op.src2 == inst.dest))
++	if (op.dest != inst.dest)
++		return false;
++
++	// For immediate operations only src1 is a register. The shift count
++	// can have the same numeric value as the destination register.
++	if (op.src1 == inst.dest) {
++		if (inst.op == IROp::ShlImm && (op.op == IROp::SarImm || op.op == IROp::ShrImm) &&
++			op.src2 >= inst.src2 && op.src2 < 32) {
++			// (x << a) >> b extracts bits [b - a, 31 - a] with the
++			// signedness of the right shift.
++			regs_.Map(inst);
++			if (op.op == IROp::SarImm)
++				SBFM(regs_.R(inst.dest), regs_.R(inst.src1), op.src2 - inst.src2, 31 - inst.src2);
++			else
++				UBFM(regs_.R(inst.dest), regs_.R(inst.src1), op.src2 - inst.src2, 31 - inst.src2);
++			skipNextInst_ = true;
++			return true;
++		}
++		if (inst.op == IROp::ShrImm || inst.op == IROp::SarImm) {
++			if (op.op == IROp::ShlImm && op.src2 == inst.src2) {
++				regs_.Map(inst);
++				ANDI2R(regs_.R(inst.dest), regs_.R(inst.src1), ~0u << inst.src2, SCRATCH1);
++				skipNextInst_ = true;
++				return true;
++			}
++			// A low mask must exclude any bits introduced by sign extension.
++			if (op.op == IROp::AndConst && op.constant && (op.constant & (op.constant + 1)) == 0 &&
++				clz32_nonzero(op.constant) >= inst.src2) {
++				regs_.Map(inst);
++				UBFX(regs_.R(inst.dest), regs_.R(inst.src1), inst.src2, 32 - clz32_nonzero(op.constant));
++				skipNextInst_ = true;
++				return true;
++			}
++		}
++	}
++
++	if ((op.src1 == inst.dest) == (op.src2 == inst.dest))
+ 		return false;
+ 
+ 	ShiftType shift;
+-- 
+2.56.1
+

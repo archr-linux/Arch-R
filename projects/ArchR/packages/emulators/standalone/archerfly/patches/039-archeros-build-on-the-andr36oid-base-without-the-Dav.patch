@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 14:56:21 -0300
+Subject: [PATCH 39/41] archeros: build on the andr36oid base without the
+ Davcast JIT options
+
+The SDK wait loop skip options, their checkboxes and the bench counter
+of the Davcast JIT are dropped (the andr36oid tree has its own wait
+loop skip, Dynarec.WaitLoopSkip); the bench reports its turns. The
+renderer wait is counted inside waitRenderEnd().
+---
+ core/bench.cpp              | 5 ++---
+ core/cfg/option.cpp         | 3 ---
+ core/hw/pvr/Renderer_if.cpp | 6 ++----
+ core/ui/settings.cpp        | 6 ------
+ 4 files changed, 4 insertions(+), 16 deletions(-)
+
+diff --git a/core/bench.cpp b/core/bench.cpp
+index c02b07c..e328432 100644
+--- a/core/bench.cpp
++++ b/core/bench.cpp
+@@ -22,6 +22,7 @@
+ #include "hw/pvr/pvr_mem.h"
+ #include "hw/aica/aica_if.h"
+ #include "hw/aica/aica_thread.h"
++#include "hw/sh4/dyna/waitloops.h"
+ #include "hw/sh4/sh4_opcode_list.h"
+ #include "cfg/option.h"
+ #include "hw/pvr/Renderer_if.h"
+@@ -437,9 +438,7 @@ void term()
+ #endif
+ 				(int)config::AutoSkipFrame.get(), (int)config::VSync.get(),
+ 				(int)config::ThreadedRendering.get());
+-#if defined(__aarch64__) && !defined(LIBRETRO)
+-		std::fprintf(f, "idleskip_cycles=%llu\n", (unsigned long long)idleskip::skippedCycles);
+-#endif
++		std::fprintf(f, "waitloop_turns=%u\n", waitloops::turnsSkipped);
+ #ifndef LIBRETRO
+ 		std::fprintf(f, "aica_threaded=%d aica_batches=%llu aica_waits=%llu aica_wait_ms=%.1f aica_run_ms=%.1f audio_push_ms=%.1f audio_samples=%llu\n",
+ 				(int)config::ThreadedSound.get(), (unsigned long long)aica::thread::stats.batches,
+diff --git a/core/cfg/option.cpp b/core/cfg/option.cpp
+index a904e0d..4b607dc 100644
+--- a/core/cfg/option.cpp
++++ b/core/cfg/option.cpp
+@@ -29,9 +29,6 @@ Option<bool> DynarecEnabled("Dynarec.Enabled", true);
+ Option<bool> KeepCodeProtected("Dynarec.KeepCodeProtected", false);
+ Option<bool> CodeCache("Dynarec.CodeCache", true);
+ Option<int> WaitLoopSkip("Dynarec.WaitLoopSkip", 1);	// known loops (waitloops.cpp)
+-Option<bool> DynarecIdleSkip("Dynarec.IdleSkip", false);
+-Option<bool> DynarecWaitSkip("Dynarec.WaitSkip", true);
+-Option<bool> DynarecFastMatrix("Dynarec.FastMatrix", false);
+ Option<int> Sh4Clock("Sh4Clock", 200);
+ Option<int, false> Sh4IdleSkip("Sh4IdleSkip", 0);
+ #ifdef FLYCAST_A35_FIGHT_JIT
+diff --git a/core/hw/pvr/Renderer_if.cpp b/core/hw/pvr/Renderer_if.cpp
+index be3c283..a7b3ef1 100644
+--- a/core/hw/pvr/Renderer_if.cpp
++++ b/core/hw/pvr/Renderer_if.cpp
+@@ -57,6 +57,8 @@ static void waitRenderEnd()
+ 	renderEnd.Wait();
+ 	const u64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+ 			std::chrono::steady_clock::now() - start).count();
++	if (bench::enabled)
++		bench::rendWaitNs.fetch_add(ns, std::memory_order_relaxed);
+ 	// Only count real blocking (futex sleep), not the already-signalled case.
+ 	if (ns > 20000)
+ 	{
+@@ -696,10 +698,6 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg)
+ 			renderWaitDeferred = true;
+ 		else
+ 			waitRenderEnd();
+-		const u64 t0 = bench::enabled ? bench::nowNs() : 0;
+-		renderEnd.Wait();
+-		if (t0 != 0)
+-			bench::rendWaitNs.fetch_add(bench::nowNs() - t0, std::memory_order_relaxed);
+ 	}
+ 
+ 	return 0;
+diff --git a/core/ui/settings.cpp b/core/ui/settings.cpp
+index aa080c5..6242639 100644
+--- a/core/ui/settings.cpp
++++ b/core/ui/settings.cpp
+@@ -57,12 +57,6 @@ static void gui_settings_advanced()
+ 		OptionSlider(T("SH4 Clock"), config::Sh4Clock, 100, 300,
+ 				T("Over/Underclock the main SH4 CPU. Default is 200 MHz. Other values may crash, freeze or trigger unexpected nuclear reactions."),
+ 				"%d MHz");
+-		OptionCheckbox(T("Idle Loop Skip"), config::DynarecIdleSkip,
+-				T("Skip the passes of the game's wait loops. Faster. Takes effect after restarting the game"));
+-		OptionCheckbox(T("SDK Wait Loop Skip"), config::DynarecWaitSkip,
+-				T("Skip the passes of the SDK loop that waits for an interrupt, without changing the emulated timing. Faster. Takes effect after restarting the game"));
+-		OptionCheckbox(T("Fast Matrix Math"), config::DynarecFastMatrix,
+-				T("Single precision FTRV/FIPR. Faster but less accurate. Takes effect after restarting the game"));
+     }
+ #ifdef GDB_SERVER
+ 	ImGui::Spacing();

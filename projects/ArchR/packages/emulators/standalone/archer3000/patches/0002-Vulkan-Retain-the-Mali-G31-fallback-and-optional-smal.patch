@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Wed, 23 Dec 2026 22:12:39 -0300
+Subject: [PATCH 02/63] Vulkan: Retain the Mali-G31 fallback and optional small
+ heap tuning
+
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 773b7c9043..928df53092 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -403,13 +403,12 @@ endif()
+ # Cocoa (TextDrawerCocoa) and doesn't need it.
+ if(SDL_LIB_TARGET AND NOT USE_LIBNX AND NOT MACOSX)
+ 	find_package(SDL3_ttf QUIET)
+-	if(NOT SDL3_ttf_FOUND)
+-		if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (EXISTS "/usr/bin/apt" OR EXISTS "/usr/bin/apt-get" OR EXISTS "/etc/debian_version"))
+-			message(FATAL_ERROR "SDL3_ttf not found. Install dependencies with: sudo apt install libsdl3-ttf-dev")
+-		else()
+-			message(FATAL_ERROR "SDL3_ttf not found. Install SDL3_ttf development packages for your distribution and retry.")
+-		endif()
+-	endif()
++endif()
++# Arch R: no SDL3_ttf in the distribution yet. Without it the UI draws text
++# with the font atlas, as on the Switch, instead of stopping the build.
++if(SDL_LIB_TARGET AND NOT USE_LIBNX AND NOT MACOSX AND NOT SDL3_ttf_FOUND)
++	message(WARNING "SDL3_ttf not found - the UI falls back to the font atlas")
++elseif(SDL_LIB_TARGET AND NOT USE_LIBNX AND NOT MACOSX)
+ 	set(SDL_TTF_LIB_TARGET SDL3_ttf::SDL3_ttf)
+ 	message(STATUS "Using SDL3 and SDL3_ttf")
+ 	add_compile_definitions(USE_SDL3_TTF)
+@@ -1402,6 +1401,9 @@ if(HEADLESS)
+ 	endif()
+ 	if(SDL_LIB_TARGET)
+ 		target_link_libraries(PPSSPPHeadless ${SDL_LIB_TARGET})
++		if(USING_GLES2 AND NOT NO_OPENGL)
++			target_link_libraries(PPSSPPHeadless Common ${OPENGL_LIBRARIES})
++		endif()
+ 	endif()
+ 	if(SDL_TTF_LIB_TARGET)
+ 		target_link_libraries(PPSSPPHeadless ${SDL_TTF_LIB_TARGET})
+diff --git a/GPU/Vulkan/TextureCacheVulkan.cpp b/GPU/Vulkan/TextureCacheVulkan.cpp
+index 1df467ec60..011b644bbd 100644
+--- a/GPU/Vulkan/TextureCacheVulkan.cpp
++++ b/GPU/Vulkan/TextureCacheVulkan.cpp
+@@ -305,6 +305,13 @@ void TextureCacheVulkan::CompileScalingShader() {
+ 		return;
+ 	}
+ 
++	// The texture upscaling compute shaders (MMPX, xBRZ...) hang the
++	// Mali-G31 under Mesa's PanVK: the GPU stops and the console freezes
++	// when the first texture uploads. Scale on the CPU there instead.
++	const VkPhysicalDeviceProperties &props = vulkan->GetPhysicalDeviceProperties().properties;
++	if (props.vendorID == VULKAN_VENDOR_ARM && strstr(props.deviceName, "Mali-G31"))
++		return;
++
+ 	ReloadAllPostShaderInfo(draw_);
+ 	const TextureShaderInfo *shaderInfo = GetTextureShaderInfo(g_Config.sTextureShaderName);
+ 	if (!shaderInfo || shaderInfo->computeShaderFiles.empty())
+diff --git a/ext/vma/CMakeLists.txt b/ext/vma/CMakeLists.txt
+index 3627184419..f3442dd12d 100644
+--- a/ext/vma/CMakeLists.txt
++++ b/ext/vma/CMakeLists.txt
+@@ -2,3 +2,9 @@ add_library(vma STATIC
+ 	vk_mem_alloc.cpp
+ 	vk_mem_alloc.h
+ )
++
++# Adapted from djparentx/DavPSP v1.0.0 for the RK3326/RK3562 Mali heaps.
++option(ARCHEROS_MALI_VMA "Prefer 32 MiB VMA blocks on Mali heaps above 256 MiB" OFF)
++if(ARCHEROS_MALI_VMA)
++	target_compile_definitions(vma PRIVATE VMA_SMALL_HEAP_MAX_SIZE=268435456ULL VMA_DEFAULT_LARGE_HEAP_BLOCK_SIZE=33554432ULL)
++endif()

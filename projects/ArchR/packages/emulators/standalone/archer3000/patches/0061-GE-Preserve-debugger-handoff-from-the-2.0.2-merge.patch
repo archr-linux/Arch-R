@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 23:07:29 -0300
+Subject: [PATCH 61/63] GE: Preserve debugger handoff from the 2.0.2 merge
+
+
+diff --git a/GPU/GPUCommon.cpp b/GPU/GPUCommon.cpp
+index 4b17eab861..feb6fb8879 100644
+--- a/GPU/GPUCommon.cpp
++++ b/GPU/GPUCommon.cpp
+@@ -186,8 +186,11 @@ void GPUCommon::WorkerService() {
+ 	if (workerMode_ == 0 || OnWorkerThread())
+ 		return;
+ 	WorkerDrain();
+-	if (workerYielded_ && std::this_thread::get_id() == emuThreadId_)
+-		ProcessDLQueue();
++	if (workerYielded_ && std::this_thread::get_id() == emuThreadId_) {
++		if (ProcessDLQueue() == DLResult::DebugBreak) {
++			Core_EnterGeSteppingOutsideSyscall();
++		}
++	}
+ }
+ 
+ // How many commands can run from pc: up to the stall, and never past the end of memory.
+@@ -212,17 +215,15 @@ static bool IsShortList(const DisplayList &list) {
+ 	return false;
+ }
+ 
+-void GPUCommon::WorkerKick() {
++DLResult GPUCommon::WorkerKick() {
+ 	if (workerMode_ == 0) {
+-		ProcessDLQueue();
+-		return;
++		return ProcessDLQueue();
+ 	}
+ 	emuThreadId_ = std::this_thread::get_id();
+ 	const bool fast = !(dumpThisFrame_ || recorder_.IsActive() || NeedsSlowInterpreter() || breakpoints_.HasBreakpoints());
+ 	// Mode 2 always measures the handoff, even for a tiny list.
+ 	if (!fast || workerYielded_ || (workerMode_ != 2 && !dlQueue.empty() && IsShortList(dls[dlQueue.front()]))) {
+-		ProcessDLQueue();
+-		return;
++		return ProcessDLQueue();
+ 	}
+ 	{
+ 		std::lock_guard<std::mutex> guard(workerMutex_);
+@@ -232,8 +233,12 @@ void GPUCommon::WorkerKick() {
+ 		workerBusyFlag_.store(true, std::memory_order_release);
+ 	}
+ 	workerWake_.notify_one();
+-	if (workerMode_ == 2)
+-		WorkerService();
++	if (workerMode_ == 2) {
++		WorkerDrain();
++		if (workerYielded_)
++			return ProcessDLQueue();
++	}
++	return DLResult::Done;
+ }
+ 
+ void GPUCommon::TriggerSyncOrDefer(int type, int id, u64 atTicks) {
+@@ -1260,6 +1265,12 @@ DLResult GPUCommon::ProcessDLQueueFrom(u64 ticks) {
+ 				if (workerYielded_)
+ 					break;
+ 			} else {
++				// A debugger may have attached after WorkerKick(). Only the emulation thread
++				// can enter stepping. Hand the list back before executing its first slow op.
++				if (OnWorkerThread()) {
++					workerYielded_ = true;
++					break;
++				}
+ 				// When a Ge debugger is active (or similar), we do more checking.
+ 				if (!SlowRunLoop(list)) {
+ 					// Hit a breakpoint, so we set the state and bail. We can resume later.
+diff --git a/GPU/GPUCommon.h b/GPU/GPUCommon.h
+index 831484310b..0287e26b13 100644
+--- a/GPU/GPUCommon.h
++++ b/GPU/GPUCommon.h
+@@ -135,7 +135,7 @@ class GPUCommon {
+ 	// WorkerDrain(), then finishes a list the worker stopped at an END, on this thread.
+ 	void WorkerService();
+ 	// Runs the queue on the worker (or here, when the worker can't take it). Call after WorkerDrain().
+-	void WorkerKick();
++	DLResult WorkerKick();
+ 	// Before the GPU goes away.
+ 	void WorkerShutdown();
+ 	// The worker owns the GE right now (lock-free peek, for callers that can skip their work).

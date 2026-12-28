@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 13:01:08 -0300
+Subject: [PATCH 16/63] Vulkan: Reuse validated driver pipelines on Soysauce by
+ opt-in
+
+
+diff --git a/GPU/Vulkan/DriverCache.h b/GPU/Vulkan/DriverCache.h
+new file mode 100644
+index 0000000000..83c007fbdb
+--- /dev/null
++++ b/GPU/Vulkan/DriverCache.h
+@@ -0,0 +1,47 @@
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "ext/vulkan/vulkan_core.h"
++#include "ext/xxhash.h"
++
++namespace VulkanDriverCache {
++
++// A separate, local file. Keep the portable shader and pipeline ID cache unchanged.
++constexpr uint32_t MAGIC = 0x31434456;  // VDC1
++constexpr uint32_t MAX_BYTES = 16 * 1024 * 1024;
++
++struct Header {
++	uint32_t magic;
++	uint32_t driverVersion;
++	uint32_t pointerSize;
++	uint32_t dataSize;
++	uint64_t checksum;
++};
++static_assert(sizeof(Header) == 24);
++
++inline bool ValidSize(uint64_t size) {
++	return size > sizeof(VkPipelineCacheHeaderVersionOne) && size <= MAX_BYTES;
++}
++
++inline Header MakeHeader(const VkPhysicalDeviceProperties &props, const std::vector<uint8_t> &data) {
++	return { MAGIC, props.driverVersion, sizeof(void *), (uint32_t)data.size(), XXH3_64bits(data.data(), data.size()) };
++}
++
++inline bool Validate(const VkPhysicalDeviceProperties &props, const Header &header, const std::vector<uint8_t> &data) {
++	if (!ValidSize(data.size()) || header.magic != MAGIC || header.driverVersion != props.driverVersion ||
++		header.pointerSize != sizeof(void *) || header.dataSize != data.size()) {
++		return false;
++	}
++
++	VkPipelineCacheHeaderVersionOne vkHeader{};
++	memcpy(&vkHeader, data.data(), sizeof(vkHeader));
++	return vkHeader.headerSize == sizeof(vkHeader) && vkHeader.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
++		vkHeader.vendorID == props.vendorID && vkHeader.deviceID == props.deviceID &&
++		!memcmp(vkHeader.pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE) &&
++		header.checksum == XXH3_64bits(data.data(), data.size());
++}
++
++}  // namespace VulkanDriverCache
+diff --git a/GPU/Vulkan/GPU_Vulkan.cpp b/GPU/Vulkan/GPU_Vulkan.cpp
+index 118ef87bf2..81b0609d05 100644
+--- a/GPU/Vulkan/GPU_Vulkan.cpp
++++ b/GPU/Vulkan/GPU_Vulkan.cpp
+@@ -140,8 +140,7 @@ void GPU_Vulkan::LoadCache(const Path &filename) {
+ 		}
+ 	}
+ 	if (result) {
+-		// WARNING: See comment in LoadPipelineCache if you are tempted to flip the second parameter to true.
+-		result = pipelineManager_->LoadPipelineCache(f, false, shaderManagerVulkan_, draw_, drawEngine_.GetPipelineLayout(), msaaLevel_);
++		result = pipelineManager_->LoadPipelineCache(f, filename, shaderManagerVulkan_, draw_, drawEngine_.GetPipelineLayout(), msaaLevel_);
+ 	}
+ 	fclose(f);
+ 
+@@ -170,10 +169,10 @@ void GPU_Vulkan::SaveCache(const Path &filename) {
+ 	if (!f)
+ 		return;
+ 	shaderManagerVulkan_->SaveCache(f, &drawEngine_);
+-	// WARNING: See comment in LoadCache if you are tempted to flip the second parameter to true.
+-	pipelineManager_->SavePipelineCache(f, false, shaderManagerVulkan_, draw_);
++	pipelineManager_->SavePipelineCache(f);
+ 	fclose(f);
+ 	if (AppendShaderCacheChecksum(filename)) {
++		pipelineManager_->SaveDriverCache(filename);
+ 		INFO_LOG(Log::G3D, "Saved Vulkan pipeline cache");
+ 	} else {
+ 		ERROR_LOG(Log::G3D, "Failed to write the Vulkan pipeline cache");
+diff --git a/GPU/Vulkan/PipelineManagerVulkan.cpp b/GPU/Vulkan/PipelineManagerVulkan.cpp
+index 3490e34cbf..c5963f5180 100644
+--- a/GPU/Vulkan/PipelineManagerVulkan.cpp
++++ b/GPU/Vulkan/PipelineManagerVulkan.cpp
+@@ -1,4 +1,6 @@
++#include <cstdlib>
+ #include <cstring>
++#include "Common/TimeUtil.h"
+ #include <memory>
+ #include <set>
+ #include "Common/Profiler/Profiler.h"
+@@ -8,6 +10,7 @@
+ #include "Common/Data/Text/StringWriter.h"
+ #include "Common/GPU/Vulkan/VulkanContext.h"
+ #include "GPU/Vulkan/PipelineManagerVulkan.h"
++#include "GPU/Vulkan/DriverCache.h"
+ #include "GPU/Vulkan/ShaderManagerVulkan.h"
+ #include "GPU/Common/ShaderId.h"
+ #include "GPU/GPUDefinitions.h"
+@@ -63,6 +66,7 @@ void PipelineManagerVulkan::InvalidateMSAAPipelines() {
+ }
+ 
+ void PipelineManagerVulkan::DeviceLost() {
++	loadedDriverCache_ = false;
+ 	Clear();
+ 	if (pipelineCache_ != VK_NULL_HANDLE)
+ 		vulkan_->Delete().QueueDeletePipelineCache(pipelineCache_);
+@@ -611,14 +615,100 @@ std::string VulkanPipelineKey::GetDescription(DebugShaderStringType stringType)
+ 	}
+ }
+ 
+-// For some reason this struct is only defined in the spec, not in the headers.
+-struct VkPipelineCacheHeader {
+-	uint32_t headerSize;
+-	VkPipelineCacheHeaderVersion version;
+-	uint32_t vendorId;
+-	uint32_t deviceId;
+-	uint8_t uuid[VK_UUID_SIZE];
+-};
++// Only the tested Soysauce driver. Opt in only on trusted local storage. The
++// checksum detects accidental corruption, it cannot authenticate arbitrary data.
++static bool DriverCacheEnabled(const VkPhysicalDeviceProperties &props) {
++#if PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID) && PPSSPP_ARCH(ARM64) && !defined(HAVE_LIBRETRO_VFS)
++	const char *option = std::getenv("PPSSPP_VULKAN_DRIVER_CACHE");
++	return option && !strcmp(option, "1") && props.vendorID == VULKAN_VENDOR_ARM &&
++		props.deviceID == 0x70930000 && props.driverVersion == VK_MAKE_VERSION(29, 1, 0);
++#else
++	return false;
++#endif
++}
++
++static std::vector<uint8_t> ReadDriverCache(const Path &filename, const VkPhysicalDeviceProperties &props) {
++	File::IOFile file(filename, "rb");
++	VulkanDriverCache::Header header;
++	if (!file || !file.ReadArray(&header, 1) || !VulkanDriverCache::ValidSize(header.dataSize) ||
++		file.GetSize() != sizeof(header) + header.dataSize) {
++		return {};
++	}
++	std::vector<uint8_t> data(header.dataSize);
++	if (!file.ReadBytes(data.data(), data.size()) || !VulkanDriverCache::Validate(props, header, data)) {
++		return {};
++	}
++	return data;
++}
++
++// Called after StopThreads(), when no worker can still be adding pipelines.
++void PipelineManagerVulkan::SaveDriverCache(const Path &filename) {
++	const auto &props = vulkan_->GetPhysicalDeviceProperties().properties;
++	if (!pipelineCache_ || !DriverCacheEnabled(props)) {
++		return;
++	}
++
++	size_t size = 0;
++	VkDevice device = vulkan_->GetDevice();
++	if (vkGetPipelineCacheData(device, pipelineCache_, &size, nullptr) != VK_SUCCESS || !VulkanDriverCache::ValidSize(size)) {
++		return;
++	}
++	std::vector<uint8_t> data(size);
++	if (vkGetPipelineCacheData(device, pipelineCache_, &size, data.data()) != VK_SUCCESS || size != data.size()) {
++		return;
++	}
++	const auto header = VulkanDriverCache::MakeHeader(props, data);
++	if (!VulkanDriverCache::Validate(props, header, data) || (loadedDriverCache_ && header.checksum == driverCacheChecksum_)) {
++		return;
++	}
++
++	const Path path = filename.WithExtraExtension(".driver");
++	const Path temp = path.WithExtraExtension(".tmp." + std::to_string(time_now_raw()));
++	File::IOFile file(temp, "wbx");
++	if (!file) {
++		return;
++	}
++	bool written = file.WriteArray(&header, 1) && file.WriteBytes(data.data(), data.size());
++	if (!file.Close() || !written || !File::Rename(temp, path)) {
++		File::Delete(temp);
++		WARN_LOG(Log::G3D, "Failed to save Vulkan driver cache");
++		return;
++	}
++	INFO_LOG(Log::G3D, "Saved Vulkan driver cache (%u bytes)", header.dataSize);
++}
++
++bool PipelineManagerVulkan::InitPipelineCache(const Path &filename) {
++	if (pipelineCache_) {
++		return true;
++	}
++
++	const auto &props = vulkan_->GetPhysicalDeviceProperties().properties;
++	VkPipelineCacheCreateInfo pc{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
++	if (DriverCacheEnabled(props)) {
++		auto data = ReadDriverCache(filename.WithExtraExtension(".driver"), props);
++		if (!data.empty()) {
++			pc.pInitialData = data.data();
++			pc.initialDataSize = data.size();
++			if (vkCreatePipelineCache(vulkan_->GetDevice(), &pc, nullptr, &pipelineCache_) == VK_SUCCESS) {
++				loadedDriverCache_ = true;
++				driverCacheChecksum_ = XXH3_64bits(data.data(), data.size());
++				INFO_LOG(Log::G3D, "Loaded Vulkan driver cache (%u bytes)", (uint32_t)data.size());
++				return true;
++			}
++			WARN_LOG(Log::G3D, "Driver rejected Vulkan cache, retrying with an empty cache");
++			pc.pInitialData = nullptr;
++			pc.initialDataSize = 0;
++		}
++	}
++
++	VkResult result = vkCreatePipelineCache(vulkan_->GetDevice(), &pc, nullptr, &pipelineCache_);
++	if (result != VK_SUCCESS) {
++		pipelineCache_ = VK_NULL_HANDLE;
++		WARN_LOG(Log::G3D, "vkCreatePipelineCache failed (%08x)", (u32)result);
++		return false;
++	}
++	return true;
++}
+ 
+ struct StoredVulkanPipelineKey {
+ 	VulkanPipelineRasterStateKey raster;
+@@ -637,32 +727,7 @@ struct StoredVulkanPipelineKey {
+ 
+ // If you're looking for how to invalidate the cache, bump SHADER_CACHE_VERSION in ShaderCommon.h.
+ // (Header of the same file this is stored in).
+-void PipelineManagerVulkan::SavePipelineCache(FILE *file, bool saveRawPipelineCache, ShaderManagerVulkan *shaderManager, Draw::DrawContext *drawContext) {
+-	VulkanRenderManager *rm = (VulkanRenderManager *)drawContext->GetNativeObject(Draw::NativeObject::RENDER_MANAGER);
+-	VulkanQueueRunner *queueRunner = rm->GetQueueRunner();
+-
+-	size_t dataSize = 0;
+-	uint32_t size;
+-
+-	if (saveRawPipelineCache) {
+-		// WARNING: See comment in LoadCache before using this path.
+-		VkResult result = vkGetPipelineCacheData(vulkan_->GetDevice(), pipelineCache_, &dataSize, nullptr);
+-		uint32_t size = (uint32_t)dataSize;
+-		if (result != VK_SUCCESS) {
+-			size = 0;
+-			fwrite(&size, sizeof(size), 1, file);
+-			return;
+-		}
+-		auto buffer = std::make_unique<uint8_t[]>(dataSize);
+-		vkGetPipelineCacheData(vulkan_->GetDevice(), pipelineCache_, &dataSize, buffer.get());
+-		size = (uint32_t)dataSize;
+-		fwrite(&size, sizeof(size), 1, file);
+-		fwrite(buffer.get(), 1, size, file);
+-		NOTICE_LOG(Log::G3D, "Saved Vulkan pipeline cache (%d bytes).", (int)size);
+-	}
+-
+-	int64_t seekPosOnFailure = File::Ftell(file);
+-
++void PipelineManagerVulkan::SavePipelineCache(FILE *file) {
+ 	// Since we don't include the full pipeline key, there can be duplicates,
+ 	// caused by things like switching from buffered to non-buffered rendering.
+ 	// Make sure the set of pipelines we write is "unique".
+@@ -685,7 +750,7 @@ void PipelineManagerVulkan::SavePipelineCache(FILE *file, bool saveRawPipelineCa
+ 	});
+ 
+ 	// Write the number of pipelines.
+-	size = (uint32_t)keys.size();
++	uint32_t size = (uint32_t)keys.size();
+ 	fwrite(&size, sizeof(size), 1, file);
+ 
+ 	// Write the pipelines.
+@@ -696,61 +761,13 @@ void PipelineManagerVulkan::SavePipelineCache(FILE *file, bool saveRawPipelineCa
+ 	NOTICE_LOG(Log::G3D, "Saved Vulkan pipeline ID cache (%d unique pipelines/%d).", (int)keys.size(), (int)pipelines_.size());
+ }
+ 
+-bool PipelineManagerVulkan::LoadPipelineCache(FILE *file, bool loadRawPipelineCache, ShaderManagerVulkan *shaderManager, Draw::DrawContext *drawContext, VKRPipelineLayout *layout, int multiSampleLevel) {
++bool PipelineManagerVulkan::LoadPipelineCache(FILE *file, const Path &filename, ShaderManagerVulkan *shaderManager, Draw::DrawContext *drawContext, VKRPipelineLayout *layout, int multiSampleLevel) {
+ 	VulkanRenderManager *rm = (VulkanRenderManager *)drawContext->GetNativeObject(Draw::NativeObject::RENDER_MANAGER);
+-	VulkanQueueRunner *queueRunner = rm->GetQueueRunner();
+-
+-	uint32_t size = 0;
+-	if (loadRawPipelineCache) {
+-		NOTICE_LOG(Log::G3D, "WARNING: Using the badly tested raw pipeline cache path!!!!");
+-		// WARNING: Do not use this path until after reading and implementing https://zeux.io/2019/07/17/serializing-pipeline-cache/ !
+-		bool success = fread(&size, sizeof(size), 1, file) == 1;
+-		if (!size || !success) {
+-			WARN_LOG(Log::G3D, "Zero-sized Vulkan pipeline cache.");
+-			return true;
+-		}
+-		auto buffer = std::make_unique<uint8_t[]>(size);
+-		success = fread(buffer.get(), 1, size, file) == size;
+-		// Verify header.
+-		VkPipelineCacheHeader *header = (VkPipelineCacheHeader *)buffer.get();
+-		if (!success || header->version != VK_PIPELINE_CACHE_HEADER_VERSION_ONE) {
+-			// Bad header, don't do anything.
+-			WARN_LOG(Log::G3D, "Bad Vulkan pipeline cache header - ignoring");
+-			return false;
+-		}
+-		if (0 != memcmp(header->uuid, vulkan_->GetPhysicalDeviceProperties().properties.pipelineCacheUUID, VK_UUID_SIZE)) {
+-			// Wrong hardware/driver/etc.
+-			WARN_LOG(Log::G3D, "Bad Vulkan pipeline cache UUID - ignoring");
+-			return false;
+-		}
+-
+-		VkPipelineCacheCreateInfo pc{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+-		pc.pInitialData = buffer.get();
+-		pc.initialDataSize = size;
+-		pc.flags = 0;
+-		VkPipelineCache cache;
+-		VkResult res = vkCreatePipelineCache(vulkan_->GetDevice(), &pc, nullptr, &cache);
+-		if (res != VK_SUCCESS) {
+-			return false;
+-		}
+-		if (!pipelineCache_) {
+-			pipelineCache_ = cache;
+-		} else {
+-			vkMergePipelineCaches(vulkan_->GetDevice(), pipelineCache_, 1, &cache);
+-		}
+-		NOTICE_LOG(Log::G3D, "Loaded Vulkan binary pipeline cache (%d bytes).", (int)size);
+-		// Note that after loading the cache, it's still a good idea to pre-create the various pipelines.
+-	} else {
+-		if (!pipelineCache_) {
+-			VkPipelineCacheCreateInfo pc{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+-			VkResult res = vkCreatePipelineCache(vulkan_->GetDevice(), &pc, nullptr, &pipelineCache_);
+-			if (res != VK_SUCCESS) {
+-				WARN_LOG(Log::G3D, "vkCreatePipelineCache failed (%08x), highly unexpected", (u32)res);
+-				return false;
+-			}
+-		}
++	if (!InitPipelineCache(filename)) {
++		return false;
+ 	}
+ 
++	uint32_t size = 0;
+ 	// Read the number of pipelines.
+ 	bool failed = fread(&size, sizeof(size), 1, file) != 1;
+ 
+diff --git a/GPU/Vulkan/PipelineManagerVulkan.h b/GPU/Vulkan/PipelineManagerVulkan.h
+index 1c1c922780..01014e34fc 100644
+--- a/GPU/Vulkan/PipelineManagerVulkan.h
++++ b/GPU/Vulkan/PipelineManagerVulkan.h
+@@ -102,13 +102,17 @@ class PipelineManagerVulkan {
+ 	std::vector<std::string> DebugGetObjectIDs(DebugShaderType type) const;
+ 
+ 	// Saves data for faster creation next time.
+-	void SavePipelineCache(FILE *file, bool saveRawPipelineCache, ShaderManagerVulkan *shaderManager, Draw::DrawContext *drawContext);
+-	bool LoadPipelineCache(FILE *file, bool loadRawPipelineCache, ShaderManagerVulkan *shaderManager, Draw::DrawContext *drawContext, VKRPipelineLayout *layout, int multiSampleLevel);
++	void SavePipelineCache(FILE *file);
++	void SaveDriverCache(const Path &filename);
++	bool LoadPipelineCache(FILE *file, const Path &filename, ShaderManagerVulkan *shaderManager, Draw::DrawContext *drawContext, VKRPipelineLayout *layout, int multiSampleLevel);
+ 
+ 	// For analysis only.
+ 	const DenseHashMap<VulkanPipelineKey, VulkanPipeline *> &GetPipelines() const { return pipelines_; }
+ 
+ private:
++	bool InitPipelineCache(const Path &filename);
++	bool loadedDriverCache_ = false;
++	uint64_t driverCacheChecksum_ = 0;
+ 	DenseHashMap<VulkanPipelineKey, VulkanPipeline *> pipelines_;
+ 	VkPipelineCache pipelineCache_ = VK_NULL_HANDLE;
+ 	VulkanContext *vulkan_;

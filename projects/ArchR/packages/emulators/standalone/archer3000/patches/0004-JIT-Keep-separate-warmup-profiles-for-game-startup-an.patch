@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Wed, 23 Dec 2026 23:54:30 -0300
+Subject: [PATCH 04/63] JIT: Keep separate warmup profiles for game startup and
+ savestate loads
+
+
+diff --git a/Core/MIPS/IR/IRJit.cpp b/Core/MIPS/IR/IRJit.cpp
+index aef9ad7df9..f36fcc61a2 100644
+--- a/Core/MIPS/IR/IRJit.cpp
++++ b/Core/MIPS/IR/IRJit.cpp
+@@ -120,6 +120,8 @@ IRJit::IRJit(MIPSState *mipsState, bool compileToNative) : frontend_(mipsState->
+ }
+ 
+ IRJit::~IRJit() {
++	if (bootWarmup_)
++		bootWarmup_->Save(bootRounding_);
+ 	if (warmup_)
+ 		warmup_->Save(frontend_.UsesRoundingChecks());
+ }
+@@ -127,6 +129,16 @@ IRJit::~IRJit() {
+ IRInterpreterJit::IRInterpreterJit(MIPSState *mipsState) : IRJit(mipsState, false) {}
+ 
+ void IRJit::DoState(PointerWrap &p) {
++	if (p.mode == PointerWrap::MODE_READ && !fromState_) {
++		fromState_ = true;
++		if (warmup_) {
++			// Keep disk writes off the state load path. Repeated loads and rewinds
++			// in this JIT share the same resume profile.
++			bootRounding_ = frontend_.UsesRoundingChecks();
++			bootWarmup_ = std::move(warmup_);
++			warmupPending_ = true;
++		}
++	}
+ 	if (frontend_.DoState(p)) {
+ 		ClearCache();
+ 	}
+@@ -375,21 +387,26 @@ void IRJit::InvalidateCacheExcept(const std::vector<std::pair<u32, u32>> &keep)
+ 
+ void IRJit::Warmup(u32 address) {
+ 	warmupPending_ = false;
+-	const std::string name = JitWarmup::CacheName(g_paramSFO.GetValueString("DISC_ID"), g_paramSFO.GetValueString("DISC_VERSION"));
++	const std::string name = JitWarmup::CacheName(g_paramSFO.GetValueString("DISC_ID"), g_paramSFO.GetValueString("DISC_VERSION"), fromState_);
+ 	if (name.empty() || g_breakpoints.HasBreakPoints() || g_breakpoints.HasMemChecks() || g_breakpoints.HasRegBreakpoints())
+ 		return;
+ 	if (!warmup_)
+-		warmup_ = std::make_unique<JitWarmup>(GetSysDirectory(DIRECTORY_CACHE) / "JIT", name);
+-	if (warmup_->Hints().empty())
++		warmup_ = std::make_unique<JitWarmup>(GetSysDirectory(DIRECTORY_CACHE) / "JIT", name, fromState_);
++	// Retained code means this is an in-game transition, not a cold start.
++	// Keep learning, but don't interrupt play with a speculative compile pass.
++	if (warmup_->Hints().empty() || (fromState_ && blocks_.GetNumBlocks() != 0))
+ 		return;
+ 
+ 	// Before the first demand compile, with the loader (or savestate) finished.
+ 	// Never reenter the frontend or put speculative compilations into the training set.
+ 	const Instant start = Instant::Now();
+ 	const auto ranges = __KernelModuleCodeRanges();
++	// Only a cold resume gets extra loading time. The first playable frame can
++	// otherwise spend hundreds of milliseconds compiling the same code on ARM.
++	const int64_t budgetNanos = fromState_ ? 850000000 : 350000000;
+ 	unsigned built = 0;
+ 	for (const auto &hint : warmup_->Hints()) {
+-		if (start.ElapsedNanos() >= 350000000)
++		if (start.ElapsedNanos() >= budgetNanos)
+ 			break;
+ 		if (!hint.Valid() || hint.pc == address || !Memory::IsValidRange(hint.pc, hint.size) ||
+ 			Memory::ReadBlockShadow(hint.pc) != 0)
+@@ -420,7 +437,7 @@ void IRJit::Compile(u32 em_address) {
+ 		if (block && block->IsValid() && block->GetOriginalStart() == em_address) {
+ 			u32 pc, size;
+ 			block->GetRange(&pc, &size);
+-			warmup_->Record({pc, size, block->GetHash()}, __DisplayGetNumVblanks());
++			warmup_->Record({pc, size, block->GetHash()}, __DisplayGetNumVblanks(), block->GetNumIRInstructions());
+ 		}
+ 	}
+ }
+diff --git a/Core/MIPS/IR/IRJit.h b/Core/MIPS/IR/IRJit.h
+index 16e0c0ba1f..1bade2f5c7 100644
+--- a/Core/MIPS/IR/IRJit.h
++++ b/Core/MIPS/IR/IRJit.h
+@@ -237,6 +237,10 @@ class IRJit : public JitInterface {
+ 	void Warmup(u32 address);
+ 	std::unique_ptr<JitWarmup> warmup_;
+ 	bool warmupPending_ = false;
++	bool fromState_ = false;
++	// If the first state load reused the JIT, flush the boot profile at shutdown too.
++	std::unique_ptr<JitWarmup> bootWarmup_;
++	bool bootRounding_ = false;
+ 	JitBlockTable blocks_;
+ 	IRJitDebugInterface debugInterface_{ *this };
+ 
+diff --git a/Core/MIPS/IR/JitWarmup.h b/Core/MIPS/IR/JitWarmup.h
+index 2c3fc0b1db..2daf43a912 100644
+--- a/Core/MIPS/IR/JitWarmup.h
++++ b/Core/MIPS/IR/JitWarmup.h
+@@ -34,19 +34,24 @@ class JitWarmup {
+ 	};
+ 	static_assert(sizeof(Hint) == 16);
+ 	static constexpr size_t LIMIT = 8192;
++	static constexpr size_t RESUME_LIMIT = 2 * LIMIT;
++	static_assert(RESUME_LIMIT <= 65535);  // Header::count
+ 
+-	static std::string CacheName(const std::string &id, const std::string &version) {
++	static std::string CacheName(const std::string &id, const std::string &version, bool fromState = false) {
+ 		if (id.size() != 9)
+ 			return {};
+ 		for (size_t i = 0; i < id.size(); ++i) {
+ 			if (i < 4 ? (id[i] < 'A' || id[i] > 'Z') : (id[i] < '0' || id[i] > '9'))
+ 				return {};
+ 		}
+-		return id + StringFromFormat("-%016llx.jit", (unsigned long long)XXH3_64bits(version.data(), version.size()));
++		// Preserve the existing filename for a normal boot. A menu visit can
++		// otherwise displace the entire profile of a resumed game (and vice versa).
++		return id + StringFromFormat("-%016llx%s.jit", (unsigned long long)XXH3_64bits(version.data(), version.size()), fromState ? "-state" : "");
+ 	}
+ 
+-	JitWarmup(const Path &directory, const std::string &name)
+-		: directory_(directory), file_(directory / name), key_(XXH3_64bits(name.data(), name.size())) {
++	JitWarmup(const Path &directory, const std::string &name, bool fromState = false)
++		: directory_(directory), file_(directory / name), key_(XXH3_64bits(name.data(), name.size())),
++		  limit_(fromState ? RESUME_LIMIT : LIMIT) {
+ 		observed_.reserve(2 * LIMIT);
+ 		Load();
+ 	}
+@@ -54,13 +59,13 @@ class JitWarmup {
+ 	const std::vector<Hint> &Hints() const { return hints_; }
+ 
+ 	// Called only on a real cache miss. No file access, allocations or extra guest hashes.
+-	void Record(Hint hint, int frame) {
++	void Record(Hint hint, int frame, int irCount = 0) {
+ 		if (!hint.Valid())
+ 			return;
+ 		if (observed_.size() < 2 * LIMIT) {
+-			observed_.push_back({hint, frame});
++			observed_.push_back({hint, frame, irCount});
+ 		} else {
+-			observed_[first_] = {hint, frame};
++			observed_[first_] = {hint, frame, irCount};
+ 			first_ = (first_ + 1) % observed_.size();
+ 		}
+ 	}
+@@ -74,29 +79,42 @@ class JitWarmup {
+ 		// Large one-frame bursts on a cold state load crowd out the following gameplay.
+ 		// Keep short sessions usable even when they never get past the load.
+ 		size_t start = 0;
++		size_t burst = 0;
+ 		for (size_t i = 0, frame = 0; i < observed_.size() && frame < 8; ++frame) {
+ 			size_t end = i + 1;
+ 			while (end < observed_.size() && observed_[end].frame == observed_[i].frame)
+ 				++end;
+-			if (end - i >= 1024 && (end < observed_.size() || !hints_.empty()))
++			if (end - i >= 1024 && (end < observed_.size() || !hints_.empty())) {
++				burst = i;
+ 				start = end;
++			}
+ 			i = end;
+ 		}
+ 
+ 		std::unordered_set<u32> seen;
+ 		std::vector<Hint> merged;
+-		merged.reserve(LIMIT);
++		merged.reserve(limit_);
+ 		auto add = [&](const Hint &h) {
+-			if (merged.size() < LIMIT && seen.insert(h.pc).second)
++			if (merged.size() < limit_ && seen.insert(h.pc).second)
+ 				merged.push_back(h);
+ 		};
+ 		// Prefer the latest code at each PC, then retain learned blocks from earlier sessions.
+-		for (size_t i = observed_.size(); i > start && merged.size() < LIMIT; --i)
++		for (size_t i = observed_.size(); i > start && merged.size() < limit_; --i)
+ 			add(observed_[i - 1].hint);
+ 		std::reverse(merged.begin(), merged.end());
+ 		for (const auto &h : hints_)
+ 			add(h);
+ 
++		// A second burst after the first vblank can already stall a visible frame.
++		// Use spare slots for its largest IR blocks, after gameplay and prior hints.
++		// IR length is already available, so this adds no timing calls during play.
++		if (burst && merged.size() < limit_) {
++			std::stable_sort(observed_.begin() + burst, observed_.begin() + start,
++				[](const Observation &a, const Observation &b) { return a.irCount > b.irCount; });
++			for (size_t i = burst; i < start && merged.size() < limit_; ++i)
++				add(observed_[i].hint);
++		}
++
+ 		const size_t bytes = merged.size() * sizeof(Hint);
+ 		rounding |= rounding_;
+ 		if (rounding == rounding_ && merged.size() == hints_.size() && !memcmp(merged.data(), hints_.data(), bytes))
+@@ -120,6 +138,7 @@ class JitWarmup {
+ 	struct Observation {
+ 		Hint hint;
+ 		int frame;
++		int irCount;
+ 	};
+ 	struct Header {
+ 		u32 magic;
+@@ -135,7 +154,7 @@ class JitWarmup {
+ 		if (!f)
+ 			return;
+ 		Header h{};
+-		bool ok = fread(&h, sizeof(h), 1, f) == 1 && h.magic == MAGIC && h.count && h.count <= LIMIT && h.rounding <= 1;
++		bool ok = fread(&h, sizeof(h), 1, f) == 1 && h.magic == MAGIC && h.count && h.count <= limit_ && h.rounding <= 1;
+ 		if (ok) {
+ 			hints_.resize(h.count);
+ 			ok = fread(hints_.data(), sizeof(Hint), h.count, f) == h.count && fgetc(f) == EOF && !ferror(f) &&
+@@ -152,6 +171,7 @@ class JitWarmup {
+ 	const Path directory_;
+ 	const Path file_;
+ 	const u64 key_;
++	const size_t limit_;
+ 	std::vector<Hint> hints_;
+ 	std::vector<Observation> observed_;
+ 	size_t first_ = 0;

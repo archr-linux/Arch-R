@@ -3,7 +3,7 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="14"
+PKG_REV="15"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
@@ -18,6 +18,7 @@ case "${DEVICE}" in
   # (Dolphin, Vulkan under sway): not worth it on the RK3326 yet.
   RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid armsx2-arch dolphin-sa archer-ultra64-lr" ;;
 esac
+[ "${DEVICE}" = "RK3562" ] && PKG_PACMAN_DEPENDS+=" archerfly archer3000"
 
 PKG_EMUS="amiberry flycast-sa gzdoom-arch hatarisa hypseus-singe moonlight mupen64plus-arch openbor pico-8 ppsspp-arch touchhle-sa vice-sa wine"
 EMUS_32BIT=""
@@ -53,6 +54,8 @@ case "${DEVICE}" in
     PKG_DEPENDS_TARGET+=" common-shaders glsl-shaders"
     PKG_EMUS+=" box64 drastic-arch dsperate-arch mednafen melonds-sa portmaster scummvmsa yabasanshiro-arch duckstation-sa"
     LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr azahar-andr36oid archer-ultra64-lr"
+    # ArcherFly and Archer-3000 are beta options next to the defaults.
+    [ "${DEVICE}" = "RK3562" ] && PKG_EMUS+=" archerfly archer3000"
     PKG_RETROARCH+=" retropie-shaders"
     ;;
   RK3399)
@@ -275,6 +278,7 @@ EOF
       add_emu_core atomiswave retroarch flycast2021 true
       add_emu_core atomiswave retroarch flycast false
       add_emu_core atomiswave flycast flycast-sa false
+      [ "${DEVICE}" = "RK3562" ] && add_emu_core atomiswave archerfly archerfly false
       ;;
     SDM845|SM8250|SM8550|SM8650|S922X)
       add_emu_core atomiswave flycast flycast-sa true
@@ -361,6 +365,8 @@ EOF
       add_emu_core dreamcast retroarch flycast2021 true
       add_emu_core dreamcast retroarch flycast false
       add_emu_core dreamcast flycast flycast-sa false
+      # ArcherFly (beta), next to flycast-sa.
+      [ "${DEVICE}" = "RK3562" ] && add_emu_core dreamcast archerfly archerfly false
       ;;
     SDM845|SM8250|SM8550|SM8650|S922X)
       add_emu_core dreamcast flycast flycast-sa true
@@ -814,6 +820,7 @@ EOF
       add_emu_core naomi retroarch flycast2021 true
       add_emu_core naomi retroarch flycast false
       add_emu_core naomi flycast flycast-sa false
+      [ "${DEVICE}" = "RK3562" ] && add_emu_core naomi archerfly archerfly false
       ;;
     SDM845|SM8250|SM8550|SM8650|S922X)
       add_emu_core naomi flycast flycast-sa true
@@ -1122,6 +1129,7 @@ EOF
 
   ### Sony Playstation Portable
   add_emu_core psp ppsspp ppsspp-arch true
+  [ "${DEVICE}" = "RK3562" ] && add_emu_core psp archer-3000 archer-3000 false
   add_emu_core psp retroarch ppsspp false
   add_es_system psp
   install_script "Start PPSSPP.sh"

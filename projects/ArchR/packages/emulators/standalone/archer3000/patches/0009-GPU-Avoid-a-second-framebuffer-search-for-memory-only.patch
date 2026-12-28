@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 09:19:44 -0300
+Subject: [PATCH 09/63] GPU: Avoid a second framebuffer search for memory-only
+ block transfers
+
+
+diff --git a/GPU/Common/FramebufferManagerCommon.cpp b/GPU/Common/FramebufferManagerCommon.cpp
+index 155e8dee02..ffb6b8ffb7 100644
+--- a/GPU/Common/FramebufferManagerCommon.cpp
++++ b/GPU/Common/FramebufferManagerCommon.cpp
+@@ -3006,16 +3006,16 @@ void FramebufferManagerCommon::ApplyClearToMemory(int x1, int y1, int x2, int y2
+ 	}
+ }
+ 
+-bool FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dstStride, int dstX, int dstY, u32 srcBasePtr, int srcStride, int srcX, int srcY, int width, int height, int bpp, u32 skipDrawReason) {
++FramebufferManagerCommon::TransferAction FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dstStride, int dstX, int dstY, u32 srcBasePtr, int srcStride, int srcX, int srcY, int width, int height, int bpp, u32 skipDrawReason) {
+ 	if (!useBufferedRendering_) {
+-		return false;
++		return TransferAction::COPY_THEN_NOTIFY;
+ 	}
+ 
+ 	// Skip checking if there's no framebuffers in that area. Make a special exception for obvious transfers to depth buffer, see issue #17878
+ 	bool dstDepthSwizzle = Memory::IsVRAMAddress(dstBasePtr) && ((dstBasePtr & 0x600000) == 0x600000);
+ 
+ 	if (!dstDepthSwizzle && !MayIntersectFramebufferColor(srcBasePtr) && !MayIntersectFramebufferColor(dstBasePtr)) {
+-		return false;
++		return TransferAction::COPY;
+ 	}
+ 
+ 	BlockTransferRect dstRect{};
+@@ -3106,8 +3106,8 @@ bool FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dst
+ 			// However, the BPP might still mismatch, but in such a case we can convert the coordinates.
+ 			if (srcX == dstX && srcY == dstY) {
+ 				// Ignore, nothing to do.  Tales of Phantasia X does this by accident.
+-				// Returning true to also skip the memory copy.
+-				return true;
++				// Skip the memory copy as well.
++				return TransferAction::HANDLED;
+ 			}
+ 
+ 			int buffer_bpp = BufferFormatBytesPerPixel(srcRect.vfb->Format(srcRect.channel));
+@@ -3127,7 +3127,7 @@ bool FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dst
+ 			BlitFramebuffer(dstRect.vfb, dstX, dstY, srcRect.vfb, srcX, srcY, dstRect.w_bytes / bpp, dstRect.h, bpp, dstRect.channel, "Blit_IntraBufferBlockTransfer");
+ 			RebindFramebuffer("rebind after intra block transfer");
+ 			SetColorUpdated(dstRect.vfb, skipDrawReason);
+-			return true;  // Skip the memory copy.
++			return TransferAction::HANDLED;  // Skip the memory copy.
+ 		}
+ 
+ 		// If the formats mismatch badly, we need a resolve.
+@@ -3159,7 +3159,7 @@ bool FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dst
+ 			BlitFramebuffer(dstRect.vfb, dstRect.x_bytes / bpp, dstRect.y, srcRect.vfb, srcRect.x_bytes / bpp, srcRect.y, srcRect.w_bytes / bpp, height, bpp, srcRect.channel, "Blit_InterBufferBlockTransfer");
+ 			RebindFramebuffer("RebindFramebuffer - Inter-buffer block transfer");
+ 			SetColorUpdated(dstRect.vfb, skipDrawReason);
+-			return true;
++			return TransferAction::HANDLED;
+ 		}
+ 
+ 		// Getting to the more complex cases. Have not actually seen much of these yet.
+@@ -3201,14 +3201,14 @@ bool FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dst
+ 					dst->fbo, dstX1, dstY1, dstX2, dstY2, false, dst->renderScaleFactor, pipeline, pass_name);
+ 				RebindFramebuffer("RebindFramebuffer - Inter-buffer block transfer with mismatched formats");
+ 				SetColorUpdated(dst, skipDrawReason);
+-				return true;
++				return TransferAction::HANDLED;
+ 			}
+ 		}
+ 
+ 		// TODO
+ 
+ 		// No need to actually do the memory copy behind, probably.
+-		return true;
++		return TransferAction::HANDLED;
+ 
+ 	} else if (dstBuffer) {
+ 		// Handle depth uploads directly here, and let's not bother copying the data. This is compat-flag-gated for now,
+@@ -3222,15 +3222,14 @@ bool FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dst
+ 			if (safeH > 0)
+ 				DrawPixels(dstRect.vfb, dstX, dstY, srcBase, dstRect.vfb->Format(dstRect.channel), srcStride * bpp / 2, (int)(dstRect.w_bytes / 2), safeH, dstRect.channel, "BlockTransferCopy_DrawPixelsDepth");
+ 			RebindFramebuffer("RebindFramebuffer - UploadDepth");
+-			return true;
++			return TransferAction::HANDLED;
+ 		}
+ 
+-		// Here we should just draw the pixels into the buffer. Return false to copy the memory first.
+-		// NotifyBlockTransferAfter will take care of the rest.
+-		return false;
++		// Copy the pixels into memory before uploading them to the framebuffer.
++		return TransferAction::COPY_THEN_NOTIFY;
+ 	} else if (srcBuffer) {
+ 		if (width == 48 && height == 48 && srcY == 224 && srcX == 432 && PSP_CoreParameter().compat.flags().TacticsOgreEliminateDebugReadback) {
+-			return false;
++			return TransferAction::COPY_THEN_NOTIFY;
+ 		}
+ 
+ 		WARN_LOG_N_TIMES(btd, 10, Log::G3D, "Block transfer readback %dx%d %dbpp from %08x (x:%d y:%d stride:%d) -> %08x (x:%d y:%d stride:%d)",
+@@ -3255,10 +3254,12 @@ bool FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dst
+ 				srcRect.vfb->usageFlags = (srcRect.vfb->usageFlags | FB_USAGE_DOWNLOAD) & ~FB_USAGE_DOWNLOAD_CLEAR;
+ 			}
+ 		}
+-		return false;  // Let the bit copy happen
+-	} else {
+-		return false;
++		return TransferAction::COPY_THEN_NOTIFY;  // Let the bit copy happen
+ 	}
++
++	// Neither end matched. The memory copy and texture invalidation cannot create
++	// a framebuffer, so there is no reason to repeat both searches afterwards.
++	return TransferAction::COPY;
+ }
+ 
+ SkipGPUReadbackMode FramebufferManagerCommon::GetSkipGPUReadbackMode() {
+diff --git a/GPU/Common/FramebufferManagerCommon.h b/GPU/Common/FramebufferManagerCommon.h
+index 821759ad31..6b4f3e869e 100644
+--- a/GPU/Common/FramebufferManagerCommon.h
++++ b/GPU/Common/FramebufferManagerCommon.h
+@@ -400,14 +400,15 @@ class FramebufferManagerCommon {
+ 	// Ideally, we should convert depth buffers here, not just clear them.
+ 	void ClearAllDepthBuffers();
+ 
+-	// Returns true if it's sure this is a direct FBO->FBO transfer and it has already handle it.
+-	// In that case we hardly need to actually copy the bytes in VRAM, they will be wrong anyway (unless
+-	// read framebuffers is on, in which case this should always return false).
+-	// If this returns false, a memory copy will happen and NotifyBlockTransferAfter will be called.
+-	bool NotifyBlockTransferBefore(u32 dstBasePtr, int dstStride, int dstX, int dstY, u32 srcBasePtr, int srcStride, int srcX, int srcY, int w, int h, int bpp, u32 skipDrawReason);
+-
+-	// This gets called after the memory copy, in case NotifyBlockTransferBefore returned false.
+-	// Otherwise it doesn't get called.
++	// A memory copy still invalidates textures even if neither end matched a framebuffer.
++	enum class TransferAction {
++		HANDLED,
++		COPY,
++		COPY_THEN_NOTIFY,
++	};
++	TransferAction NotifyBlockTransferBefore(u32 dstBasePtr, int dstStride, int dstX, int dstY, u32 srcBasePtr, int srcStride, int srcX, int srcY, int w, int h, int bpp, u32 skipDrawReason);
++
++	// Only needed for COPY_THEN_NOTIFY, after memory and texture invalidation are up to date.
+ 	void NotifyBlockTransferAfter(u32 dstBasePtr, int dstStride, int dstX, int dstY, u32 srcBasePtr, int srcStride, int srcX, int srcY, int w, int h, int bpp, u32 skipDrawReason);
+ 
+ 	bool BindFramebufferAsColorTexture(int stage, VirtualFramebuffer *framebuffer, int flags, int layer);
+diff --git a/GPU/GPUCommon.cpp b/GPU/GPUCommon.cpp
+index a347a5c780..83a1c49616 100644
+--- a/GPU/GPUCommon.cpp
++++ b/GPU/GPUCommon.cpp
+@@ -2662,8 +2662,12 @@ void GPUCommon::DoBlockTransfer(u32 skipDrawReason) {
+ 	char tag[128];
+ 	size_t tagSize = 0;
+ 
+-	// Tell the framebuffer manager to take action if possible. If it does the entire thing, let's just return.
+-	if (!framebufferManager_ || !framebufferManager_->NotifyBlockTransferBefore(dstBasePtr, dstStride, dstX, dstY, srcBasePtr, srcStride, srcX, srcY, width, height, bpp, skipDrawReason)) {
++	using TransferAction = FramebufferManagerCommon::TransferAction;
++	TransferAction action = TransferAction::COPY;
++	if (framebufferManager_) {
++		action = framebufferManager_->NotifyBlockTransferBefore(dstBasePtr, dstStride, dstX, dstY, srcBasePtr, srcStride, srcX, srcY, width, height, bpp, skipDrawReason);
++	}
++	if (action != TransferAction::HANDLED) {
+ 		// Do the copy! (Hm, if we detect a drawn video frame (see below) then we could maybe skip this?)
+ 		// Can use GetPointerUnchecked because we checked the addresses above. We could also avoid them
+ 		// entirely by walking a couple of pointers...
+@@ -2828,7 +2832,8 @@ void GPUCommon::DoBlockTransfer(u32 skipDrawReason) {
+ 		if (framebufferManager_) {
+ 			// Fixes Gran Turismo's funky text issue, since it overwrites the current texture.
+ 			textureCache_->Invalidate(dstBasePtr + (dstY * dstStride + dstX) * bpp, height * dstStride * bpp, GPU_INVALIDATE_HINT);
+-			framebufferManager_->NotifyBlockTransferAfter(dstBasePtr, dstStride, dstX, dstY, srcBasePtr, srcStride, srcX, srcY, width, height, bpp, skipDrawReason);
++			if (action == TransferAction::COPY_THEN_NOTIFY)
++				framebufferManager_->NotifyBlockTransferAfter(dstBasePtr, dstStride, dstX, dstY, srcBasePtr, srcStride, srcX, srcY, width, height, bpp, skipDrawReason);
+ 		}
+ 	}
+ 

@@ -1,0 +1,63 @@
+Arch R: keep /run/archr/fastforward while the game runs faster than normal
+
+Same file and meaning as RetroArch's 0016-archr-fastforward-mark.patch:
+archr-perf-probe leaves the seconds it exists out of a game's measure, so
+the ajuste-cpu module does not learn a clock from sped-up play.
+
+Faster than normal is the fast-forward hotkey (PSP_CoreParameter().fastForward,
+unthrottled) or an alternative speed above 100% (custom 1/2, analog): the
+frame limit is 0 or above the game's frame rate. Checked on each vblank;
+only a change touches the file, errors are ignored. Game shutdown removes it.
+
+diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
+index 459945d..97a15d1 100644
+--- a/Core/HLE/sceDisplay.cpp
++++ b/Core/HLE/sceDisplay.cpp
+@@ -26,6 +26,8 @@
+ #ifndef _WIN32
+ #include <unistd.h>
+ #include <sys/time.h>
++#include <fcntl.h>
++#include <sys/stat.h>
+ #endif
+ 
+ #include "Common/Data/Text/I18n.h"
+@@ -486,7 +488,29 @@ void __DisplayDoState(PointerWrap &p) {
+ 	}
+ }
+ 
++// Arch R: /run/archr/fastforward exists while the game runs faster than normal (fast-forward,
++// or an alternative speed above 100%), so the system's per-game measure (archr-perf-probe)
++// leaves those seconds out. Called on each vblank; only a change touches the file, and a
++// failure to write it is ignored.
++static void ArchrFastForwardMark(bool on) {
++	static bool marked = false;
++	if (on == marked)
++		return;
++	marked = on;
++#if defined(__linux__) && !defined(__ANDROID__)
++	if (on) {
++		mkdir("/run/archr", 0755);
++		int fd = open("/run/archr/fastforward", O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
++		if (fd >= 0)
++			close(fd);
++	} else {
++		unlink("/run/archr/fastforward");
++	}
++#endif
++}
++
+ void __DisplayShutdown() {
++	ArchrFastForwardMark(false);
+ 	vblankWaitingThreads.clear();
+ 	vblankWakePending.clear();
+ }
+@@ -783,6 +807,8 @@ void hleEnterVblank(u64 userdata, int cyclesLate) {
+ 	int vbCount = userdata;
+ 
+ 	UpdateLagSyncMode();
++	const int archrLimit = FrameTimingLimit();
++	ArchrFastForwardMark(archrLimit == 0 || archrLimit > framerate);
+ 
+ 	VERBOSE_LOG(Log::sceDisplay, "Enter VBlank %i", vbCount);
+ 

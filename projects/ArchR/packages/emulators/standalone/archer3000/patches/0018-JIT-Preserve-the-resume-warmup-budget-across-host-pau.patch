@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 13:21:36 -0300
+Subject: [PATCH 18/63] JIT: Preserve the resume warmup budget across host
+ pauses on Linux ARM64
+
+
+diff --git a/Core/MIPS/IR/IRJit.cpp b/Core/MIPS/IR/IRJit.cpp
+index f36fcc61a2..3f82f7a825 100644
+--- a/Core/MIPS/IR/IRJit.cpp
++++ b/Core/MIPS/IR/IRJit.cpp
+@@ -15,6 +15,7 @@
+ // Official git repository and contact information can be found at
+ // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
+ 
++#include <ctime>
+ #include <unordered_map>
+ #include "ppsspp_config.h"
+ #include <set>
+@@ -385,6 +386,17 @@ void IRJit::InvalidateCacheExcept(const std::vector<std::pair<u32, u32>> &keep)
+ 	INFO_LOG(Log::JIT, "IRJit: Kept %d blocks, invalidated %d", kept, invalidated);
+ }
+ 
++// A thread clock excludes time paused by the host and CPU time used by
++// unrelated workers. Keep the previous wall limit if it isn't available.
++static int64_t WarmupThreadNanos() {
++#if PPSSPP_PLATFORM(LINUX) && PPSSPP_ARCH(ARM64) && !PPSSPP_PLATFORM(ANDROID) && defined(CLOCK_THREAD_CPUTIME_ID)
++	timespec ts{};
++	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
++		return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
++#endif
++	return -1;
++}
++
+ void IRJit::Warmup(u32 address) {
+ 	warmupPending_ = false;
+ 	const std::string name = JitWarmup::CacheName(g_paramSFO.GetValueString("DISC_ID"), g_paramSFO.GetValueString("DISC_VERSION"), fromState_);
+@@ -400,13 +412,11 @@ void IRJit::Warmup(u32 address) {
+ 	// Before the first demand compile, with the loader (or savestate) finished.
+ 	// Never reenter the frontend or put speculative compilations into the training set.
+ 	const Instant start = Instant::Now();
++	JitWarmup::Budget budget(fromState_, fromState_ ? WarmupThreadNanos() : -1);
+ 	const auto ranges = __KernelModuleCodeRanges();
+-	// Only a cold resume gets extra loading time. The first playable frame can
+-	// otherwise spend hundreds of milliseconds compiling the same code on ARM.
+-	const int64_t budgetNanos = fromState_ ? 850000000 : 350000000;
+ 	unsigned built = 0;
+ 	for (const auto &hint : warmup_->Hints()) {
+-		if (start.ElapsedNanos() >= budgetNanos)
++		if (budget.Expired(start.ElapsedNanos(), WarmupThreadNanos))
+ 			break;
+ 		if (!hint.Valid() || hint.pc == address || !Memory::IsValidRange(hint.pc, hint.size) ||
+ 			Memory::ReadBlockShadow(hint.pc) != 0)
+diff --git a/Core/MIPS/IR/JitWarmup.h b/Core/MIPS/IR/JitWarmup.h
+index 2daf43a912..e23a4c031e 100644
+--- a/Core/MIPS/IR/JitWarmup.h
++++ b/Core/MIPS/IR/JitWarmup.h
+@@ -22,6 +22,39 @@ namespace MIPSComp {
+ // All records are hints: IRJit rechecks the current module and RAM before compiling.
+ class JitWarmup {
+ public:
++	// Normal boots keep their wall limit. On a cold resume, count time spent
++	// compiling even if the host suspends or preempts the emulation thread.
++	class Budget {
++	public:
++		Budget(bool fromState, int64_t startCpu)
++			: nextCheck_(fromState ? RESUME_NS : BOOT_NS), startCpu_(fromState ? startCpu : -1) {}
++
++		template <typename CpuClock>
++		bool Expired(int64_t elapsed, CpuClock now) {
++			if (elapsed < nextCheck_)
++				return false;
++			if (startCpu_ < 0 || elapsed >= MAX_WALL_NS)
++				return true;
++
++			const int64_t cpu = now();
++			if (cpu < startCpu_ || cpu - startCpu_ >= RESUME_NS)
++				return true;
++
++			// A single thread cannot use the remaining CPU budget in less
++			// wall time. Avoid reading the thread clock for every guest block.
++			const int64_t remaining = RESUME_NS - (cpu - startCpu_);
++			nextCheck_ = std::min(MAX_WALL_NS, elapsed + remaining);
++			return false;
++		}
++
++	private:
++		static constexpr int64_t BOOT_NS = 350000000;
++		static constexpr int64_t RESUME_NS = 850000000;
++		static constexpr int64_t MAX_WALL_NS = 2000000000;
++		int64_t nextCheck_;
++		const int64_t startCpu_;
++	};
++
+ 	struct Hint {
+ 		u32 pc;
+ 		u32 size;

@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: itskenny0 <0@kenny.cat>
+Date: Thu, 10 Dec 2026 04:58:04 +0000
+Subject: [PATCH 15/41] Skip Wait Loops on by default for the known loops: Dead
+ or Alive 2 fights 11 % faster, same picture
+
+---
+ shell/libretro/libretro_core_options.h | 2 +-
+ shell/libretro/option.cpp              | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/shell/libretro/libretro_core_options.h b/shell/libretro/libretro_core_options.h
+index 8de5342..ba958f5 100644
+--- a/shell/libretro/libretro_core_options.h
++++ b/shell/libretro/libretro_core_options.h
+@@ -737,7 +737,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+          { "known_polls", "Known loops and short polls" },
+          { NULL, NULL },
+       },
+-      "disabled",
++      "known",
+    },
+    {
+       CORE_OPTION_NAME "_widescreen_cheats",
+diff --git a/shell/libretro/option.cpp b/shell/libretro/option.cpp
+index 1252cf1..11ce5e3 100644
+--- a/shell/libretro/option.cpp
++++ b/shell/libretro/option.cpp
+@@ -25,7 +25,7 @@ namespace config {
+ 
+ Option<bool> DynarecEnabled("", true);
+ Option<bool> KeepCodeProtected(CORE_OPTION_NAME "_keep_code_protected", false);
+-Option<int> WaitLoopSkip(CORE_OPTION_NAME "_wait_loop_skip", 0);
++Option<int> WaitLoopSkip(CORE_OPTION_NAME "_wait_loop_skip", 1);
+ IntOption Sh4Clock(CORE_OPTION_NAME "_sh4clock", 200);
+ 
+ // General

@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 15:58:18 -0300
+Subject: [PATCH 24/63] ARM64: Reuse the skin matrix for repeated single byte
+ weights
+
+
+diff --git a/GPU/Common/VertexDecoderArm64.cpp b/GPU/Common/VertexDecoderArm64.cpp
+index 619015ce69..8abd3c481d 100644
+--- a/GPU/Common/VertexDecoderArm64.cpp
++++ b/GPU/Common/VertexDecoderArm64.cpp
+@@ -253,8 +253,26 @@ JittedVertexDecoder VertexDecoderJitCache::Compile(const VertexDecoder &dec, int
+ 		LDRH(INDEX_UNSIGNED, boundsMaxVReg, scratchReg64, offsetof(KnownVertexBounds, maxV));
+ 	}
+ 
++	// A run of identical single weights shares one skin matrix. Q4-Q7
++	// hold that matrix across vertices unless morph steps need them.
++	const bool reuseWeight = dec.nweights == 1 && dec.morphcount == 1 && dec.steps_[0] == &VertexDecoder::Step_WeightsU8Skin;
++	if (reuseWeight)
++		MOVI2R(W9, 256);  // Outside the byte range, so the first vertex always builds the matrix.
++
+ 	const u8 *loopStart = NopAlignCode16();
+-	for (int i = 0; i < dec.numSteps_; i++) {
++	if (reuseWeight) {
++		LDRB(INDEX_UNSIGNED, W10, srcReg, 0);
++		CMP(W9, W10);
++		FixupBranch same = B(CC_EQ);
++		MOV(W9, W10);
++		// Supply the first step's weight in lane 0 of Q3.
++		fp.FMOV(S3, W10);
++		fp.UCVTF(32, D3, D3, 7);
++		Jit_ApplyWeights();
++		SetJumpTarget(same);
++	}
++
++	for (int i = reuseWeight ? 1 : 0; i < dec.numSteps_; i++) {
+ 		if (dec.skinInDecode && i + 3 < dec.numSteps_ &&
+ 			dec.steps_[i] == &VertexDecoder::Step_TcU8Prescale &&
+ 			dec.steps_[i + 1] == &VertexDecoder::Step_Color4444 &&

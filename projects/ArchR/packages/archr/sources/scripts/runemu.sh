@@ -1378,7 +1378,12 @@ case ${EMULATOR} in
         RUNTHIS='${RUN_SHELL} "${ROMNAME}"'
       ;;
       *)
-        RUNTHIS='${RUN_SHELL} "/usr/bin/start_${CORE%-*}.sh" "${GAME_FILE}" "${PLATFORM}"'
+        # The number in archer-3000 is part of its name, unlike -sa or -arch.
+        if [ "${CORE}" = "archer-3000" ]; then
+          RUNTHIS='${RUN_SHELL} /usr/bin/start_archer-3000.sh "${GAME_FILE}" "${PLATFORM}"'
+        else
+          RUNTHIS='${RUN_SHELL} "/usr/bin/start_${CORE%-*}.sh" "${GAME_FILE}" "${PLATFORM}"'
+        fi
       ;;
     esac
   ;;
@@ -1533,11 +1538,11 @@ if [ "$(get_setting game.memory_guard)" != 0 ]; then
 fi
 
 # RetroArch (patch 0016) and the standalones with a fast-forward (PPSSPP,
-# Flycast, mupen64plus, melonDS, DSperate, mednafen: their
-# archr-fastforward-mark patch) keep this file while fast-forward is on, and
-# archr-perf-probe leaves those seconds out. None is left from another run:
-# one killed or crashed while fast-forwarding would spoil this run's measure
-# (the exit hotkey may kill a standalone with -9).
+# Archer-3000, Flycast, ArcherFly, mupen64plus, melonDS, DSperate, mednafen:
+# their archr-fastforward-mark patch) keep this file while fast-forward is
+# on, and archr-perf-probe leaves those seconds out. None is left from
+# another run: one killed or crashed while fast-forwarding would spoil this
+# run's measure (the exit hotkey may kill a standalone with -9).
 FASTFORWARD_MARK=/run/archr/fastforward
 rm -f "${FASTFORWARD_MARK}"
 

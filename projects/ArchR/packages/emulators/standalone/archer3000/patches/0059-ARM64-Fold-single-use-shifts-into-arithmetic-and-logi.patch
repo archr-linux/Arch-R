@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 19:48:46 -0300
+Subject: [PATCH 59/63] ARM64: Fold single-use shifts into arithmetic and
+ logical operands
+
+
+diff --git a/Core/MIPS/ARM64/Arm64IRCompALU.cpp b/Core/MIPS/ARM64/Arm64IRCompALU.cpp
+index 5a60b462ec..ac5ab6d0e2 100644
+--- a/Core/MIPS/ARM64/Arm64IRCompALU.cpp
++++ b/Core/MIPS/ARM64/Arm64IRCompALU.cpp
+@@ -431,9 +431,67 @@ void Arm64JitBackend::CompIR_Mult(IRInst inst) {
+ 	}
+ }
+ 
++// The shift has no other consumer when the next instruction replaces its
++// result and reads it exactly once. Map the original inputs together.
++bool Arm64JitBackend::TryCompileShiftedOperand(IRInst inst) {
++	if (compilingIndex_ + 1 >= compilingCount_ || inst.dest == MIPS_REG_ZERO || inst.src2 == 0 || inst.src2 >= 32)
++		return false;
++	IRInst op = compilingInsts_[compilingIndex_ + 1];
++	if (op.dest != inst.dest || (op.src1 == inst.dest) == (op.src2 == inst.dest))
++		return false;
++
++	ShiftType shift;
++	switch (inst.op) {
++	case IROp::ShlImm: shift = ST_LSL; break;
++	case IROp::ShrImm: shift = ST_LSR; break;
++	case IROp::SarImm: shift = ST_ASR; break;
++	case IROp::RorImm: shift = ST_ROR; break;
++	default: return false;
++	}
++
++	switch (op.op) {
++	case IROp::Sub:
++		if (op.src2 != inst.dest)
++			return false;
++		[[fallthrough]];
++	case IROp::Add:
++		if (shift == ST_ROR)
++			return false;
++		break;
++	case IROp::And:
++	case IROp::Or:
++	case IROp::Xor:
++		break;
++	default:
++		return false;
++	}
++
++	if (op.src1 == inst.dest)
++		op.src1 = op.src2;
++	op.src2 = inst.src1;
++	regs_.Map(op);
++	const auto d = regs_.R(op.dest);
++	const auto a = regs_.R(op.src1);
++	const auto b = regs_.R(op.src2);
++	const ArithOption option(b, shift, inst.src2);
++	switch (op.op) {
++	case IROp::Add: ADD(d, a, b, option); break;
++	case IROp::Sub: SUB(d, a, b, option); break;
++	case IROp::And: AND(d, a, b, option); break;
++	case IROp::Or: ORR(d, a, b, option); break;
++	case IROp::Xor: EOR(d, a, b, option); break;
++	default: _assert_(false); break;
++	}
++	skipNextInst_ = true;
++	return true;
++}
++
+ void Arm64JitBackend::CompIR_Shift(IRInst inst) {
+ 	CONDITIONAL_DISABLE;
+ 
++	if (TryCompileShiftedOperand(inst))
++		return;
++
+ 	switch (inst.op) {
+ 	case IROp::Shl:
+ 		regs_.Map(inst);
+diff --git a/Core/MIPS/ARM64/Arm64IRJit.h b/Core/MIPS/ARM64/Arm64IRJit.h
+index ad2a452b3c..adc7651dc4 100644
+--- a/Core/MIPS/ARM64/Arm64IRJit.h
++++ b/Core/MIPS/ARM64/Arm64IRJit.h
+@@ -136,6 +136,7 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
+ 	void CompIR_Mult(IRInst inst) override;
+ 	void CompIR_RoundingMode(IRInst inst) override;
+ 	void CompIR_Shift(IRInst inst) override;
++	bool TryCompileShiftedOperand(IRInst inst);
+ 	void CompIR_Store(IRInst inst) override;
+ 	void CompIR_StoreShift(IRInst inst) override;
+ 	void CompIR_System(IRInst inst) override;

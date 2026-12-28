@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 22:04:12 -0300
+Subject: [PATCH 35/63] Common: Allow opt-in transparent huge page hints on
+ Linux ARM64
+
+
+diff --git a/Common/CMakeLists.txt b/Common/CMakeLists.txt
+index e80b97ca23..3642885885 100644
+--- a/Common/CMakeLists.txt
++++ b/Common/CMakeLists.txt
+@@ -374,6 +374,7 @@ add_library(Common STATIC
+ 	MemArenaPosix.cpp
+ 	MemArenaWin32.cpp
+ 	MemArenaHorizon.cpp
++	LinuxHugePages.h
+ 	MemArena.h
+ 	MemoryUtil.cpp
+ 	MemoryUtilHorizon.cpp
+diff --git a/Common/LinuxHugePages.h b/Common/LinuxHugePages.h
+new file mode 100644
+index 0000000000..ebbddec1fc
+--- /dev/null
++++ b/Common/LinuxHugePages.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++#include "ppsspp_config.h"
++
++#include <cstddef>
++#if PPSSPP_PLATFORM(LINUX) && PPSSPP_ARCH(ARM64) && !PPSSPP_PLATFORM(ANDROID)
++#include <cstdlib>
++#include <cstring>
++#include <sys/mman.h>
++#endif
++
++namespace LinuxHugePages {
++
++// PMD size on the RK3326 with 4 KiB pages. This is a hint, never a requirement.
++constexpr size_t ALIGNMENT = 2 * 1024 * 1024;
++
++inline bool Enabled() {
++#if PPSSPP_PLATFORM(LINUX) && PPSSPP_ARCH(ARM64) && !PPSSPP_PLATFORM(ANDROID) && defined(MADV_HUGEPAGE)
++	// Keep the arena layout stable across setup, mirrors, and shutdown.
++	static const bool enabled = [] {
++		const char *value = std::getenv("PPSSPP_LINUX_THP");
++		return value && !std::strcmp(value, "1");
++	}();
++	return enabled;
++#else
++	return false;
++#endif
++}
++
++inline void Advise(void *ptr, size_t size) {
++#if PPSSPP_PLATFORM(LINUX) && PPSSPP_ARCH(ARM64) && !PPSSPP_PLATFORM(ANDROID) && defined(MADV_HUGEPAGE)
++	// Unsupported mappings and kernels can keep their ordinary pages.
++	if (size >= ALIGNMENT && Enabled())
++		madvise(ptr, size, MADV_HUGEPAGE);
++#endif
++}
++
++}  // namespace LinuxHugePages
+diff --git a/Common/MemArenaPosix.cpp b/Common/MemArenaPosix.cpp
+index 8db293a86b..7120c4140f 100644
+--- a/Common/MemArenaPosix.cpp
++++ b/Common/MemArenaPosix.cpp
+@@ -34,6 +34,7 @@
+ 
+ #include "Common/Log.h"
+ #include "Common/File/FileUtil.h"
++#include "Common/LinuxHugePages.h"
+ #include "Common/MemoryUtil.h"
+ #include "Common/MemArena.h"
+ 
+@@ -44,6 +45,11 @@ static const std::string tmpfs_ram_temp_file = "/dev/shm/gc_mem.tmp";
+ std::string ram_temp_file = "/tmp/gc_mem.tmp";
+ 
+ size_t MemArena::roundup(size_t x) {
++	// Pad the backing file after the small scratchpad so VRAM and RAM start
++	// on a huge page boundary. Keep full RAM chunks (31 MiB) contiguous.
++	// CreateView still maps only the exact guest-visible size.
++	if (x && x < LinuxHugePages::ALIGNMENT && LinuxHugePages::Enabled())
++		return LinuxHugePages::ALIGNMENT;
+ 	return x;
+ }
+ 
+@@ -58,7 +64,15 @@ bool MemArena::GrabMemSpace(size_t size) {
+ 	// Try a few times in case multiple instances are started near each other.
+ 	char ram_temp_filename[128]{};
+ 	bool is_shm = false;
+-	for (int i = 0; i < 256; ++i) {
++#if PPSSPP_PLATFORM(LINUX) && PPSSPP_ARCH(ARM64) && defined(MFD_CLOEXEC)
++	// A memfd follows the kernel shmem policy even when /dev/shm is mounted
++	// without huge pages. Fall back to the usual arena if it is unavailable.
++	if (LinuxHugePages::Enabled()) {
++		fd = memfd_create("ppsspp-ram", MFD_CLOEXEC);
++		is_shm = fd >= 0;
++	}
++#endif
++	for (int i = 0; !is_shm && i < 256; ++i) {
+ 		snprintf(ram_temp_filename, sizeof(ram_temp_filename), "/ppsspp_%d.ram", i);
+ 		// This opens atomically, so will fail if another process is starting.
+ 		fd = shm_open(ram_temp_filename, O_RDWR | O_CREAT | O_EXCL, mode);
+@@ -134,6 +148,7 @@ void *MemArena::CreateView(s64 offset, size_t size, void *base)
+ 		NOTICE_LOG(Log::MemMap, "mmap on %s (fd: %d) failed: %s", ram_temp_file.c_str(), (int)fd, strerror(errno));
+ 		return 0;
+ 	}
++	LinuxHugePages::Advise(retval, size);
+ 	return retval;
+ #endif
+ }
+diff --git a/Common/MemoryUtil.cpp b/Common/MemoryUtil.cpp
+index f97979cab5..09e6794d0d 100644
+--- a/Common/MemoryUtil.cpp
++++ b/Common/MemoryUtil.cpp
+@@ -23,6 +23,7 @@
+ 
+ #include "Common/CommonTypes.h"
+ #include "Common/Log.h"
++#include "Common/LinuxHugePages.h"
+ #include "Common/MemoryUtil.h"
+ #include "Common/StringUtils.h"
+ #include "Common/SysError.h"
+@@ -249,6 +250,8 @@ void *AllocateExecutableMemory(size_t size) {
+ 		prot = PROT_READ | PROT_WRITE;  // POST_EXEC is added later in this case.
+ 
+ 	void* ptr = mmap(map_hint, size, prot, MAP_ANON | MAP_PRIVATE, -1, 0);
++	if (ptr != MAP_FAILED)
++		LinuxHugePages::Advise(ptr, size);
+ 
+ 	if (ptr == MAP_FAILED) {
+ 		ptr = nullptr;
+@@ -325,6 +328,7 @@ void *ReserveMemoryPages(size_t size) {
+ 		ERROR_LOG(Log::MemMap, "Failed to reserve %d bytes of address space: errno=%d", (int)size, errno);
+ 		return nullptr;
+ 	}
++	LinuxHugePages::Advise(ptr, size);
+ #endif
+ 	return ptr;
+ }

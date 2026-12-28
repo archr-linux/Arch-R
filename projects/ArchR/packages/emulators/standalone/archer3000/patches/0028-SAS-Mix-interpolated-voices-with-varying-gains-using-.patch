@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 17:31:03 -0300
+Subject: [PATCH 28/63] SAS: Mix interpolated voices with varying gains using
+ NEON on Linux ARM64
+
+
+diff --git a/Core/HW/SasAudio.cpp b/Core/HW/SasAudio.cpp
+index 3b2c46f361..f3f8d74c9e 100644
+--- a/Core/HW/SasAudio.cpp
++++ b/Core/HW/SasAudio.cpp
+@@ -582,6 +582,14 @@ bool SasVoice::HaveSamplesEnded() const {
+ 	}
+ }
+ 
++static inline int EnvelopeGain(const ADSREnvelope &envelope) {
++	// Convert the envelope from Q30 to Q15, rounding to the nearest step.
++	// A fast decay can leave the height below zero for a sample, as the switch to sustain
++	// doesn't reset it. Don't let that invert the waveform into a full-scale click.
++	const int height = std::max(envelope.GetHeight(), 0);
++	return (height + (1 << 14)) >> 15;
++}
++
+ void SasInstance::MixVoice(SasVoice &voice) {
+ 	switch (voice.type) {
+ 	case VOICETYPE_VAG:
+@@ -635,14 +643,7 @@ void SasInstance::MixVoice(SasVoice &voice) {
+ 		}
+ 
+ 		const bool needsInterp = voicePitch != PSP_SAS_PITCH_BASE || (sampleFrac & PSP_SAS_PITCH_MASK) != 0;
+-		auto envelopeGain = [&voice]() {
+-			// Convert the envelope from Q30 to Q15, rounding to the nearest step.
+-			// A fast decay can leave the height below zero for a sample, as the switch to sustain
+-			// doesn't reset it. Don't let that invert the waveform into a full-scale click.
+-			const int height = std::max(voice.envelope.GetHeight(), 0);
+-			return (height + (1 << 14)) >> 15;
+-		};
+-		const int initialGain = envelopeGain();
++		const int initialGain = EnvelopeGain(voice.envelope);
+ 		const bool constant = voice.envelope.IsConstant();
+ 		const int volumeLeft = voice.volumeLeft;
+ 		const int volumeRight = voice.volumeRight;
+@@ -654,7 +655,14 @@ void SasInstance::MixVoice(SasVoice &voice) {
+ 		const int end = grainSize;
+ 		int i = delay;
+ #if PPSSPP_ARCH(ARM64_NEON) && PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID) && !defined(__AARCH64EB__)
+-		if (constant && needsInterp && end - i >= 4) {
++		// Precompute gains only for complete vectors. Bound the scratch space
++		// to a typical grain, leaving larger varying envelopes to the scalar loop.
++		int envelopeGains[256];
++		const int vectorCount = (end - i) & ~3;
++		if (needsInterp && vectorCount >= 4 && (constant || vectorCount <= (int)ARRAY_SIZE(envelopeGains))) {
++			if (!constant)
++				voice.envelope.GetGains(envelopeGains, vectorCount);
++
+ 			const int32x4_t volume = {volumeLeft, volumeRight, volumeLeft, volumeRight};
+ 			const int32x4_t effect = {effectLeft, effectRight, effectLeft, effectRight};
+ 			const u32 pitch = voicePitch;
+@@ -685,7 +693,8 @@ void SasInstance::MixVoice(SasVoice &voice) {
+ 				const int32x4_t delta = vmulq_s32(vsubq_s32(a, b), vreinterpretq_s32_u32(fractions));
+ 				const int32x4_t samples = vsubq_s32(a, vshrq_n_s32(delta, PSP_SAS_PITCH_BASE_SHIFT));
+ 				fractions = vandq_u32(vaddq_u32(fractions, vdupq_n_u32(4 * pitch)), mask);
+-				const int32x4_t scaled = vrshrq_n_s32(vmulq_n_s32(samples, initialGain), 15);
++				const int32x4_t levels = constant ? vdupq_n_s32(initialGain) : vld1q_s32(envelopeGains + (i - delay));
++				const int32x4_t scaled = vrshrq_n_s32(vmulq_s32(samples, levels), 15);
+ 				const int32x4_t lo = vzip1q_s32(scaled, scaled);
+ 				const int32x4_t hi = vzip2q_s32(scaled, scaled);
+ 				accumulate(mix + i * 2, lo, volume);
+@@ -708,7 +717,7 @@ void SasInstance::MixVoice(SasVoice &voice) {
+ 
+ 			int envelopeValue = initialGain;
+ 			if (!constant) {
+-				envelopeValue = envelopeGain();
++				envelopeValue = EnvelopeGain(voice.envelope);
+ 				voice.envelope.Step();
+ 			}
+ 
+@@ -1038,43 +1047,38 @@ void SasVoice::DoState(PointerWrap &p) {
+ 	atrac3.DoState(p);
+ }
+ 
+-void ADSREnvelope::WalkCurve(int type, int rate) {
++inline s64 ADSREnvelope::NextHeight(int type, int rate) const {
+ 	s64 expDelta;
+ 	switch (type) {
+ 	case PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE:
+-		height_ += rate;
+-		break;
++		return height_ + rate;
+ 
+ 	case PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE:
+-		height_ -= rate;
+-		break;
++		return height_ - rate;
+ 
+ 	case PSP_SAS_ADSR_CURVE_MODE_LINEAR_BENT:
+ 		if (height_ <= (s64)PSP_SAS_ENVELOPE_HEIGHT_MAX * 3 / 4) {
+-			height_ += rate;
++			return height_ + rate;
+ 		} else {
+-			height_ += rate / 4;
++			return height_ + rate / 4;
+ 		}
+-		break;
+ 
+ 	case PSP_SAS_ADSR_CURVE_MODE_EXPONENT_DECREASE:
+ 		expDelta = height_ - PSP_SAS_ENVELOPE_HEIGHT_MAX;
+ 		// Flipping the sign so that we can shift in the top bits.
+ 		expDelta += (-expDelta * rate) >> 32;
+-		height_ = expDelta + PSP_SAS_ENVELOPE_HEIGHT_MAX - (rate + 3UL) / 4UL;
+-		break;
++		return expDelta + PSP_SAS_ENVELOPE_HEIGHT_MAX - (rate + 3UL) / 4UL;
+ 
+ 	case PSP_SAS_ADSR_CURVE_MODE_EXPONENT_INCREASE:
+ 		expDelta = height_ - PSP_SAS_ENVELOPE_HEIGHT_MAX;
+ 		// Flipping the sign so that we can shift in the top bits.
+ 		expDelta += (-expDelta * rate) >> 32;
+-		height_ = expDelta + 0x4000 + PSP_SAS_ENVELOPE_HEIGHT_MAX;
+-		break;
++		return expDelta + 0x4000 + PSP_SAS_ENVELOPE_HEIGHT_MAX;
+ 
+ 	case PSP_SAS_ADSR_CURVE_MODE_DIRECT:
+-		height_ = rate;  // Simple :)
+-		break;
++		return rate;
+ 	}
++	return height_;
+ }
+ 
+ void ADSREnvelope::SetState(ADSRState state) {
+@@ -1088,24 +1092,24 @@ void ADSREnvelope::SetState(ADSRState state) {
+ inline void ADSREnvelope::Step() {
+ 	switch (state_) {
+ 	case STATE_ATTACK:
+-		WalkCurve(attackType, attackRate);
++		height_ = NextHeight(attackType, attackRate);
+ 		if (height_ >= PSP_SAS_ENVELOPE_HEIGHT_MAX || height_ < 0)
+ 			SetState(STATE_DECAY);
+ 		break;
+ 	case STATE_DECAY:
+-		WalkCurve(decayType, decayRate);
++		height_ = NextHeight(decayType, decayRate);
+ 		if (height_ < sustainLevel)
+ 			SetState(STATE_SUSTAIN);
+ 		break;
+ 	case STATE_SUSTAIN:
+-		WalkCurve(sustainType, sustainRate);
++		height_ = NextHeight(sustainType, sustainRate);
+ 		if (height_ <= 0) {
+ 			height_ = 0;
+ 			SetState(STATE_RELEASE);
+ 		}
+ 		break;
+ 	case STATE_RELEASE:
+-		WalkCurve(releaseType, releaseRate);
++		height_ = NextHeight(releaseType, releaseRate);
+ 		if (height_ <= 0) {
+ 			height_ = 0;
+ 			SetState(STATE_OFF);
+@@ -1132,6 +1136,36 @@ inline void ADSREnvelope::Step() {
+ 	}
+ }
+ 
++void ADSREnvelope::GetGains(int *gains, int count) {
++	// Most blocks stay on one curve. Keep the full precision between
++	// samples, and leave the first phase transition to Step().
++	int i = 0;
++	auto run = [&](SasADSRCurveMode curve, int rate, bool attack) {
++		for (; i < count; ++i) {
++			const s64 next = NextHeight(curve, rate);
++			if (attack ? (next < 0 || next >= PSP_SAS_ENVELOPE_HEIGHT_MAX) : next <= 0)
++				break;
++			gains[i] = EnvelopeGain(*this);
++			height_ = next;
++		}
++	};
++	if (state_ == STATE_ATTACK) {
++		if (attackType == PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE)
++			run(PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE, attackRate, true);
++		else if (attackType == PSP_SAS_ADSR_CURVE_MODE_LINEAR_BENT)
++			run(PSP_SAS_ADSR_CURVE_MODE_LINEAR_BENT, attackRate, true);
++	} else if (state_ == STATE_SUSTAIN) {
++		if (sustainType == PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE)
++			run(PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE, sustainRate, false);
++		else if (sustainType == PSP_SAS_ADSR_CURVE_MODE_EXPONENT_DECREASE)
++			run(PSP_SAS_ADSR_CURVE_MODE_EXPONENT_DECREASE, sustainRate, false);
++	}
++	for (; i < count; ++i) {
++		gains[i] = EnvelopeGain(*this);
++		Step();
++	}
++}
++
+ // Step depends only on the envelope. If neither the phase nor the full
+ // (unclamped) height changes, every remaining step in this grain is identical.
+ bool ADSREnvelope::IsConstant() const {
+diff --git a/Core/HW/SasAudio.h b/Core/HW/SasAudio.h
+index a597a1ea35..089bf7e574 100644
+--- a/Core/HW/SasAudio.h
++++ b/Core/HW/SasAudio.h
+@@ -166,7 +166,8 @@ class ADSREnvelope {
+ 		sustainLevel = sl;
+ 	}
+ 
+-	void WalkCurve(int type, int rate);
++	// Return one Q15 gain per sample, stepping the envelope after each value.
++	void GetGains(int *gains, int count);
+ 
+ 	void KeyOn();
+ 	void KeyOff();
+@@ -212,6 +213,7 @@ class ADSREnvelope {
+ 		STATE_RELEASE = 3,
+ 	};
+ 	void SetState(ADSRState state);
++	s64 NextHeight(int type, int rate) const;
+ 
+ 	ADSRState state_ = STATE_OFF;
+ 	s64 height_ = 0;  // s64 to avoid having to care about overflow when calculating. TODO: this should be fine as s32

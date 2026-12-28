@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 10:47:35 -0300
+Subject: [PATCH 53/63] GE: Bind hardware command methods at compile time
+
+
+diff --git a/GPU/GPUCommonHW.cpp b/GPU/GPUCommonHW.cpp
+index c309a77334..e1632685b8 100644
+--- a/GPU/GPUCommonHW.cpp
++++ b/GPU/GPUCommonHW.cpp
+@@ -19,6 +19,13 @@
+ #include "GPU/Common/TextureCacheCommon.h"
+ #include "GPU/Common/FramebufferManagerCommon.h"
+ 
++// Bind the member at compile time. The dispatch table then holds plain function
++// pointers and doesn't have to resolve a member pointer for each command.
++template <auto Handler>
++static void RunCommand(GPUCommonHW *gpu, u32 op, u32 diff) {
++	(gpu->*Handler)(op, diff);
++}
++
+ struct CommonCommandTableEntry {
+ 	uint8_t cmd;
+ 	uint8_t flags;
+@@ -44,25 +51,25 @@ static GPUCommonHW::CmdFunc cmdFuncs_[256];
+ 
+ const CommonCommandTableEntry commonCommandTable[] = {
+ 	// From Common. No flushing but definitely need execute.
+-	{ GE_CMD_OFFSETADDR, FLAG_EXECUTE, 0, &GPUCommon::Execute_OffsetAddr },
+-	{ GE_CMD_ORIGIN, FLAG_EXECUTE | FLAG_READS_PC, 0, &GPUCommon::Execute_Origin },
+-	{ GE_CMD_JUMP, FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &GPUCommon::Execute_Jump },
+-	{ GE_CMD_CALL, FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &GPUCommon::Execute_Call },
+-	{ GE_CMD_RET, FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &GPUCommon::Execute_Ret },
+-	{ GE_CMD_END, FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &GPUCommon::Execute_End },
+-	{ GE_CMD_VADDR, FLAG_EXECUTE, 0, &GPUCommon::Execute_Vaddr },
+-	{ GE_CMD_IADDR, FLAG_EXECUTE, 0, &GPUCommon::Execute_Iaddr },
+-	{ GE_CMD_BJUMP, FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &GPUCommon::Execute_BJump },  // EXECUTE
+-	{ GE_CMD_BOUNDINGBOX, FLAG_EXECUTE, 0, &GPUCommonHW::Execute_BoundingBox }, // Shouldn't need to FLUSHBEFORE.
+-
+-	{ GE_CMD_PRIM, FLAG_EXECUTE, 0, &GPUCommonHW::Execute_Prim },
+-	{ GE_CMD_BEZIER, FLAG_EXECUTE, 0, &GPUCommonHW::Execute_Bezier },
+-	{ GE_CMD_SPLINE, FLAG_EXECUTE, 0, &GPUCommonHW::Execute_Spline },
++	{ GE_CMD_OFFSETADDR, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_OffsetAddr> },
++	{ GE_CMD_ORIGIN, FLAG_EXECUTE | FLAG_READS_PC, 0, &RunCommand<&GPUCommon::Execute_Origin> },
++	{ GE_CMD_JUMP, FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &RunCommand<&GPUCommon::Execute_Jump> },
++	{ GE_CMD_CALL, FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &RunCommand<&GPUCommon::Execute_Call> },
++	{ GE_CMD_RET, FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &RunCommand<&GPUCommon::Execute_Ret> },
++	{ GE_CMD_END, FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &RunCommand<&GPUCommon::Execute_End> },
++	{ GE_CMD_VADDR, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Vaddr> },
++	{ GE_CMD_IADDR, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Iaddr> },
++	{ GE_CMD_BJUMP, FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &RunCommand<&GPUCommon::Execute_BJump> },  // EXECUTE
++	{ GE_CMD_BOUNDINGBOX, FLAG_EXECUTE, 0, &RunCommand<&GPUCommonHW::Execute_BoundingBox> }, // Shouldn't need to FLUSHBEFORE.
++
++	{ GE_CMD_PRIM, FLAG_EXECUTE, 0, &RunCommand<&GPUCommonHW::Execute_Prim> },
++	{ GE_CMD_BEZIER, FLAG_EXECUTE, 0, &RunCommand<&GPUCommonHW::Execute_Bezier> },
++	{ GE_CMD_SPLINE, FLAG_EXECUTE, 0, &RunCommand<&GPUCommonHW::Execute_Spline> },
+ 
+ 	// Changing the vertex type requires us to flush - except if we're soft skinning. So handled it in the execute function if needed.
+-	{ GE_CMD_VERTEXTYPE, FLAG_EXECUTEONCHANGE, 0, &GPUCommonHW::Execute_VertexTypeSkinning },
++	{ GE_CMD_VERTEXTYPE, FLAG_EXECUTEONCHANGE, 0, &RunCommand<&GPUCommonHW::Execute_VertexTypeSkinning> },
+ 
+-	{ GE_CMD_LOADCLUT, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTE, 0, &GPUCommonHW::Execute_LoadClut},
++	{ GE_CMD_LOADCLUT, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTE, 0, &RunCommand<&GPUCommonHW::Execute_LoadClut>},
+ 
+ 	// These two are actually processed in CMD_END.
+ 	{ GE_CMD_SIGNAL },
+@@ -144,7 +151,7 @@ const CommonCommandTableEntry commonCommandTable[] = {
+ 	{ GE_CMD_TEXOFFSETU },
+ 	{ GE_CMD_TEXOFFSETV },
+ 
+-	{ GE_CMD_TEXSIZE0, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTE, 0, &GPUCommonHW::Execute_TexSize0 },
++	{ GE_CMD_TEXSIZE0, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTE, 0, &RunCommand<&GPUCommonHW::Execute_TexSize0> },
+ 	{ GE_CMD_TEXSIZE1, FLAG_FLUSHBEFOREONCHANGE, DIRTY_TEXTURE_PARAMS },
+ 	{ GE_CMD_TEXSIZE2, FLAG_FLUSHBEFOREONCHANGE, DIRTY_TEXTURE_PARAMS },
+ 	{ GE_CMD_TEXSIZE3, FLAG_FLUSHBEFOREONCHANGE, DIRTY_TEXTURE_PARAMS },
+@@ -153,7 +160,7 @@ const CommonCommandTableEntry commonCommandTable[] = {
+ 	{ GE_CMD_TEXSIZE6, FLAG_FLUSHBEFOREONCHANGE, DIRTY_TEXTURE_PARAMS },
+ 	{ GE_CMD_TEXSIZE7, FLAG_FLUSHBEFOREONCHANGE, DIRTY_TEXTURE_PARAMS },
+ 	{ GE_CMD_TEXFORMAT, FLAG_FLUSHBEFOREONCHANGE, DIRTY_TEXTURE_IMAGE },
+-	{ GE_CMD_TEXLEVEL, FLAG_EXECUTEONCHANGE, DIRTY_TEXTURE_PARAMS, &GPUCommonHW::Execute_TexLevel },
++	{ GE_CMD_TEXLEVEL, FLAG_EXECUTEONCHANGE, DIRTY_TEXTURE_PARAMS, &RunCommand<&GPUCommonHW::Execute_TexLevel> },
+ 	{ GE_CMD_TEXLODSLOPE, FLAG_FLUSHBEFOREONCHANGE, DIRTY_TEXTURE_PARAMS },
+ 	{ GE_CMD_TEXADDR0, FLAG_FLUSHBEFOREONCHANGE, DIRTY_TEXTURE_IMAGE },
+ 	{ GE_CMD_TEXADDR1, FLAG_FLUSHBEFOREONCHANGE, DIRTY_TEXTURE_PARAMS },
+@@ -178,14 +185,14 @@ const CommonCommandTableEntry commonCommandTable[] = {
+ 	{ GE_CMD_CLUTFORMAT, FLAG_FLUSHBEFOREONCHANGE, DIRTY_TEXTURE_PARAMS | DIRTY_DEPAL },
+ 
+ 	// Morph weights. TODO: Remove precomputation?
+-	{ GE_CMD_MORPHWEIGHT0, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &GPUCommon::Execute_MorphWeight },
+-	{ GE_CMD_MORPHWEIGHT1, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &GPUCommon::Execute_MorphWeight },
+-	{ GE_CMD_MORPHWEIGHT2, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &GPUCommon::Execute_MorphWeight },
+-	{ GE_CMD_MORPHWEIGHT3, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &GPUCommon::Execute_MorphWeight },
+-	{ GE_CMD_MORPHWEIGHT4, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &GPUCommon::Execute_MorphWeight },
+-	{ GE_CMD_MORPHWEIGHT5, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &GPUCommon::Execute_MorphWeight },
+-	{ GE_CMD_MORPHWEIGHT6, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &GPUCommon::Execute_MorphWeight },
+-	{ GE_CMD_MORPHWEIGHT7, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &GPUCommon::Execute_MorphWeight },
++	{ GE_CMD_MORPHWEIGHT0, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &RunCommand<&GPUCommon::Execute_MorphWeight> },
++	{ GE_CMD_MORPHWEIGHT1, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &RunCommand<&GPUCommon::Execute_MorphWeight> },
++	{ GE_CMD_MORPHWEIGHT2, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &RunCommand<&GPUCommon::Execute_MorphWeight> },
++	{ GE_CMD_MORPHWEIGHT3, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &RunCommand<&GPUCommon::Execute_MorphWeight> },
++	{ GE_CMD_MORPHWEIGHT4, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &RunCommand<&GPUCommon::Execute_MorphWeight> },
++	{ GE_CMD_MORPHWEIGHT5, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &RunCommand<&GPUCommon::Execute_MorphWeight> },
++	{ GE_CMD_MORPHWEIGHT6, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &RunCommand<&GPUCommon::Execute_MorphWeight> },
++	{ GE_CMD_MORPHWEIGHT7, FLAG_FLUSHBEFOREONCHANGE | FLAG_EXECUTEONCHANGE, 0, &RunCommand<&GPUCommon::Execute_MorphWeight> },
+ 
+ 	// Control spline/bezier patches. Don't really require flushing as such, but meh.
+ 	{ GE_CMD_PATCHDIVISION, FLAG_FLUSHBEFOREONCHANGE },
+@@ -293,7 +300,7 @@ const CommonCommandTableEntry commonCommandTable[] = {
+ 	{ GE_CMD_LSC3, FLAG_FLUSHBEFOREONCHANGE, DIRTY_LIGHT3 },
+ 
+ 	// Ignored commands
+-	{ GE_CMD_TEXFLUSH, FLAG_EXECUTE, 0, &GPUCommonHW::Execute_TexFlush },
++	{ GE_CMD_TEXFLUSH, FLAG_EXECUTE, 0, &RunCommand<&GPUCommonHW::Execute_TexFlush> },
+ 	{ GE_CMD_TEXSYNC, 0 },
+ 
+ 	// These are just nop or part of other later commands.
+@@ -306,7 +313,7 @@ const CommonCommandTableEntry commonCommandTable[] = {
+ 	{ GE_CMD_TRANSFERSRCPOS, 0 },
+ 	{ GE_CMD_TRANSFERDSTPOS, 0 },
+ 	{ GE_CMD_TRANSFERSIZE, 0 },
+-	{ GE_CMD_TRANSFERSTART, FLAG_EXECUTE | FLAG_READS_PC, 0, &GPUCommonHW::Execute_BlockTransferStart },
++	{ GE_CMD_TRANSFERSTART, FLAG_EXECUTE | FLAG_READS_PC, 0, &RunCommand<&GPUCommonHW::Execute_BlockTransferStart> },
+ 
+ 	// We don't use the dither table.
+ 	{ GE_CMD_DITH0 },
+@@ -315,16 +322,16 @@ const CommonCommandTableEntry commonCommandTable[] = {
+ 	{ GE_CMD_DITH3 },
+ 
+ 	// These handle their own flushing.
+-	{ GE_CMD_WORLDMATRIXNUMBER, FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &GPUCommonHW::Execute_WorldMtxNum },
+-	{ GE_CMD_WORLDMATRIXDATA,   FLAG_EXECUTE, 0, &GPUCommonHW::Execute_WorldMtxData },
+-	{ GE_CMD_VIEWMATRIXNUMBER,  FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &GPUCommonHW::Execute_ViewMtxNum },
+-	{ GE_CMD_VIEWMATRIXDATA,    FLAG_EXECUTE, 0, &GPUCommonHW::Execute_ViewMtxData },
+-	{ GE_CMD_PROJMATRIXNUMBER,  FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &GPUCommonHW::Execute_ProjMtxNum },
+-	{ GE_CMD_PROJMATRIXDATA,    FLAG_EXECUTE, 0, &GPUCommonHW::Execute_ProjMtxData },
+-	{ GE_CMD_TGENMATRIXNUMBER,  FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &GPUCommonHW::Execute_TgenMtxNum },
+-	{ GE_CMD_TGENMATRIXDATA,    FLAG_EXECUTE, 0, &GPUCommonHW::Execute_TgenMtxData },
+-	{ GE_CMD_BONEMATRIXNUMBER,  FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &GPUCommonHW::Execute_BoneMtxNum },
+-	{ GE_CMD_BONEMATRIXDATA,    FLAG_EXECUTE, 0, &GPUCommonHW::Execute_BoneMtxData },
++	{ GE_CMD_WORLDMATRIXNUMBER, FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &RunCommand<&GPUCommonHW::Execute_WorldMtxNum> },
++	{ GE_CMD_WORLDMATRIXDATA,   FLAG_EXECUTE, 0, &RunCommand<&GPUCommonHW::Execute_WorldMtxData> },
++	{ GE_CMD_VIEWMATRIXNUMBER,  FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &RunCommand<&GPUCommonHW::Execute_ViewMtxNum> },
++	{ GE_CMD_VIEWMATRIXDATA,    FLAG_EXECUTE, 0, &RunCommand<&GPUCommonHW::Execute_ViewMtxData> },
++	{ GE_CMD_PROJMATRIXNUMBER,  FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &RunCommand<&GPUCommonHW::Execute_ProjMtxNum> },
++	{ GE_CMD_PROJMATRIXDATA,    FLAG_EXECUTE, 0, &RunCommand<&GPUCommonHW::Execute_ProjMtxData> },
++	{ GE_CMD_TGENMATRIXNUMBER,  FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &RunCommand<&GPUCommonHW::Execute_TgenMtxNum> },
++	{ GE_CMD_TGENMATRIXDATA,    FLAG_EXECUTE, 0, &RunCommand<&GPUCommonHW::Execute_TgenMtxData> },
++	{ GE_CMD_BONEMATRIXNUMBER,  FLAG_EXECUTE | FLAG_READS_PC | FLAG_WRITES_PC, 0, &RunCommand<&GPUCommonHW::Execute_BoneMtxNum> },
++	{ GE_CMD_BONEMATRIXDATA,    FLAG_EXECUTE, 0, &RunCommand<&GPUCommonHW::Execute_BoneMtxData> },
+ 
+ 	// Vertex Screen/Texture/Color
+ 	{ GE_CMD_VSCX },
+@@ -334,33 +341,33 @@ const CommonCommandTableEntry commonCommandTable[] = {
+ 	{ GE_CMD_VTCT },
+ 	{ GE_CMD_VTCQ },
+ 	{ GE_CMD_VCV },
+-	{ GE_CMD_VAP, FLAG_EXECUTE, 0, &GPUCommon::Execute_ImmVertexAlphaPrim },
++	{ GE_CMD_VAP, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_ImmVertexAlphaPrim> },
+ 	{ GE_CMD_VFC },
+ 	{ GE_CMD_VSCV },
+ 
+ 	// "Missing" commands (gaps in the sequence)
+-	{ GE_CMD_UNKNOWN_03, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_0D, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_11, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_29, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_34, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_35, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_39, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_4E, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_4F, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_52, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_59, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_5A, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_B6, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_B7, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_D1, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_ED, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_EF, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_FA, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_FB, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_FC, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_FD, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
+-	{ GE_CMD_UNKNOWN_FE, FLAG_EXECUTE, 0, &GPUCommon::Execute_Unknown },
++	{ GE_CMD_UNKNOWN_03, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_0D, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_11, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_29, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_34, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_35, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_39, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_4E, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_4F, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_52, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_59, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_5A, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_B6, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_B7, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_D1, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_ED, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_EF, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_FA, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_FB, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_FC, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_FD, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
++	{ GE_CMD_UNKNOWN_FE, FLAG_EXECUTE, 0, &RunCommand<&GPUCommon::Execute_Unknown> },
+ 	// Appears to be debugging related or something?  Hit a lot in GoW.
+ 	{ GE_CMD_NOP_FF, 0 },
+ };
+@@ -812,7 +819,7 @@ void GPUCommonHW::ExecuteOp(u32 op, u32 diff) {
+ 	const CommandInfo info = cmdInfo_[cmd];
+ 	const u8 cmdFlags = info.flags;
+ 	if ((cmdFlags & FLAG_EXECUTE) || (diff && (cmdFlags & FLAG_EXECUTEONCHANGE))) {
+-		(this->*cmdFuncs_[cmd])(op, diff);
++		cmdFuncs_[cmd](this, op, diff);
+ 	} else if (diff) {
+ 		uint64_t dirty = info.flags >> 8;
+ 		if (dirty)
+@@ -833,7 +840,7 @@ void GPUCommonHW::ExecuteCommands(DisplayList &list) {
+ 		if (diff == 0) {
+ 			if (info.flags & FLAG_EXECUTE) {
+ 				downcount = dc;
+-				(this->*cmdFuncs_[cmd])(op, diff);
++				cmdFuncs_[cmd](this, op, diff);
+ 				dc = downcount;
+ 			} else if constexpr (groupRepeats) {
+ 				if (IsGEPaddingCommand(cmd)) {
+@@ -854,7 +861,7 @@ void GPUCommonHW::ExecuteCommands(DisplayList &list) {
+ 			gstate.cmdmem[cmd] = op;
+ 			if (flags & (FLAG_EXECUTE | FLAG_EXECUTEONCHANGE)) {
+ 				downcount = dc;
+-				(this->*cmdFuncs_[cmd])(op, diff);
++				cmdFuncs_[cmd](this, op, diff);
+ 				dc = downcount;
+ 			} else {
+ 				uint64_t dirty = flags >> 8;
+diff --git a/GPU/GPUCommonHW.h b/GPU/GPUCommonHW.h
+index 7aefd98aec..0605b60c76 100644
+--- a/GPU/GPUCommonHW.h
++++ b/GPU/GPUCommonHW.h
+@@ -105,7 +105,7 @@ class GPUCommonHW : public GPUCommon {
+ 	void UpdateShaderDepthEqual();
+ 
+ 	// TODO: Have these return an error code if they jump to a bad address. If bad, stop the FastRunLoop.
+-	typedef void (GPUCommonHW::*CmdFunc)(u32 op, u32 diff);
++	using CmdFunc = void (*)(GPUCommonHW *gpu, u32 op, u32 diff);
+ 
+ 	void FastRunLoop(DisplayList &list) override;
+ 	void ExecuteOp(u32 op, u32 diff) override;

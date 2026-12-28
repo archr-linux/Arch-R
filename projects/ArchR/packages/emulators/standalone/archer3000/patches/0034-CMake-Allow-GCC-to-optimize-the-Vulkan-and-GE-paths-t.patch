@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Thu, 24 Dec 2026 19:50:08 -0300
+Subject: [PATCH 34/63] CMake: Allow GCC to optimize the Vulkan and GE paths
+ together at link time
+
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3ec143450e..73b020e62d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1183,6 +1183,29 @@ endif()
+ add_subdirectory(GPU)
+ add_subdirectory(Core)
+ 
++option(ARCHR_GPU_LTO "Use GCC link-time optimization for the GE and Vulkan paths" OFF)
++if(ARCHR_GPU_LTO)
++	if(CMAKE_VERSION VERSION_LESS 3.18 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11)
++		message(FATAL_ERROR "ARCHR_GPU_LTO needs CMake 3.18 or newer and GCC 11 or newer")
++	endif()
++
++	# Keep the link-time working set small. The other objects, including third-party
++	# libraries, still use their normal compile options.
++	function(archr_lto_sources target pattern)
++		get_target_property(sources ${target} SOURCES)
++		get_target_property(root ${target} SOURCE_DIR)
++		list(FILTER sources INCLUDE REGEX "${pattern}")
++		foreach(source IN LISTS sources)
++			get_filename_component(path "${source}" ABSOLUTE BASE_DIR "${root}")
++			set_property(SOURCE "${path}" TARGET_DIRECTORY ${target} APPEND PROPERTY COMPILE_OPTIONS -flto)
++		endforeach()
++	endfunction()
++	archr_lto_sources(Common "^GPU/Vulkan/.*[.]cpp$")
++	archr_lto_sources(GPU "^((Common|Vulkan)/.*|GPUCommon(HW)?|GPUState)[.]cpp$")
++	archr_lto_sources(Core "^(Debugger/MemBlockInfo|HW/SasAudio)[.]cpp$")
++	target_link_options(Core INTERFACE -flto=auto)
++endif()
++
+ if(ANDROID AND NOT LIBRETRO)
+ 	add_subdirectory(ext/oboe-build)
+ 	add_library(ppsspp_jni SHARED ${AndroidJniSource})

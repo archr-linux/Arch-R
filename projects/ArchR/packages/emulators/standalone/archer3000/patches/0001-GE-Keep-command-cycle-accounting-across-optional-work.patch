@@ -1,0 +1,2570 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Wed, 23 Dec 2026 22:08:56 -0300
+Subject: [PATCH 01/63] GE: Keep command cycle accounting across optional
+ worker handoffs
+
+
+diff --git a/Core/AVIDump.cpp b/Core/AVIDump.cpp
+index 399b8d72f0..18890112bf 100644
+--- a/Core/AVIDump.cpp
++++ b/Core/AVIDump.cpp
+@@ -194,11 +194,11 @@ void AVIDump::AddFrame() {
+ 	u32 w = 0;
+ 	u32 h = 0;
+ 	if (g_Config.bDumpVideoOutput) {
+-		gpu->GetOutputFramebuffer(buf);
++		GPU_Synced()->GetOutputFramebuffer(buf);
+ 		w = buf.GetStride();
+ 		h = buf.GetHeight();
+ 	} else {
+-		gpu->GetCurrentFramebuffer(buf, GPU_DBG_FRAMEBUF_RENDER);
++		GPU_Synced()->GetCurrentFramebuffer(buf, GPU_DBG_FRAMEBUF_RENDER);
+ 		w = PSP_CoreParameter().renderWidth;
+ 		h = PSP_CoreParameter().renderHeight;
+ 	}
+diff --git a/Core/Config.cpp b/Core/Config.cpp
+index 39bb5fd5d1..bd317cd464 100644
+--- a/Core/Config.cpp
++++ b/Core/Config.cpp
+@@ -1095,6 +1095,7 @@ static constexpr ConfigSetting graphicsSettings[] = {
+ 
+ 	ConfigSetting("InflightFrames", SETTING(g_Config, iInflightFrames), 2, CfgFlag::DEFAULT)
+ 		.Label(I18NCat::GRAPHICS, "Buffer graphics commands").Choices(inflightFramesNames, 1),
++	ConfigSetting("GeWorkerThread", SETTING(g_Config, iGeWorkerThread), 0, CfgFlag::PER_GAME),
+ 	ConfigSetting("RenderDuplicateFrames", SETTING(g_Config, bRenderDuplicateFrames), false, CfgFlag::PER_GAME)
+ 		.Label(I18NCat::GRAPHICS, "Render duplicate frames to 60hz"),
+ 	ConfigSetting("LimitFrameRateTo30", SETTING(g_Config, iLimitFrameRateTo30), (int)FrameRateLimit30::AUTO, CfgFlag::PER_GAME | CfgFlag::REPORT)
+diff --git a/Core/Config.h b/Core/Config.h
+index 683bbd32ea..558d35e099 100644
+--- a/Core/Config.h
++++ b/Core/Config.h
+@@ -447,6 +447,8 @@ struct Config : public ConfigBlock {
+ 	std::string sTextureShaderName;
+ 	bool bGfxDebugOutput;
+ 	int iInflightFrames;
++	// ArchR: run the GE on its own thread. 0 off, 1 overlapped, 2 handed over and waited for.
++	int iGeWorkerThread;
+ 	bool bRenderDuplicateFrames;
+ 	int iLimitFrameRateTo30;  // FrameRateLimit30
+ 	bool bRenderMultiThreading;
+diff --git a/Core/Core.cpp b/Core/Core.cpp
+index 590c748bad..a247345407 100644
+--- a/Core/Core.cpp
++++ b/Core/Core.cpp
+@@ -454,7 +454,7 @@ void Core_RunLoopUntil(u64 globalticks) {
+ 			}
+ 			break;  // Will loop around to go to RUNNING_GE or NEXTFRAME, which will exit.
+ 		case CORE_RUNNING_GE:
+-			switch (gpu->ProcessDLQueue()) {
++			switch (GPU_Synced()->ProcessDLQueue()) {
+ 			case DLResult::DebugBreak:
+ 				GPUStepping::EnterStepping(coreState);
+ 				break;
+diff --git a/Core/Debugger/MemBlockInfo.cpp b/Core/Debugger/MemBlockInfo.cpp
+index ad26af419a..6ae9c0ab18 100644
+--- a/Core/Debugger/MemBlockInfo.cpp
++++ b/Core/Debugger/MemBlockInfo.cpp
+@@ -533,6 +533,26 @@ static inline bool MergeRecentMemInfo(const PendingNotifyMem &info, size_t copyL
+ 	return false;
+ }
+ 
++// The GE worker thread notifies too: it gets the emulation thread's time and PC from its hand-over
++// instead of reading the CPU, which is running meanwhile.
++static thread_local bool t_memInfoOverride = false;
++static thread_local uint64_t t_memInfoTicks = 0;
++static thread_local uint32_t t_memInfoPC = 0;
++
++void MemInfoSetThreadContext(uint64_t ticks, uint32_t pc) {
++	t_memInfoOverride = true;
++	t_memInfoTicks = ticks;
++	t_memInfoPC = pc;
++}
++
++static inline uint64_t MemInfoTicks() {
++	return t_memInfoOverride ? t_memInfoTicks : CoreTiming::GetTicks(currentMIPS);
++}
++
++static inline uint32_t MemInfoPC() {
++	return t_memInfoOverride ? t_memInfoPC : currentMIPS->pc;
++}
++
+ void NotifyMemInfoPC(MemBlockFlags flags, uint32_t start, uint32_t size, uint32_t pc, const char *tagStr, size_t strLength) {
+ 	if (size == 0) {
+ 		return;
+@@ -544,7 +564,7 @@ void NotifyMemInfoPC(MemBlockFlags flags, uint32_t start, uint32_t size, uint32_
+ 	// When the setting is off, we skip smaller info to keep things fast.
+ 	if (MemBlockInfoDetailed(size) && flags != MemBlockFlags::READ) {
+ 		PendingNotifyMem info{ flags, start, size };
+-		info.ticks = CoreTiming::GetTicks(currentMIPS);
++		info.ticks = MemInfoTicks();
+ 		info.pc = pc;
+ 
+ 		size_t copyLength = strLength;
+@@ -588,7 +608,7 @@ void NotifyMemInfoPC(MemBlockFlags flags, uint32_t start, uint32_t size, uint32_
+ }
+ 
+ void NotifyMemInfo(MemBlockFlags flags, uint32_t start, uint32_t size, const char *str, size_t strLength) {
+-	NotifyMemInfoPC(flags, start, size, currentMIPS->pc, str, strLength);
++	NotifyMemInfoPC(flags, start, size, MemInfoPC(), str, strLength);
+ }
+ 
+ void NotifyMemInfoCopy(uint32_t destPtr, uint32_t srcPtr, uint32_t size, const char *prefix, size_t prefixLen) {
+@@ -608,8 +628,8 @@ void NotifyMemInfoCopy(uint32_t destPtr, uint32_t srcPtr, uint32_t size, const c
+ 
+ 		PendingNotifyMem info{ MemBlockFlags::WRITE, destPtr, size };
+ 		info.copySrc = srcPtr;
+-		info.ticks = CoreTiming::GetTicks(currentMIPS);
+-		info.pc = currentMIPS->pc;
++		info.ticks = MemInfoTicks();
++		info.pc = MemInfoPC();
+ 
+ 		// Store the prefix for now.  The correct tag will be calculated on flush.
+ 		info.tagLen = (uint8_t)std::min(sizeof(info.tag), prefixLen);
+diff --git a/Core/Debugger/MemBlockInfo.h b/Core/Debugger/MemBlockInfo.h
+index 592ec0407b..be3d100c77 100644
+--- a/Core/Debugger/MemBlockInfo.h
++++ b/Core/Debugger/MemBlockInfo.h
+@@ -54,6 +54,8 @@ struct MemBlockInfo {
+ 
+ void NotifyMemInfo(MemBlockFlags flags, uint32_t start, uint32_t size, const char *tag, size_t tagLength);
+ void NotifyMemInfoPC(MemBlockFlags flags, uint32_t start, uint32_t size, uint32_t pc, const char *tag, size_t tagLength);
++// For the GE worker thread: the time and PC its notifications carry.
++void MemInfoSetThreadContext(uint64_t ticks, uint32_t pc);
+ void NotifyMemInfoCopy(uint32_t destPtr, uint32_t srcPtr, uint32_t size, const char *prefix, size_t prefixLen);
+ template<size_t Count>
+ inline void NotifyMemInfoCopy(uint32_t destPtr, uint32_t srcPtr, uint32_t size, const char (&prefix)[Count]) {
+diff --git a/Core/Debugger/WebSocket/GPUDisasmSubscriber.cpp b/Core/Debugger/WebSocket/GPUDisasmSubscriber.cpp
+index 18071b98d3..1c54af9286 100644
+--- a/Core/Debugger/WebSocket/GPUDisasmSubscriber.cpp
++++ b/Core/Debugger/WebSocket/GPUDisasmSubscriber.cpp
+@@ -90,7 +90,7 @@ void WebSocketGPUDisplayListDisasm(DebuggerRequest &req) {
+ 	Core_RunOnCPUThread([&] {
+ 		active = gpu && Memory::IsActive();
+ 		if (active)
+-			ops = gpu->DisassembleOpRange(start, end);
++			ops = GPU_Synced()->DisassembleOpRange(start, end);
+ 	});
+ 	if (!active)
+ 		return req.Fail("No GPU active (game not booted?)");
+diff --git a/Core/Debugger/WebSocket/GPURecordSubscriber.cpp b/Core/Debugger/WebSocket/GPURecordSubscriber.cpp
+index ff49fd70e1..8f7f2d6eec 100644
+--- a/Core/Debugger/WebSocket/GPURecordSubscriber.cpp
++++ b/Core/Debugger/WebSocket/GPURecordSubscriber.cpp
+@@ -50,7 +50,7 @@ WebSocketGPURecordState::~WebSocketGPURecordState() {
+ 	if (pending_) {
+ 		Core_RunOnCPUThread([&] {
+ 			if (gpu)
+-				gpu->GetRecorder()->ClearCallback();
++				GPU_Synced()->GetRecorder()->ClearCallback();
+ 		});
+ 	}
+ }
+@@ -72,7 +72,7 @@ void WebSocketGPURecordState::Dump(DebuggerRequest &req) {
+ 		haveGPU = PSP_GetBootState() == BootState::Complete && gpu != nullptr;
+ 		if (!haveGPU)
+ 			return;
+-		started = gpu->GetRecorder()->RecordNextFrame([=](const Path &filename) {
++		started = GPU_Synced()->GetRecorder()->RecordNextFrame([=](const Path &filename) {
+ 			lastFilename_ = filename;
+ 			pending_ = false;
+ 		});
+diff --git a/Core/Font/PGF.cpp b/Core/Font/PGF.cpp
+index 92e432ede7..2f06ceb27d 100644
+--- a/Core/Font/PGF.cpp
++++ b/Core/Font/PGF.cpp
+@@ -836,7 +836,7 @@ void PGF::DrawCharacter(const GlyphImage *image, int clipX, int clipY, int clipW
+ 
+ 	if (gpu && renderX1 < renderX2 && renderY1 < renderY2) {
+ 		// The game may reuse this glyph buffer as a texture immediately after drawing it.
+-		gpu->Flush();
++		GPU_Synced()->Flush();
+ 	}
+ 
+ 	for (int yy = renderY1; yy < renderY2; ++yy) {
+@@ -857,7 +857,7 @@ void PGF::DrawCharacter(const GlyphImage *image, int clipX, int clipY, int clipW
+ 		}
+ 	}
+ 
+-	gpu->InvalidateCache(image->bufferPtr, GlyphBufferExtent(image), GPU_INVALIDATE_SAFE);
++	GPU_Synced()->InvalidateCache(image->bufferPtr, GlyphBufferExtent(image), GPU_INVALIDATE_SAFE);
+ }
+ 
+ // pixelColor arrives already scaled to `pixelformat`'s range, and is *added* to what is in the buffer with saturation; it does not replace it.
+diff --git a/Core/HLE/HLE.cpp b/Core/HLE/HLE.cpp
+index 66ddb151fc..a18c271e90 100644
+--- a/Core/HLE/HLE.cpp
++++ b/Core/HLE/HLE.cpp
+@@ -51,6 +51,7 @@
+ #include "Core/FileSystems/MetaFileSystem.h"
+ #include "Core/HDRemaster.h"
+ #include "Core/HLE/HLE.h"
++#include "GPU/GPU.h"
+ 
+ #if PPSSPP_PLATFORM(SWITCH)
+ // Defined in Misc.cpp
+@@ -1185,6 +1186,9 @@ static void CallSyscallWithFlags(MIPSState *mips, const HLEFunction *info) {
+ 		}
+ 	}
+ 
++	// A list the GE worker stopped at an END goes on here, where syscalls normally run it.
++	GPU_WorkerPoll();
++
+ 	if ((flags & HLE_NOT_DISPATCH_SUSPENDED) && !__KernelIsDispatchEnabled()) {
+ 		RETURN(hleLogDebug(Log::HLE, SCE_KERNEL_ERROR_CAN_NOT_WAIT, "dispatch suspended"));
+ 	} else if ((flags & HLE_NOT_IN_INTERRUPT) && __IsInInterrupt()) {
+@@ -1216,6 +1220,7 @@ static void CallSyscallWithoutFlags(MIPSState *mips, const HLEFunction *info) {
+ 	}
+ 	g_syscallPC = mips->pc;
+ 
++	GPU_WorkerPoll();
+ 	info->func(mips);
+ 
+ 	// Now, g_stackSize should be back to 0. Enable this for "pedantic mode", will find a lot of problems.
+diff --git a/Core/HLE/PopsBoot.cpp b/Core/HLE/PopsBoot.cpp
+index 6fb1cb204d..d76b440445 100644
+--- a/Core/HLE/PopsBoot.cpp
++++ b/Core/HLE/PopsBoot.cpp
+@@ -339,7 +339,7 @@ static void __PopsImageLoadRow() {
+ 		for (int xs = 0; xs < w;) {
+ 			const int sx = (x0 + xs) & 1023;
+ 			const int sw = std::min(w - xs, 1024 - sx);
+-			gpu->PerformWriteRectFromMemory(0x04000000 + (sy * 1024 + sx) * 2, 1024, sw, sh, GE_FORMAT_5551);
++			GPU_Synced()->PerformWriteRectFromMemory(0x04000000 + (sy * 1024 + sx) * 2, 1024, sw, sh, GE_FORMAT_5551);
+ 			xs += sw;
+ 		}
+ 		ys += sh;
+diff --git a/Core/HLE/ReplaceTables.cpp b/Core/HLE/ReplaceTables.cpp
+index 243fc57470..ed56e64e2b 100644
+--- a/Core/HLE/ReplaceTables.cpp
++++ b/Core/HLE/ReplaceTables.cpp
+@@ -136,10 +136,10 @@ static int Replace_memcpy(MIPSState *mips) {
+ 
+ 	if ((skipGPUReplacements & (int)GPUReplacementSkip::MEMCPY) == 0) {
+ 		if (Memory::IsVRAMAddress(destPtr) || Memory::IsVRAMAddress(srcPtr)) {
+-			skip = gpu->PerformMemoryCopy(destPtr, srcPtr, bytes);
++			skip = GPU_Synced()->PerformMemoryCopy(destPtr, srcPtr, bytes);
+ 		}
+ 	}
+-	gpu->NotifyVideoCopy(destPtr, srcPtr, bytes);
++	GPU_Synced()->NotifyVideoCopy(destPtr, srcPtr, bytes);
+ 	if (!skip && bytes != 0 && !MMIO::Copy(mips, destPtr, srcPtr, bytes)) {
+ 		u8 *dst = Memory::GetPointerWriteRangeOrException(destPtr, bytes);
+ 		const u8 *src = Memory::GetPointerRangeOrException(srcPtr, bytes);
+@@ -173,7 +173,7 @@ static int Replace_memcpy(MIPSState *mips) {
+ 			NotifyMemInfo(MemBlockFlags::WRITE, destPtr, bytes, tagData, tagSize);
+ 
+ 			if (!strcmp(tagData, "ReplaceMemcpy/VideoDecode") || !strcmp(tagData, "ReplaceMemcpy/VideoDecodeRange")) {
+-				gpu->PerformWriteFormattedFromMemory(destPtr, bytes, 512, GE_FORMAT_8888);
++				GPU_Synced()->PerformWriteFormattedFromMemory(destPtr, bytes, 512, GE_FORMAT_8888);
+ 			}
+ 		} else {
+ 			NotifyMemInfoCopy(destPtr, srcPtr, bytes, "ReplaceMemcpy/");
+@@ -199,10 +199,10 @@ static int Replace_memcpy_jak(MIPSState *mips) {
+ 
+ 	if ((skipGPUReplacements & (int)GPUReplacementSkip::MEMCPY) == 0) {
+ 		if (Memory::IsVRAMAddress(destPtr) || Memory::IsVRAMAddress(srcPtr)) {
+-			skip = gpu->PerformMemoryCopy(destPtr, srcPtr, bytes);
++			skip = GPU_Synced()->PerformMemoryCopy(destPtr, srcPtr, bytes);
+ 		}
+ 	}
+-	gpu->NotifyVideoCopy(destPtr, srcPtr, bytes);
++	GPU_Synced()->NotifyVideoCopy(destPtr, srcPtr, bytes);
+ 	if (!skip && bytes > SLICE_SIZE && bytes != 512 * 272 * 4 && !PSP_CoreParameter().compat.flags().DisableMemcpySlicing) {
+ 		// This is a very slow func.  To avoid thread blocking, do a slice at a time.
+ 		// Avoiding exactly 512 * 272 * 4 to detect videos, though.
+@@ -246,7 +246,7 @@ static int Replace_memcpy_jak(MIPSState *mips) {
+ 			NotifyMemInfo(MemBlockFlags::WRITE, destPtr, bytes, tagData, tagSize);
+ 
+ 			if (!strcmp(tagData, "ReplaceMemcpy/VideoDecode") || !strcmp(tagData, "ReplaceMemcpy/VideoDecodeRange")) {
+-				gpu->PerformWriteFormattedFromMemory(destPtr, bytes, 512, GE_FORMAT_8888);
++				GPU_Synced()->PerformWriteFormattedFromMemory(destPtr, bytes, 512, GE_FORMAT_8888);
+ 			}
+ 		} else {
+ 			NotifyMemInfoCopy(destPtr, srcPtr, bytes, "ReplaceMemcpy/");
+@@ -268,10 +268,10 @@ static int Replace_memcpy16(MIPSState *mips) {
+ 
+ 	if ((skipGPUReplacements & (int)GPUReplacementSkip::MEMCPY) == 0 && bytes != 0) {
+ 		if (Memory::IsVRAMAddress(destPtr) || Memory::IsVRAMAddress(srcPtr)) {
+-			skip = gpu->PerformMemoryCopy(destPtr, srcPtr, bytes);
++			skip = GPU_Synced()->PerformMemoryCopy(destPtr, srcPtr, bytes);
+ 		}
+ 	}
+-	gpu->NotifyVideoCopy(destPtr, srcPtr, bytes);
++	GPU_Synced()->NotifyVideoCopy(destPtr, srcPtr, bytes);
+ 	if (!skip && bytes != 0 && !MMIO::Copy(mips, destPtr, srcPtr, bytes)) {
+ 		u8 *dst = Memory::GetPointerWriteRangeOrException(destPtr, bytes);
+ 		const u8 *src = Memory::GetPointerRangeOrException(srcPtr, bytes);
+@@ -295,7 +295,7 @@ static int Replace_memcpy_swizzled(MIPSState *mips) {
+ 	u32 h = PARAM(4);
+ 	if ((skipGPUReplacements & (int)GPUReplacementSkip::MEMCPY) == 0) {
+ 		if (Memory::IsVRAMAddress(srcPtr)) {
+-			gpu->PerformReadbackToMemory(srcPtr, pitch * h);
++			GPU_Synced()->PerformReadbackToMemory(srcPtr, pitch * h);
+ 		}
+ 	}
+ 	// The loops go in whole 16x8 blocks, so they can touch more than pitch * h.
+@@ -340,10 +340,10 @@ static int Replace_memmove(MIPSState *mips) {
+ 
+ 	if ((skipGPUReplacements & (int)GPUReplacementSkip::MEMMOVE) == 0 && bytes != 0) {
+ 		if (Memory::IsVRAMAddress(destPtr) || Memory::IsVRAMAddress(srcPtr)) {
+-			skip = gpu->PerformMemoryCopy(destPtr, srcPtr, bytes);
++			skip = GPU_Synced()->PerformMemoryCopy(destPtr, srcPtr, bytes);
+ 		}
+ 	}
+-	gpu->NotifyVideoCopy(destPtr, srcPtr, bytes);
++	GPU_Synced()->NotifyVideoCopy(destPtr, srcPtr, bytes);
+ 	if (!skip && bytes != 0 && !MMIO::Copy(mips, destPtr, srcPtr, bytes)) {
+ 		u8 *dst = Memory::GetPointerWriteRangeOrException(destPtr, bytes);
+ 		const u8 *src = Memory::GetPointerRangeOrException(srcPtr, bytes);
+@@ -366,7 +366,7 @@ static int Replace_memset(MIPSState *mips) {
+ 	u32 bytes = PARAM(2);
+ 	bool skip = false;
+ 	if (Memory::IsVRAMAddress(destPtr) && (skipGPUReplacements & (int)GPUReplacementSkip::MEMSET) == 0) {
+-		skip = gpu->PerformMemorySet(destPtr, value, bytes);
++		skip = GPU_Synced()->PerformMemorySet(destPtr, value, bytes);
+ 	}
+ 	if (!skip && bytes != 0) {
+ 		u8 *dst = Memory::GetPointerWriteRangeOrException(destPtr, bytes);
+@@ -395,7 +395,7 @@ static int Replace_memset_jak(MIPSState *mips) {
+ 	bool sliced = false;
+ 	static constexpr uint32_t SLICE_SIZE = 32768;
+ 	if (Memory::IsVRAMAddress(destPtr) && (skipGPUReplacements & (int)GPUReplacementSkip::MEMSET) == 0) {
+-		skip = gpu->PerformMemorySet(destPtr, value, bytes);
++		skip = GPU_Synced()->PerformMemorySet(destPtr, value, bytes);
+ 	}
+ 	if (!skip && bytes > SLICE_SIZE && !PSP_CoreParameter().compat.flags().DisableMemcpySlicing) {
+ 		// This is a very slow func.  To avoid thread blocking, do a slice at a time.
+@@ -756,7 +756,7 @@ static int Hook_godseaterburst_blit_texture(MIPSState *mips) {
+ 
+ 	const u32 fb_address = Memory::ReadUnchecked_U32(fb_info);
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00044000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00044000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00044000, "godseaterburst_blit_texture");
+ 	}
+ 	return 0;
+@@ -784,11 +784,11 @@ static int Hook_godseaterburst_depthmask_5551(MIPSState *mips) {
+ 		// This is added to read from the linearized mirror.
+ 		uint32_t depthMirror = depthBuffer + 0x00200000;
+ 		// Depth download required, or it won't work and will be transparent.
+-		gpu->PerformMemoryCopy(depthMirror, depthMirror, size, GPUCopyFlag::FORCE_DST_MATCH_MEM | GPUCopyFlag::DEPTH_REQUESTED);
++		GPU_Synced()->PerformMemoryCopy(depthMirror, depthMirror, size, GPUCopyFlag::FORCE_DST_MATCH_MEM | GPUCopyFlag::DEPTH_REQUESTED);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, depthMirror, size, "godseaterburst_depthmask_5551");
+ 	}
+ 
+-	gpu->PerformReadbackToMemory(colorBuffer, size);
++	GPU_Synced()->PerformReadbackToMemory(colorBuffer, size);
+ 	NotifyMemInfo(MemBlockFlags::WRITE, colorBuffer, size, "godseaterburst_depthmask_5551");
+ 
+ 	return 0;
+@@ -804,7 +804,7 @@ static int Hook_hexyzforce_monoclome_thread(MIPSState *mips) {
+ 	}
+ 	const u32 fb_address = Memory::ReadUnchecked_U32(fb_info);
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "hexyzforce_monoclome_thread");
+ 	}
+ 	return 0;
+@@ -813,7 +813,7 @@ static int Hook_hexyzforce_monoclome_thread(MIPSState *mips) {
+ static int Hook_starocean_write_stencil(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_T7];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformWriteStencilFromMemory(fb_address, 0x00088000, WriteStencil::IGNORE_ALPHA);
++		GPU_Synced()->PerformWriteStencilFromMemory(fb_address, 0x00088000, WriteStencil::IGNORE_ALPHA);
+ 	}
+ 	return 0;
+ }
+@@ -821,7 +821,7 @@ static int Hook_starocean_write_stencil(MIPSState *mips) {
+ static int Hook_topx_create_saveicon(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_V0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformMemoryCopy(fb_address, fb_address, 0x00044000, GPUCopyFlag::FORCE_DST_MATCH_MEM | GPUCopyFlag::DISALLOW_CREATE_VFB);
++		GPU_Synced()->PerformMemoryCopy(fb_address, fb_address, 0x00044000, GPUCopyFlag::FORCE_DST_MATCH_MEM | GPUCopyFlag::DISALLOW_CREATE_VFB);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00044000, "topx_create_saveicon");
+ 	}
+ 	return 0;
+@@ -830,7 +830,7 @@ static int Hook_topx_create_saveicon(MIPSState *mips) {
+ static int Hook_ff1_battle_effect(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A1];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "ff1_battle_effect");
+ 	}
+ 	return 0;
+@@ -840,7 +840,7 @@ static int Hook_dissidia_recordframe_avi(MIPSState *mips) {
+ 	// This is called once per frame, and records that frame's data to avi.
+ 	const u32 fb_address = mips->r[MIPS_REG_A1];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00044000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00044000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00044000, "dissidia_recordframe_avi");
+ 	}
+ 	return 0;
+@@ -864,7 +864,7 @@ static int Hook_brandish_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = 0x4000000 + (0x44000 * fb_index);
+ 	const u32 dest_address = mips->r[MIPS_REG_A1];
+ 	if (Memory::IsRAMAddress(dest_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00044000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00044000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00044000, "brandish_download_frame");
+ 	}
+ 	return 0;
+@@ -875,7 +875,7 @@ static int Hook_growlanser_create_saveicon(MIPSState *mips) {
+ 	const u32 fmt = Memory::ReadUnchecked_U32(mips->r[MIPS_REG_SP]);
+ 	const u32 sz = fmt == GE_FORMAT_8888 ? 0x00088000 : 0x00044000;
+ 	if (Memory::IsVRAMAddress(fb_address) && fmt <= 3) {
+-		gpu->PerformMemoryCopy(fb_address, fb_address, sz, GPUCopyFlag::FORCE_DST_MATCH_MEM | GPUCopyFlag::DISALLOW_CREATE_VFB);
++		GPU_Synced()->PerformMemoryCopy(fb_address, fb_address, sz, GPUCopyFlag::FORCE_DST_MATCH_MEM | GPUCopyFlag::DISALLOW_CREATE_VFB);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, sz, "growlanser_create_saveicon");
+ 	}
+ 	return 0;
+@@ -886,7 +886,7 @@ static int Hook_sd_gundam_g_generation_download_frame(MIPSState *mips) {
+ 	const u32 fmt = Memory::ReadUnchecked_U32(mips->r[MIPS_REG_SP] + 4);
+ 	const u32 sz = fmt == GE_FORMAT_8888 ? 0x00088000 : 0x00044000;
+ 	if (Memory::IsVRAMAddress(fb_address) && fmt <= 3) {
+-		gpu->PerformReadbackToMemory(fb_address, sz);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, sz);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, sz, "sd_gundam_g_generation_download_frame");
+ 	}
+ 	return 0;
+@@ -895,7 +895,7 @@ static int Hook_sd_gundam_g_generation_download_frame(MIPSState *mips) {
+ static int Hook_narisokonai_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_V0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00044000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00044000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00044000, "narisokonai_download_frame");
+ 	}
+ 	return 0;
+@@ -904,7 +904,7 @@ static int Hook_narisokonai_download_frame(MIPSState *mips) {
+ static int Hook_kirameki_school_life_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A2];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "kirameki_school_life_download_frame");
+ 	}
+ 	return 0;
+@@ -913,7 +913,7 @@ static int Hook_kirameki_school_life_download_frame(MIPSState *mips) {
+ static int Hook_orenoimouto_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A4];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "orenoimouto_download_frame");
+ 	}
+ 	return 0;
+@@ -922,7 +922,7 @@ static int Hook_orenoimouto_download_frame(MIPSState *mips) {
+ static int Hook_sakurasou_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_V0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "sakurasou_download_frame");
+ 	}
+ 	return 0;
+@@ -931,7 +931,7 @@ static int Hook_sakurasou_download_frame(MIPSState *mips) {
+ static int Hook_suikoden1_and_2_download_frame_1(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_S4];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "suikoden1_and_2_download_frame_1");
+ 	}
+ 	return 0;
+@@ -940,7 +940,7 @@ static int Hook_suikoden1_and_2_download_frame_1(MIPSState *mips) {
+ static int Hook_suikoden1_and_2_download_frame_2(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_S2];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "suikoden1_and_2_download_frame_2");
+ 	}
+ 	return 0;
+@@ -951,7 +951,7 @@ static int Hook_rezel_cross_download_frame(MIPSState *mips) {
+ 	const u32 fmt = Memory::ReadUnchecked_U32(mips->r[MIPS_REG_SP] + 0x14);
+ 	const u32 sz = fmt == GE_FORMAT_8888 ? 0x00088000 : 0x00044000;
+ 	if (Memory::IsVRAMAddress(fb_address) && fmt <= 3) {
+-		gpu->PerformReadbackToMemory(fb_address, sz);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, sz);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, sz, "rezel_cross_download_frame");
+ 	}
+ 	return 0;
+@@ -960,7 +960,7 @@ static int Hook_rezel_cross_download_frame(MIPSState *mips) {
+ static int Hook_kagaku_no_ensemble_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_V0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "kagaku_no_ensemble_download_frame");
+ 	}
+ 	return 0;
+@@ -969,7 +969,7 @@ static int Hook_kagaku_no_ensemble_download_frame(MIPSState *mips) {
+ static int Hook_soranokiseki_fc_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A2];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00044000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00044000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00044000, "soranokiseki_fc_download_frame");
+ 	}
+ 	return 0;
+@@ -994,7 +994,7 @@ static int Hook_soranokiseki_sc_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = 0x4000000 + (0x44000 * fb_index);
+ 	const u32 dest_address = mips->r[MIPS_REG_A1];
+ 	if (Memory::IsRAMAddress(dest_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00044000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00044000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00044000, "soranokiseki_sc_download_frame");
+ 	}
+ 	return 0;
+@@ -1003,7 +1003,7 @@ static int Hook_soranokiseki_sc_download_frame(MIPSState *mips) {
+ static int Hook_bokunonatsuyasumi4_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A3];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00044000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00044000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00044000, "bokunonatsuyasumi4_download_frame");
+ 	}
+ 	return 0;
+@@ -1015,7 +1015,7 @@ static int Hook_danganronpa2_1_download_frame(MIPSState *mips) {
+ 	const u32 fb_offset_fix = fb_offset & 0xFFFFFFFC;
+ 	const u32 fb_address = fb_base + fb_offset_fix;
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "danganronpa2_1_download_frame");
+ 	}
+ 	return 0;
+@@ -1027,7 +1027,7 @@ static int Hook_danganronpa2_2_download_frame(MIPSState *mips) {
+ 	const u32 fb_offset_fix = fb_offset & 0xFFFFFFFC;
+ 	const u32 fb_address = fb_base + fb_offset_fix;
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "danganronpa2_2_download_frame");
+ 	}
+ 	return 0;
+@@ -1039,7 +1039,7 @@ static int Hook_danganronpa1_1_download_frame(MIPSState *mips) {
+ 	const u32 fb_offset_fix = fb_offset & 0xFFFFFFFC;
+ 	const u32 fb_address = fb_base + fb_offset_fix;
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "danganronpa1_1_download_frame");
+ 	}
+ 	return 0;
+@@ -1053,7 +1053,7 @@ static int Hook_danganronpa1_2_download_frame(MIPSState *mips) {
+ 	const u32 fb_offset_fix = fb_offset & 0xFFFFFFFC;
+ 	const u32 fb_address = fb_base + fb_offset_fix;
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "danganronpa1_2_download_frame");
+ 	}
+ 	return 0;
+@@ -1062,7 +1062,7 @@ static int Hook_danganronpa1_2_download_frame(MIPSState *mips) {
+ static int Hook_kankabanchoutbr_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A1];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00044000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00044000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00044000, "kankabanchoutbr_download_frame");
+ 	}
+ 	return 0;
+@@ -1079,7 +1079,7 @@ static int Hook_kankabanchoutbr_bloom_threshold(MIPSState *mips) {
+ 	}
+ 	const u32 src = Memory::ReadUnchecked_U32(obj + 0x10) + 0x8000;
+ 	if (Memory::IsVRAMAddress(src)) {
+-		gpu->PerformReadbackToMemory(src, 0x8000);
++		GPU_Synced()->PerformReadbackToMemory(src, 0x8000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, src, 0x8000, "kankabanchoutbr_bloom_threshold");
+ 	}
+ 	return 0;
+@@ -1088,7 +1088,7 @@ static int Hook_kankabanchoutbr_bloom_threshold(MIPSState *mips) {
+ static int Hook_orenoimouto_download_frame_2(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A4];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "orenoimouto_download_frame_2");
+ 	}
+ 	return 0;
+@@ -1097,7 +1097,7 @@ static int Hook_orenoimouto_download_frame_2(MIPSState *mips) {
+ static int Hook_rewrite_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "rewrite_download_frame");
+ 	}
+ 	return 0;
+@@ -1106,7 +1106,7 @@ static int Hook_rewrite_download_frame(MIPSState *mips) {
+ static int Hook_kudwafter_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "kudwafter_download_frame");
+ 	}
+ 	return 0;
+@@ -1115,7 +1115,7 @@ static int Hook_kudwafter_download_frame(MIPSState *mips) {
+ static int Hook_kumonohatateni_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "kumonohatateni_download_frame");
+ 	}
+ 	return 0;
+@@ -1124,7 +1124,7 @@ static int Hook_kumonohatateni_download_frame(MIPSState *mips) {
+ static int Hook_otomenoheihou_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "otomenoheihou_download_frame");
+ 	}
+ 	return 0;
+@@ -1133,7 +1133,7 @@ static int Hook_otomenoheihou_download_frame(MIPSState *mips) {
+ static int Hook_grisaianokajitsu_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "grisaianokajitsu_download_frame");
+ 	}
+ 	return 0;
+@@ -1142,7 +1142,7 @@ static int Hook_grisaianokajitsu_download_frame(MIPSState *mips) {
+ static int Hook_kokoroconnect_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A3];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "kokoroconnect_download_frame");
+ 	}
+ 	return 0;
+@@ -1151,7 +1151,7 @@ static int Hook_kokoroconnect_download_frame(MIPSState *mips) {
+ static int Hook_toheart2_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A1];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00044000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00044000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00044000, "toheart2_download_frame");
+ 	}
+ 	return 0;
+@@ -1160,7 +1160,7 @@ static int Hook_toheart2_download_frame(MIPSState *mips) {
+ static int Hook_toheart2_download_frame_2(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "toheart2_download_frame_2");
+ 	}
+ 	return 0;
+@@ -1169,7 +1169,7 @@ static int Hook_toheart2_download_frame_2(MIPSState *mips) {
+ static int Hook_flowers_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "flowers_download_frame");
+ 	}
+ 	return 0;
+@@ -1181,7 +1181,7 @@ static int Hook_motorstorm_download_frame(MIPSState *mips) {
+ 	}
+ 	const u32 fb_address = Memory::ReadUnchecked_U32(mips->r[MIPS_REG_A1] + 0x18);
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "motorstorm_download_frame");
+ 	}
+ 	return 0;
+@@ -1190,7 +1190,7 @@ static int Hook_motorstorm_download_frame(MIPSState *mips) {
+ static int Hook_utawarerumono_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "utawarerumono_download_frame");
+ 	}
+ 	return 0;
+@@ -1199,7 +1199,7 @@ static int Hook_utawarerumono_download_frame(MIPSState *mips) {
+ static int Hook_photokano_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A1];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "photokano_download_frame");
+ 	}
+ 	return 0;
+@@ -1208,7 +1208,7 @@ static int Hook_photokano_download_frame(MIPSState *mips) {
+ static int Hook_photokano_download_frame_2(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A1];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "photokano_download_frame_2");
+ 	}
+ 	return 0;
+@@ -1217,7 +1217,7 @@ static int Hook_photokano_download_frame_2(MIPSState *mips) {
+ static int Hook_gakuenheaven_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "gakuenheaven_download_frame");
+ 	}
+ 	return 0;
+@@ -1226,7 +1226,7 @@ static int Hook_gakuenheaven_download_frame(MIPSState *mips) {
+ static int Hook_youkosohitsujimura_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_V0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "youkosohitsujimura_download_frame");
+ 	}
+ 	return 0;
+@@ -1240,7 +1240,7 @@ static int Hook_zettai_hero_update_minimap_tex(MIPSState *mips) {
+ 	if (Memory::IsValidRange(texAddr, texSize) && writeAddr >= texAddr && writeAddr < texAddr + texSize) {
+ 		const uint8_t currentValue = Memory::ReadUnchecked_U8(writeAddr);
+ 		if (currentValue != mips->r[MIPS_REG_A3]) {
+-			gpu->InvalidateCache(texAddr, texSize, GPU_INVALIDATE_FORCE);
++			GPU_Synced()->InvalidateCache(texAddr, texSize, GPU_INVALIDATE_FORCE);
+ 		}
+ 	}
+ 	return 0;
+@@ -1249,7 +1249,7 @@ static int Hook_zettai_hero_update_minimap_tex(MIPSState *mips) {
+ static int Hook_tonyhawkp8_upload_tutorial_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformWriteColorFromMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformWriteColorFromMemory(fb_address, 0x00088000);
+ 	}
+ 	return 0;
+ }
+@@ -1257,7 +1257,7 @@ static int Hook_tonyhawkp8_upload_tutorial_frame(MIPSState *mips) {
+ static int Hook_sdgundamggenerationportable_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A3];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "sdgundamggenerationportable_download_frame");
+ 	}
+ 	return 0;
+@@ -1267,7 +1267,7 @@ static int Hook_atvoffroadfurypro_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_S2];
+ 	const u32 fb_size = (mips->r[MIPS_REG_S4] >> 3) * mips->r[MIPS_REG_S3];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, fb_size);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, fb_size);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, fb_size, "atvoffroadfurypro_download_frame");
+ 	}
+ 	return 0;
+@@ -1277,7 +1277,7 @@ static int Hook_atvoffroadfuryblazintrails_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_S5];
+ 	const u32 fb_size = (mips->r[MIPS_REG_S3] >> 3) * mips->r[MIPS_REG_S2];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, fb_size);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, fb_size);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, fb_size, "atvoffroadfuryblazintrails_download_frame");
+ 	}
+ 	return 0;
+@@ -1286,7 +1286,7 @@ static int Hook_atvoffroadfuryblazintrails_download_frame(MIPSState *mips) {
+ static int Hook_littlebustersce_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "littlebustersce_download_frame");
+ 	}
+ 	return 0;
+@@ -1295,7 +1295,7 @@ static int Hook_littlebustersce_download_frame(MIPSState *mips) {
+ static int Hook_shinigamitoshoujo_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_S2];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "shinigamitoshoujo_download_frame");
+ 	}
+ 	return 0;
+@@ -1305,7 +1305,7 @@ static int Hook_atvoffroadfuryprodemo_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_S5];
+ 	const u32 fb_size = ((mips->r[MIPS_REG_A0] + mips->r[MIPS_REG_A1]) >> 3) * mips->r[MIPS_REG_S2];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, fb_size);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, fb_size);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, fb_size, "atvoffroadfuryprodemo_download_frame");
+ 	}
+ 	return 0;
+@@ -1314,7 +1314,7 @@ static int Hook_atvoffroadfuryprodemo_download_frame(MIPSState *mips) {
+ static int Hook_unendingbloodycall_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_T3];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "unendingbloodycall_download_frame");
+ 	}
+ 	return 0;
+@@ -1323,7 +1323,7 @@ static int Hook_unendingbloodycall_download_frame(MIPSState *mips) {
+ static int Hook_omertachinmokunookitethelegacy_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = Memory::ReadUnchecked_U32(mips->r[MIPS_REG_SP] + 4);
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00044000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00044000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00044000, "omertachinmokunookitethelegacy_download_frame");
+ 	}
+ 	return 0;
+@@ -1337,7 +1337,7 @@ static int Hook_persona_download_frame(MIPSState *mips) {
+ 	// We'd have to do some gnarly stuff to get this address, so let's just download both.
+ 	for (int i = 0; i < 2; i++) {
+ 		const u32 fb_address = i == 0 ? 0x04000000 : 0x04088000;
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "persona1_download_frame");
+ 	}
+ 	return 0;
+@@ -1353,7 +1353,7 @@ static int Hook_steinsgate_download_frame(MIPSState *mips) {
+ 	}
+ 	const u32 fb_address = 0x04000000 + Memory::ReadUnchecked_U32(fb_offset_addr);
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "steinsgate_download_frame");
+ 	}
+ 	return 0;
+@@ -1373,7 +1373,7 @@ static int Hook_infinity_download_frame(MIPSState *mips) {
+ 	// Not sure why it was done like this, but that's what the actual function does.
+ 	const u32 fb_address = (Memory::ReadUnchecked_U32(magic_value_addr) & 1) ? 0x04000000 : 0x04088000;
+ 
+-	gpu->PerformReadbackToMemory(fb_address, 0x00088000);
++	GPU_Synced()->PerformReadbackToMemory(fb_address, 0x00088000);
+ 	NotifyMemInfo(MemBlockFlags::WRITE, fb_address, 0x00088000, "infinity_download_frame");
+ 	return 0;
+ }
+@@ -1390,14 +1390,14 @@ static int Hook_koori_download_frame(MIPSState *mips) {
+ 	}
+ 	const u32 fb = (Memory::ReadUnchecked_U32(state + 0x24) + Memory::ReadUnchecked_U32(state + 0x50)) & 0x3FFFFFFF;
+ 	if (fb == 0x04000000 || fb == 0x04080000) {
+-		gpu->PerformReadbackToMemory(fb, 0x00044000);
++		GPU_Synced()->PerformReadbackToMemory(fb, 0x00044000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb, 0x00044000, "koori_download_frame");
+ 	}
+ 	return 0;
+ }
+ 
+ static int Hook_takuyo_download_frame(MIPSState *mips) {
+-	gpu->PerformReadbackToMemory(0x04088000, 0x00088000); // The offset is hardcoded.
++	GPU_Synced()->PerformReadbackToMemory(0x04088000, 0x00088000); // The offset is hardcoded.
+ 	NotifyMemInfo(MemBlockFlags::WRITE, 0x04088000, 0x00088000, "takuyo_download_frame");
+ 	return 0;
+ }
+@@ -1450,7 +1450,7 @@ static int Hook_kingdomhearts_download_frame(MIPSState *mips) {
+ 	const u32 fb_address = fb_base + fb_offset;
+ 	const u32 fb_size = (bytes_per_pixel == 2) ? 0x044000 : 0x088000; // Branch at 0x0881EFE8, s3 set at 0x0881EFB8
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformReadbackToMemory(fb_address, fb_size);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, fb_size);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, fb_size, "kingdomhearts_download_frame");
+ 	}
+ 	return 0;
+@@ -1475,9 +1475,9 @@ static void EverybodysCopyPortrait(MIPSState *mips, u32 y, u32 h, s32 luiOffset,
+ 	if (!Memory::IsVRAMAddress(colorAddr) || !Memory::IsValidRange(colorAddr, size) || !Memory::IsValidRange(depthAddr, size)) {
+ 		return;
+ 	}
+-	gpu->PerformReadbackToMemory(colorAddr, size);
++	GPU_Synced()->PerformReadbackToMemory(colorAddr, size);
+ 	NotifyMemInfo(MemBlockFlags::WRITE, colorAddr, size, "everybodys_copy_portrait");
+-	gpu->PerformMemoryCopy(depthAddr, depthAddr, size, GPUCopyFlag::FORCE_DST_MATCH_MEM | GPUCopyFlag::DEPTH_REQUESTED);
++	GPU_Synced()->PerformMemoryCopy(depthAddr, depthAddr, size, GPUCopyFlag::FORCE_DST_MATCH_MEM | GPUCopyFlag::DEPTH_REQUESTED);
+ 	NotifyMemInfo(MemBlockFlags::WRITE, depthAddr, size, "everybodys_copy_portrait");
+ }
+ 
+@@ -1511,7 +1511,7 @@ static int Hook_everybodysgolf_spinner_background(MIPSState *mips) {
+ 	const u32 addr = fb_address + y * 0x400;
+ 	const u32 size = (yEnd - y) * 0x400;
+ 	if (Memory::IsValidRange(addr, size)) {
+-		gpu->PerformReadbackToMemory(addr, size);
++		GPU_Synced()->PerformReadbackToMemory(addr, size);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, addr, size, "everybodysgolf_spinner_background");
+ 	}
+ 	return 0;
+@@ -1528,7 +1528,7 @@ static int Hook_codedarms_stencil_check(MIPSState *mips) {
+ 	}
+ 	const u32 row = addr & ~0x7FF;
+ 	if (Memory::IsValidRange(row, 0x800)) {
+-		gpu->PerformReadbackStencilToMemory(row, 0x800);
++		GPU_Synced()->PerformReadbackStencilToMemory(row, 0x800);
+ 	}
+ 	return 0;
+ }
+@@ -1856,7 +1856,7 @@ static int Hook_katamari_render_check(MIPSState *mips) {
+ 			const u32 heightBlockCount = Memory::ReadUnchecked_U8(fbInfoPtr + 0x08) + 1;
+ 
+ 			const u32 totalBytes = width * heightBlocks * heightBlockCount;
+-			gpu->PerformReadbackToMemory(fb_address, totalBytes);
++			GPU_Synced()->PerformReadbackToMemory(fb_address, totalBytes);
+ 			NotifyMemInfo(MemBlockFlags::WRITE, fb_address, totalBytes, "katamari_render_check");
+ 		}
+ 	}
+@@ -1866,7 +1866,7 @@ static int Hook_katamari_render_check(MIPSState *mips) {
+ static int Hook_katamari_screenshot_to_565(MIPSState *mips) {
+ 	u32 fb_address;
+ 	if (GetMIPSStaticAddress(mips, fb_address, 0x0040, 0x0044)) {
+-		gpu->PerformReadbackToMemory(0x04000000 | fb_address, 0x00088000);
++		GPU_Synced()->PerformReadbackToMemory(0x04000000 | fb_address, 0x00088000);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, 0x04000000 | fb_address, 0x00088000, "katamari_screenshot_to_565");
+ 	}
+ 	return 0;
+@@ -1875,7 +1875,7 @@ static int Hook_katamari_screenshot_to_565(MIPSState *mips) {
+ static int Hook_mytranwars_upload_frame(MIPSState *mips) {
+ 	u32 fb_address = mips->r[MIPS_REG_S0];
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformWriteColorFromMemory(fb_address, 0x00088000);
++		GPU_Synced()->PerformWriteColorFromMemory(fb_address, 0x00088000);
+ 	}
+ 	return 0;
+ }
+@@ -1890,7 +1890,7 @@ static int Hook_marvelalliance1_copy_a1_before(MIPSState *mips) {
+ 	marvelalliance1_copy_size = mips->r[MIPS_REG_V0] - mips->r[MIPS_REG_A1];
+ 
+ 	if (Memory::IsValidRange(marvelalliance1_copy_src, marvelalliance1_copy_size)) {
+-		gpu->PerformReadbackToMemory(marvelalliance1_copy_src, marvelalliance1_copy_size);
++		GPU_Synced()->PerformReadbackToMemory(marvelalliance1_copy_src, marvelalliance1_copy_size);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, marvelalliance1_copy_src, marvelalliance1_copy_size, "marvelalliance1_copy_a1_before");
+ 	}
+ 
+@@ -1903,7 +1903,7 @@ static int Hook_marvelalliance1_copy_a2_before(MIPSState *mips) {
+ 	marvelalliance1_copy_size = mips->r[MIPS_REG_A1] - mips->r[MIPS_REG_A2];
+ 
+ 	if (Memory::IsValidRange(marvelalliance1_copy_src, marvelalliance1_copy_size)) {
+-		gpu->PerformReadbackToMemory(marvelalliance1_copy_src, marvelalliance1_copy_size);
++		GPU_Synced()->PerformReadbackToMemory(marvelalliance1_copy_src, marvelalliance1_copy_size);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, marvelalliance1_copy_src, marvelalliance1_copy_size, "marvelalliance1_copy_a2_before");
+ 	}
+ 
+@@ -1912,7 +1912,7 @@ static int Hook_marvelalliance1_copy_a2_before(MIPSState *mips) {
+ 
+ static int Hook_marvelalliance1_copy_after(MIPSState *mips) {
+ 	if (Memory::IsValidRange(marvelalliance1_copy_dst, marvelalliance1_copy_size)) {
+-		gpu->PerformWriteColorFromMemory(marvelalliance1_copy_dst, marvelalliance1_copy_size);
++		GPU_Synced()->PerformWriteColorFromMemory(marvelalliance1_copy_dst, marvelalliance1_copy_size);
+ 		NotifyMemInfo(MemBlockFlags::READ, marvelalliance1_copy_dst, marvelalliance1_copy_size, "marvelalliance1_copy_after");
+ 	}
+ 
+@@ -1937,7 +1937,7 @@ static int Hook_starocean_clear_framebuf_after(MIPSState *mips) {
+ 			int h = (s16)Memory::ReadUnchecked_U16(h_address);
+ 			DEBUG_LOG(Log::HLE, "starocean_clear_framebuf() - %08x y=%d-%d", framebuf, y, h);
+ 			// TODO: This is always clearing to 0, actually, which could be faster than an upload.
+-			gpu->PerformWriteColorFromMemory(framebuf + 512 * y * 4, 512 * h * 4);
++			GPU_Synced()->PerformWriteColorFromMemory(framebuf + 512 * y * 4, 512 * h * 4);
+ 		}
+ 	}
+ 	return 0;
+@@ -1950,7 +1950,7 @@ static int Hook_motorstorm_pixel_read(MIPSState *mips) {
+ 	const u32 fb_address = Memory::ReadUnchecked_U32(mips->r[MIPS_REG_A0] + 0x18);
+ 	const u32 fb_height = Memory::ReadUnchecked_U16(mips->r[MIPS_REG_A0] + 0x26);
+ 	const u32 fb_stride = Memory::ReadUnchecked_U16(mips->r[MIPS_REG_A0] + 0x28);
+-	gpu->PerformReadbackToMemory(fb_address, fb_height * fb_stride);
++	GPU_Synced()->PerformReadbackToMemory(fb_address, fb_height * fb_stride);
+ 	NotifyMemInfo(MemBlockFlags::WRITE, fb_address, fb_height * fb_stride, "motorstorm_pixel_read");
+ 	return 0;
+ }
+@@ -1960,7 +1960,7 @@ static int Hook_worms_copy_normalize_alpha(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_S1];
+ 	const u32 fb_size = mips->r[MIPS_REG_A2];
+ 	if (Memory::IsVRAMAddress(fb_address) && Memory::IsValidRange(fb_address, fb_size)) {
+-		gpu->PerformReadbackToMemory(fb_address, fb_size);
++		GPU_Synced()->PerformReadbackToMemory(fb_address, fb_size);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, fb_size, "worms_copy_normalize_alpha");
+ 	}
+ 	return 0;
+@@ -1977,7 +1977,7 @@ static int Hook_openseason_data_decode(MIPSState *mips) {
+ 		firstWritePtr = startPtr;
+ 	}
+ 	if (Memory::IsVRAMAddress(endPtr) && curWritePtr == endPtr) {
+-		gpu->PerformWriteColorFromMemory(firstWritePtr, endPtr - firstWritePtr);
++		GPU_Synced()->PerformWriteColorFromMemory(firstWritePtr, endPtr - firstWritePtr);
+ 		firstWritePtr = 0;
+ 	}
+ 	return 0;
+@@ -1991,7 +1991,7 @@ static int Hook_soltrigger_render_ucschar(MIPSState *mips) {
+ 		u32 targetByteStride = Memory::ReadUnchecked_U32(targetInfoPtr + 16);
+ 
+ 		// We don't know the height specifically.
+-		gpu->InvalidateCache(targetPtr, targetByteStride * 512, GPU_INVALIDATE_HINT);
++		GPU_Synced()->InvalidateCache(targetPtr, targetByteStride * 512, GPU_INVALIDATE_HINT);
+ 	}
+ 	return 0;
+ }
+@@ -2194,7 +2194,7 @@ static int Hook_socomftb3_read_luminance(MIPSState *mips) {
+ 	const u32 fb_address = mips->r[MIPS_REG_A1];
+ 	const u32 size = 3 * 0x200 + 4 * 4;
+ 	if (Memory::IsVRAMAddress(fb_address)) {
+-		gpu->PerformDelayedReadbackToMemory(fb_address, size);
++		GPU_Synced()->PerformDelayedReadbackToMemory(fb_address, size);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, size, "socomftb3_read_luminance");
+ 	}
+ 	return 0;
+@@ -2213,7 +2213,7 @@ static int Hook_splitsecond_sun_visibility(MIPSState *mips) {
+ 	const u32 fb_address = Memory::ReadUnchecked_U32(desc + 0x10);
+ 	const u32 size = 7 * Memory::ReadUnchecked_U32(desc + 0x18) * 2 + 8 * 2;
+ 	if (Memory::IsVRAMAddress(fb_address) && Memory::IsValidRange(fb_address, size)) {
+-		gpu->PerformDelayedReadbackToMemory(fb_address, size);
++		GPU_Synced()->PerformDelayedReadbackToMemory(fb_address, size);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, fb_address, size, "splitsecond_sun_visibility");	}
+ 	return 0;
+ }
+diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
+index 03b224b896..459945d88e 100644
+--- a/Core/HLE/sceDisplay.cpp
++++ b/Core/HLE/sceDisplay.cpp
+@@ -478,11 +478,11 @@ void __DisplayDoState(PointerWrap &p) {
+ 		flippedSincePacedFrame = false;
+ 	}
+ 
+-	gpu->DoState(p);
++	GPU_Synced()->DoState(p);
+ 
+ 	if (p.mode == p.MODE_READ) {
+-		gpu->ReapplyGfxState();
+-		gpu->SetDisplayFramebuffer(framebuf.topaddr, framebuf.stride, framebuf.fmt);
++		GPU_Synced()->ReapplyGfxState();
++		GPU_Synced()->SetDisplayFramebuffer(framebuf.topaddr, framebuf.stride, framebuf.fmt);
+ 	}
+ }
+ 
+@@ -834,7 +834,7 @@ void hleEnterVblank(u64 userdata, int cyclesLate) {
+ 		DEBUG_LOG(Log::sceDisplay, "Setting latched framebuffer %08x (prev: %08x)", latchedFramebuf.topaddr, framebuf.topaddr);
+ 		framebuf = latchedFramebuf;
+ 		framebufIsLatched = false;
+-		gpu->SetDisplayFramebuffer(framebuf.topaddr, framebuf.stride, framebuf.fmt);
++		GPU_Synced()->SetDisplayFramebuffer(framebuf.topaddr, framebuf.stride, framebuf.fmt);
+ 		__DisplayFlip(cyclesLate);
+ 	} else if (!flippedThisFrame) {
+ 		// Gotta flip even if sceDisplaySetFramebuf was not called.
+@@ -895,9 +895,17 @@ void __DisplayFlip(int cyclesLate) {
+ 		// NOTICE_LOG(Log::System, "Throttle: %d %d", (int)fastForwardSkipFlip, (int)postEffectRequiresFlip);
+ 	}
+ 
+-	const bool fbDirty = gpu->FramebufferDirty();
++	if (gpu->WorkerBusy()) {
++		// The GE worker is still drawing, so there's no new frame yet: keep time like an idle vblank
++		// and look again on the next one, instead of waiting for the worker here.
++		DoFrameIdleTiming();
++		g_frameTiming.ComputePresentMode(gpu->GetDrawContext(), false);
++		return;
++	}
++
++	const bool fbDirty = GPU_Synced()->FramebufferDirty();
+ 
+-	Draw::DrawContext *draw = gpu->GetDrawContext();
++	Draw::DrawContext *draw = GPU_Synced()->GetDrawContext();
+ 
+ 	bool needFlip = fbDirty || noRecentFlip || postEffectRequiresFlip;
+ 	if (!needFlip) {
+@@ -958,7 +966,7 @@ void __DisplayFlip(int cyclesLate) {
+ 	frameTimeWindowFrames++;
+ 
+ 	// Setting CORE_NEXTFRAME (which Core_NextFrame does) causes a swap.
+-	const bool fbReallyDirty = gpu->FramebufferReallyDirty();
++	const bool fbReallyDirty = GPU_Synced()->FramebufferReallyDirty();
+ 
+ 	bool nextFrame = false;
+ 
+@@ -971,7 +979,7 @@ void __DisplayFlip(int cyclesLate) {
+ 			}
+ 		}
+ 		if (nextFrame) {
+-			gpu->SetCurFramebufferDirty(fbReallyDirty);
++			GPU_Synced()->SetCurFramebufferDirty(fbReallyDirty);
+ 			if (fbReallyDirty) {
+ 				DisplayFireActualFlip();
+ 			}
+@@ -995,7 +1003,7 @@ void __DisplayFlip(int cyclesLate) {
+ 		// 4 here means 1 drawn, 4 skipped - so 12 fps minimum.
+ 		maxFrameskip = frameSkipNum;
+ 	}
+-	if (numSkippedFrames >= maxFrameskip || gpu->GetRecorder()->IsActivePending()) {
++	if (numSkippedFrames >= maxFrameskip || GPU_Synced()->GetRecorder()->IsActivePending()) {
+ 		skipFrame = false;
+ 	}
+ 
+@@ -1010,8 +1018,8 @@ void __DisplayFlip(int cyclesLate) {
+ 		// NOTE!! It can happen that if we just toggled frameskip (especially auto), we are still in a state
+ 		// where we don't have a framebuffer bound, from the last frame. But framebuffermanager still might think
+ 		// that we're in non-buffered mode.
+-		if (gpu->GetFramebufferManagerCommon() && !gpu->GetFramebufferManagerCommon()->UseBufferedRendering() && !g_Config.bSkipBufferEffects) {
+-			gpu->GetFramebufferManagerCommon()->ForceUseBufferedRendering(!g_Config.bSkipBufferEffects);
++		if (GPU_Synced()->GetFramebufferManagerCommon() && !GPU_Synced()->GetFramebufferManagerCommon()->UseBufferedRendering() && !g_Config.bSkipBufferEffects) {
++			GPU_Synced()->GetFramebufferManagerCommon()->ForceUseBufferedRendering(!g_Config.bSkipBufferEffects);
+ 			gstate_c.skipDrawReason &= ~SKIPDRAW_NON_DISPLAYED_FB;
+ 		}
+ 	}
+@@ -1030,7 +1038,7 @@ void __DisplayFlip(int cyclesLate) {
+ }
+ 
+ void hleAfterFlip(u64 userdata, int cyclesLate) {
+-	gpu->PSPFrame();
++	GPU_Synced()->PSPFrame();
+ 
+ 	PPGeNotifyFrame();
+ 
+@@ -1183,7 +1191,7 @@ void __DisplaySetFramebuf(u32 topaddr, int linesize, int pixelFormat, int sync)
+ 		framebuf = fbstate;
+ 		// Also update latchedFramebuf for any sceDisplayGetFramebuf() after this.
+ 		latchedFramebuf = fbstate;
+-		gpu->SetDisplayFramebuffer(framebuf.topaddr, framebuf.stride, framebuf.fmt);
++		GPU_Synced()->SetDisplayFramebuffer(framebuf.topaddr, framebuf.stride, framebuf.fmt);
+ 		// IMMEDIATE means that the buffer is fine. We can just flip immediately.
+ 		// Doing it in non-buffered though creates problems (black screen) on occasion though
+ 		// so let's not.
+diff --git a/Core/HLE/sceDmac.cpp b/Core/HLE/sceDmac.cpp
+index 810c912c95..2a849c2f9f 100644
+--- a/Core/HLE/sceDmac.cpp
++++ b/Core/HLE/sceDmac.cpp
+@@ -49,9 +49,9 @@ static int __DmacMemcpy(MIPSState *mips, u32 dst, u32 src, u32 size) {
+ 	bool skip = false;
+ 	if (Memory::IsVRAMAddress(src) || Memory::IsVRAMAddress(dst)) {
+ 		// We let the GPU deal with invalid range.
+-		skip = gpu->PerformMemoryCopy(dst, src, size);
++		skip = GPU_Synced()->PerformMemoryCopy(dst, src, size);
+ 	}
+-	gpu->NotifyVideoCopy(dst, src, size);
++	GPU_Synced()->NotifyVideoCopy(dst, src, size);
+ 	if (!skip && size != 0) {
+ 		if (Memory::IsValidRange(dst, size) && Memory::IsValidRange(src, size)) {
+ 			// Into VRAM's depth mirrors as the CPU writes there (pspautotests video/mpeg/cscmirror).
+diff --git a/Core/HLE/sceGe.cpp b/Core/HLE/sceGe.cpp
+index 4799d893fd..a7f06b0170 100644
+--- a/Core/HLE/sceGe.cpp
++++ b/Core/HLE/sceGe.cpp
+@@ -64,12 +64,14 @@ static int geCycleEvent;
+ 
+ // Runs the display list queue from inside a syscall. With the GE debugger active, the syscall is split
+ // over the GE, so the core loop can stop in a list.
+-static void ProcessDLQueueFromSyscall() {
+-	if (gpu->ShouldSplitOverGe()) {
++static void ProcessDLQueueFromSyscall(bool allowWorker) {
++	GPUCommon *ge = GPU_Synced();
++	if (ge->ShouldSplitOverGe()) {
+ 		hleSplitSyscallOverGe();
+ 		return;
+ 	}
+-	if (gpu->ProcessDLQueue() == DLResult::DebugBreak) {
++	const DLResult result = allowWorker ? ge->WorkerKick() : ge->ProcessDLQueue();
++	if (result == DLResult::DebugBreak) {
+ 		// A GE break was asked for (from the debugger's own thread) after the check above. Split now:
+ 		// Core_SwitchToGe() sees the list stopped and enters stepping.
+ 		hleSplitSyscallOverGe();
+@@ -88,7 +90,7 @@ class GeIntrHandler : public IntrHandler {
+ 		}
+ 
+ 		GeInterruptData intrdata = ge_pending_cb.front();
+-		DisplayList* dl = gpu->getList(intrdata.listid);
++		DisplayList* dl = GPU_Synced()->getList(intrdata.listid);
+ 
+ 		if (dl == NULL) {
+ 			WARN_LOG(Log::sceGe, "Unable to run GE interrupt: list doesn't exist: %d", intrdata.listid);
+@@ -100,7 +102,7 @@ class GeIntrHandler : public IntrHandler {
+ 			return false;
+ 		}
+ 
+-		gpu->InterruptStart(intrdata.listid);
++		GPU_Synced()->InterruptStart(intrdata.listid);
+ 
+ 		const u32 cmd = intrdata.cmd;
+ 		int subintr = -1;
+@@ -145,7 +147,7 @@ class GeIntrHandler : public IntrHandler {
+ 			// The callback may read the depth buffer on the CPU (light flares in Syphon Filter, Wipeout Pure
+ 			// and Resistance: Retribution), and on hardware the drawing is done by now.
+ 			if (!PSP_CoreParameter().compat.flags().DepthRasterNoCallbackWait) {
+-				gpu->WaitForSubmittedDepth();
++				GPU_Synced()->WaitForSubmittedDepth();
+ 			}
+ 			DEBUG_LOG(Log::CPU, "Entering GE interrupt handler %08x", handler->handlerAddress);
+ 			currentMIPS->pc = handler->handlerAddress;
+@@ -166,7 +168,7 @@ class GeIntrHandler : public IntrHandler {
+ 		}
+ 
+ 		ge_pending_cb.pop_front();
+-		gpu->InterruptEnd(intrdata.listid);
++		GPU_Synced()->InterruptEnd(intrdata.listid);
+ 		// Seen in GoW.
+ 		if (subintr >= 0) {
+ 			DEBUG_LOG(Log::sceGe, "Ignoring interrupt for display list %d, already been released.", intrdata.listid);
+@@ -174,7 +176,7 @@ class GeIntrHandler : public IntrHandler {
+ 
+ 		// The GE debugger is stopped in a list. The queue carries on from there when stepping resumes,
+ 		// and running it here would continue that list from the wrong place.
+-		if (gpu->IsStoppedAtDebugBreak()) {
++		if (GPU_Synced()->IsStoppedAtDebugBreak()) {
+ 			return false;
+ 		}
+ 		// There's no syscall to split over the GE here, so if the GE debugger stops the list, the core
+@@ -193,12 +195,12 @@ class GeIntrHandler : public IntrHandler {
+ 		}
+ 		GeInterruptData intrdata = ge_pending_cb.front();
+ 		ge_pending_cb.pop_front();
+-		if (!gpu->IsValidListId(intrdata.listid)) {
++		if (!GPU_Synced()->IsValidListId(intrdata.listid)) {
+ 			ERROR_LOG(Log::sceGe, "GE interrupt finished for invalid list %d", intrdata.listid);
+ 			return;
+ 		}
+ 
+-		DisplayList* dl = gpu->getList(intrdata.listid);
++		DisplayList* dl = GPU_Synced()->getList(intrdata.listid);
+ 		if (!dl->interruptsEnabled) {
+ 			ERROR_LOG(Log::sceGe, "Unable to finish GE interrupt: list has interrupts disabled, should not happen");
+ 			return;
+@@ -225,7 +227,7 @@ class GeIntrHandler : public IntrHandler {
+ 			break;
+ 		}
+ 
+-		gpu->InterruptEnd(intrdata.listid);
++		GPU_Synced()->InterruptEnd(intrdata.listid);
+ 
+ 		// TODO: This is called from __KernelReturnFromInterrupt which does a bunch of stuff afterwards.
+ 		// Using hleSplitSyscallOverGe here breaks the gpu/signals/suspend.prx test, for that reason.
+@@ -233,7 +235,7 @@ class GeIntrHandler : public IntrHandler {
+ 		// we are already being extremely inaccurate by blasting the full display list here instead of running
+ 		// it in the background in parallel with the CPU.
+ 		// So, when debugging is active, we'll just use hleSplitSyscallOverGe.
+-		ProcessDLQueueFromSyscall();
++		ProcessDLQueueFromSyscall(false);
+ 	}
+ };
+ 
+@@ -241,7 +243,7 @@ static void __GeExecuteSync(u64 userdata, int cyclesLate) {
+ 	int listid = userdata >> 32;
+ 	GPUSyncType type = (GPUSyncType) (userdata & 0xFFFFFFFF);
+ 	bool wokeThreads = __GeTriggerWait(type, listid);
+-	gpu->SyncEnd(type, listid, wokeThreads);
++	GPU_Synced()->SyncEnd(type, listid, wokeThreads);
+ }
+ 
+ static void __GeExecuteInterrupt(u64 userdata, int cyclesLate) {
+@@ -295,7 +297,7 @@ void __GeDoState(PointerWrap &p) {
+ 	}
+ 	if (p.mode == p.MODE_READ) {
+ 		for (const auto &intrdata : ge_pending_cb) {
+-			if (!gpu->IsValidListId(intrdata.listid)) {
++			if (!GPU_Synced()->IsValidListId(intrdata.listid)) {
+ 				ERROR_LOG(Log::sceGe, "Savestate failure: invalid pending GE interrupt list id %d", intrdata.listid);
+ 				p.SetError(p.ERROR_FAILURE);
+ 				ge_pending_cb.clear();
+@@ -340,7 +342,7 @@ void __GeCancelRaisedInterrupts(bool interruptRunning) {
+ 	if (interruptRunning && it != ge_pending_cb.end())
+ 		++it;
+ 	for (; count > 0 && it != ge_pending_cb.end(); --count) {
+-		DisplayList *dl = gpu->getList(it->listid);
++		DisplayList *dl = GPU_Synced()->getList(it->listid);
+ 		if (dl)
+ 			dl->pendingInterrupt = false;
+ 		it = ge_pending_cb.erase(it);
+@@ -360,6 +362,16 @@ bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks) {
+ 	return true;
+ }
+ 
++bool __GeAnyThreadWaiting() {
++	if (!drawWaitingThreads.empty())
++		return true;
++	for (const auto &it : listWaitingThreads) {
++		if (!it.second.empty())
++			return true;
++	}
++	return false;
++}
++
+ void __GeWaitCurrentThread(GPUSyncType type, SceUID waitId, const char *reason) {
+ 	WaitType waitType;
+ 	if (type == GPU_SYNC_DRAW) {
+@@ -379,6 +391,7 @@ void __GeWaitCurrentThread(GPUSyncType type, SceUID waitId, const char *reason)
+ static bool __GeTriggerWait(WaitType waitType, SceUID waitId, WaitingThreadList &waitingThreads) {
+ 	// TODO: Do they ever get a result other than 0?
+ 	bool wokeThreads = false;
++	GPU_Synced();  // gstate_c and the stats below belong to whoever runs the GE.
+ 	for (int threadID : waitingThreads)
+ 		wokeThreads |= HLEKernel::ResumeFromWait(threadID, waitType, waitId, 0);
+ 	waitingThreads.clear();
+@@ -431,11 +444,11 @@ u32 sceGeListEnQueue(MIPSState *mips, u32 listAddress, u32 stallAddress, int cal
+ 	auto optParam = PSPPointer<PspGeListArgs>::Create(optParamAddr);
+ 
+ 	bool runList;
+-	u32 listID = gpu->EnqueueList(listAddress, stallAddress, __GeSubIntrBase(callbackId), optParam, false, &runList);
++	u32 listID = GPU_Serviced()->EnqueueList(listAddress, stallAddress, __GeSubIntrBase(callbackId), optParam, false, &runList);
+ 	if ((int)listID >= 0)
+ 		listID = LIST_ID_MAGIC ^ listID;
+ 	if (runList) {
+-		ProcessDLQueueFromSyscall();
++		ProcessDLQueueFromSyscall(true);
+ 	}
+ 	hleEatCycles(490);
+ 	hleCoreTimingForceCheck();
+@@ -452,11 +465,11 @@ u32 sceGeListEnQueueHead(MIPSState *mips, u32 listAddress, u32 stallAddress, int
+ 	auto optParam = PSPPointer<PspGeListArgs>::Create(optParamAddr);
+ 
+ 	bool runList;
+-	u32 listID = gpu->EnqueueList(listAddress, stallAddress, __GeSubIntrBase(callbackId), optParam, true, &runList);
++	u32 listID = GPU_Serviced()->EnqueueList(listAddress, stallAddress, __GeSubIntrBase(callbackId), optParam, true, &runList);
+ 	if ((int)listID >= 0)
+ 		listID = LIST_ID_MAGIC ^ listID;
+ 	if (runList) {
+-		ProcessDLQueueFromSyscall();
++		ProcessDLQueueFromSyscall(true);
+ 	}
+ 	hleEatCycles(480);
+ 	hleCoreTimingForceCheck();
+@@ -465,7 +478,7 @@ u32 sceGeListEnQueueHead(MIPSState *mips, u32 listAddress, u32 stallAddress, int
+ 
+ static int sceGeListDeQueue(u32 listID) {
+ 	WARN_LOG(Log::sceGe, "sceGeListDeQueue(%08x)", listID);
+-	int result = gpu->DequeueList(LIST_ID_MAGIC ^ listID);
++	int result = GPU_Serviced()->DequeueList(LIST_ID_MAGIC ^ listID);
+ 	hleReSchedule("dlist dequeued");
+ 	return hleNoLog(result);
+ }
+@@ -478,34 +491,36 @@ static int sceGeListUpdateStallAddr(u32 displayListID, u32 stallAddress) {
+ 
+ 	DEBUG_LOG(Log::sceGe, "sceGeListUpdateStallAddr(dlid=%i, stalladdr=%08x)", displayListID, stallAddress);
+ 	bool runList;
+-	int retval = gpu->UpdateStall(LIST_ID_MAGIC ^ displayListID, stallAddress, &runList);
++	int retval = GPU_Serviced()->UpdateStall(LIST_ID_MAGIC ^ displayListID, stallAddress, &runList);
+ 	if (runList) {
+-		ProcessDLQueueFromSyscall();
++		ProcessDLQueueFromSyscall(true);
+ 	}
+ 	return hleNoLog(retval);
+ }
+ 
+ // 0 : wait for completion. 1:check and return
+ int sceGeListSync(u32 displayListID, u32 mode) {
++	GPU_Serviced();
+ 	hleEatCycles(220);  // Fudged without measuring, copying sceGeContinue.
+ 	gstate_c.textureSyncTimeDomain++;
+-	return hleLogDebug(Log::sceGe, gpu->ListSync(LIST_ID_MAGIC ^ displayListID, mode));
++	return hleLogDebug(Log::sceGe, GPU_Synced()->ListSync(LIST_ID_MAGIC ^ displayListID, mode));
+ }
+ 
+ static u32 sceGeDrawSync(u32 mode) {
++	GPU_Serviced();
+ 	//wait/check entire drawing state
+ 	if (PSP_CoreParameter().compat.flags().DrawSyncEatCycles)
+ 		hleEatCycles(500000); //HACK(?) : Potential fix for Crash Tag Team Racing and a few Gundam games
+ 	else if (!PSP_CoreParameter().compat.flags().DrawSyncInstant)
+ 		hleEatCycles(1240);
+ 	gstate_c.textureSyncTimeDomain++;
+-	u32 result = gpu->DrawSync(mode);
++	u32 result = GPU_Synced()->DrawSync(mode);
+ 	if (mode == 0 && PSP_CoreParameter().compat.flags().ColorPickingDrawSyncReadback) {
+ 		// The game waits for its picking pass here and then reads it from VRAM. It renders to one
+ 		// of two buffers, so read back the one the last list drew to.
+ 		const u32 fb = 0x04000000 | gstate.getFrameBufRawAddress();
+ 		if (fb == 0x04000000 || fb == 0x04080000) {
+-			gpu->PerformReadbackToMemory(fb, 0x00044000);
++			GPU_Synced()->PerformReadbackToMemory(fb, 0x00044000);
+ 		}
+ 	}
+ 	return hleLogDebug(Log::sceGe, result);
+@@ -513,9 +528,9 @@ static u32 sceGeDrawSync(u32 mode) {
+ 
+ static int sceGeContinue() {
+ 	bool runList;
+-	int ret = gpu->Continue(&runList);
++	int ret = GPU_Serviced()->Continue(&runList);
+ 	if (runList) {
+-		ProcessDLQueueFromSyscall();
++		ProcessDLQueueFromSyscall(true);
+ 	}
+ 	hleEatCycles(220);
+ 	hleReSchedule("ge continue");
+@@ -536,7 +551,7 @@ static int sceGeBreak(u32 mode, u32 unknownPtr) {
+ 
+ 	//mode => 0 : current dlist 1: all drawing
+ 	DEBUG_LOG(Log::sceGe, "sceGeBreak(mode=%d, unknown=%08x)", mode, unknownPtr);
+-	int result = gpu->Break(mode);
++	int result = GPU_Serviced()->Break(mode);
+ 	if (result >= 0 && mode == 0) {
+ 		return hleNoLog(LIST_ID_MAGIC ^ result);
+ 	}
+@@ -601,7 +616,7 @@ static int sceGeUnsetCallback(u32 cbID) {
+ // Points to 512 32-bit words, where we can probably layout the context however we want
+ // unless some insane game pokes it and relies on it...
+ u32 sceGeSaveContext(u32 ctxAddr) {
+-	if (gpu->BusyDrawing()) {
++	if (GPU_Serviced()->BusyDrawing()) {
+ 		// Real error code.
+ 		return hleLogWarning(Log::sceGe, -1, "lists in process, aborting");
+ 	}
+@@ -618,7 +633,7 @@ u32 sceGeSaveContext(u32 ctxAddr) {
+ }
+ 
+ u32 sceGeRestoreContext(u32 ctxAddr) {
+-	if (gpu->BusyDrawing()) {
++	if (GPU_Serviced()->BusyDrawing()) {
+ 		return hleLogWarning(Log::sceGe, SCE_KERNEL_ERROR_BUSY, "lists in process, aborting");
+ 	}
+ 
+@@ -626,7 +641,7 @@ u32 sceGeRestoreContext(u32 ctxAddr) {
+ 		gstate.Restore((u32_le *)Memory::GetPointerOrException(ctxAddr));
+ 	}
+ 
+-	gpu->ReapplyGfxState();
++	GPU_Synced()->ReapplyGfxState();
+ 	return hleLogDebug(Log::sceGe, 0);
+ }
+ 
+@@ -639,13 +654,14 @@ static int sceGeGetMtx(int type, u32 matrixPtr) {
+ 	u32_le *dest = (u32_le *)Memory::GetPointerWriteUnchecked(matrixPtr);
+ 	// Note: this reads the CPU-visible matrix values, which may differ from the actual used values.
+ 	// They only differ when more DATA commands are sent than are valid for a matrix.
+-	if (!gpu || !gpu->GetMatrix24(GEMatrixType(type), dest, 0))
++	if (!gpu || !GPU_Serviced()->GetMatrix24(GEMatrixType(type), dest, 0))
+ 		return hleLogError(Log::sceGe, SCE_KERNEL_ERROR_INVALID_INDEX, "invalid matrix");
+ 
+ 	return hleLogDebug(Log::sceGe, 0);
+ }
+ 
+ static u32 sceGeGetCmd(int cmd) {
++	GPU_Serviced();
+ 	if (cmd >= 0 && cmd < (int)ARRAY_SIZE(gstate.cmdmem)) {
+ 		// Does not mask away the high bits.  But matrix regs don't read back.
+ 		u32 val = gstate.cmdmem[cmd];
+@@ -678,7 +694,7 @@ static u32 sceGeGetCmd(int cmd) {
+ }
+ 
+ static int sceGeGetStack(int index, u32 stackPtr) {
+-	return hleLogWarning(Log::sceGe, gpu->GetStack(index, stackPtr));
++	return hleLogWarning(Log::sceGe, GPU_Serviced()->GetStack(index, stackPtr));
+ }
+ 
+ static u32 sceGeEdramSetAddrTranslation(u32 new_size) {
+@@ -691,7 +707,7 @@ static u32 sceGeEdramSetAddrTranslation(u32 new_size) {
+ 		return hleLogError(Log::sceGe, -1, "GPUInterface not available");
+ 	}
+ 
+-	return hleLogDebug(Log::sceGe, gpu->SetAddrTranslation(new_size));
++	return hleLogDebug(Log::sceGe, GPU_Serviced()->SetAddrTranslation(new_size));
+ }
+ 
+ const HLEFunction sceGe_user[] = {
+diff --git a/Core/HLE/sceGe.h b/Core/HLE/sceGe.h
+index 324803a93f..2a94d1587e 100644
+--- a/Core/HLE/sceGe.h
++++ b/Core/HLE/sceGe.h
+@@ -54,6 +54,8 @@ void __GeInit();
+ void __GeDoState(PointerWrap &p);
+ void __GeShutdown();
+ bool __GeTriggerSync(GPUSyncType waitType, int id, u64 atTicks);
++// A thread is in sceGeListSync/sceGeDrawSync, waiting for the GE.
++bool __GeAnyThreadWaiting();
+ bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks);
+ // Forgets the GE interrupts that have been raised but not taken, as resetting the GE does.
+ void __GeCancelRaisedInterrupts(bool interruptRunning);
+diff --git a/Core/HLE/sceJpeg.cpp b/Core/HLE/sceJpeg.cpp
+index 5065d843bf..e8f929b60a 100644
+--- a/Core/HLE/sceJpeg.cpp
++++ b/Core/HLE/sceJpeg.cpp
+@@ -306,7 +306,7 @@ static int sceJpegMJpegCsc(u32 imageAddr, u32 yCbCrAddr, int widthHeight, int bu
+ 	int width = (widthHeight >> 16) & 0xFFF;
+ 	int height = widthHeight & 0xFFF;
+ 	if (result >= 0)
+-		gpu->PerformWriteFormattedFromMemory(imageAddr, width * height * 4, width, GE_FORMAT_8888);
++		GPU_Synced()->PerformWriteFormattedFromMemory(imageAddr, width * height * 4, width, GE_FORMAT_8888);
+ 
+ 	if (usec != 0)
+ 		return hleDelayResult(result, "jpeg csc", usec);
+diff --git a/Core/HLE/sceKernel.cpp b/Core/HLE/sceKernel.cpp
+index 42d852d1f3..fc06997c8d 100644
+--- a/Core/HLE/sceKernel.cpp
++++ b/Core/HLE/sceKernel.cpp
+@@ -450,7 +450,7 @@ int sceKernelDcacheInvalidateRange(u32 addr, int size)
+ 		}
+ 
+ 		if (addr != 0) {
+-			gpu->InvalidateCache(addr, size, GPU_INVALIDATE_HINT);
++			GPU_Synced()->InvalidateCache(addr, size, GPU_INVALIDATE_HINT);
+ 		}
+ 	}
+ 	hleEatCycles(190);
+@@ -472,7 +472,9 @@ int sceKernelDcacheWritebackAll()
+ #endif
+ 	// Some games seem to use this a lot, it doesn't make sense
+ 	// to zap the whole texture cache.
+-	gpu->InvalidateCache(0, -1, GPU_INVALIDATE_ALL);
++	// With the GE worker on, waiting for it here would serialize every frame for a no-op.
++	if (!gpu || !gpu->WorkerActive() || !gpu->InvalidateAllIsNoop())
++		GPU_Synced()->InvalidateCache(0, -1, GPU_INVALIDATE_ALL);
+ 	hleEatCycles(3524);
+ 	hleReSchedule("dcache writeback all");
+ 	return hleNoLog(0);
+@@ -487,7 +489,7 @@ int sceKernelDcacheWritebackRange(u32 addr, int size)
+ 		return hleLogError(Log::sceKernel, SCE_KERNEL_ERROR_INVALID_SIZE);
+ 
+ 	if (size > 0 && addr != 0) {
+-		gpu->InvalidateCache(addr, size, GPU_INVALIDATE_HINT);
++		GPU_Synced()->InvalidateCache(addr, size, GPU_INVALIDATE_HINT);
+ 	}
+ 	hleEatCycles(165);
+ 	return hleNoLog(0);
+@@ -502,7 +504,7 @@ int sceKernelDcacheWritebackInvalidateRange(u32 addr, int size)
+ 		return hleLogError(Log::sceKernel, SCE_KERNEL_ERROR_INVALID_SIZE);
+ 
+ 	if (size > 0 && addr != 0) {
+-		gpu->InvalidateCache(addr, size, GPU_INVALIDATE_HINT);
++		GPU_Synced()->InvalidateCache(addr, size, GPU_INVALIDATE_HINT);
+ 	}
+ 	hleEatCycles(165);
+ 	return hleNoLog(0);
+@@ -512,7 +514,9 @@ int sceKernelDcacheWritebackInvalidateAll() {
+ #ifdef LOG_CACHE
+ 	NOTICE_LOG(Log::CPU,"sceKernelDcacheInvalidateAll()");
+ #endif
+-	gpu->InvalidateCache(0, -1, GPU_INVALIDATE_ALL);
++	// With the GE worker on, waiting for it here would serialize every frame for a no-op.
++	if (!gpu || !gpu->WorkerActive() || !gpu->InvalidateAllIsNoop())
++		GPU_Synced()->InvalidateCache(0, -1, GPU_INVALIDATE_ALL);
+ 	hleEatCycles(1165);
+ 	hleReSchedule("dcache invalidate all");
+ 	return hleLogDebug(Log::CPU, 0, "Dcache invalidated");
+@@ -1107,7 +1111,7 @@ static int sceKernelLoadExecBufferVSHUsbWlan(MIPSState *mips, int bufferSize, u3
+ 		return hleLogError(Log::sceKernel, -1, "failed: %s", error_string.c_str());
+ 	}
+ 	if (gpu) {
+-		gpu->Reinitialize();
++		GPU_Synced()->Reinitialize();
+ 	}
+ 	return hleLogInfo(Log::sceKernel, 0);
+ }
+diff --git a/Core/HLE/sceKernelInterrupt.cpp b/Core/HLE/sceKernelInterrupt.cpp
+index c8344c2d54..5537913da1 100644
+--- a/Core/HLE/sceKernelInterrupt.cpp
++++ b/Core/HLE/sceKernelInterrupt.cpp
+@@ -791,7 +791,7 @@ static u32 sceKernelMemset(u32 addr, u32 fillc, u32 n) {
+ 	bool skip = false;
+ 	if (n != 0) {
+ 		if (Memory::IsVRAMAddress(addr)) {
+-			skip = gpu->PerformMemorySet(addr, fillc, n);
++			skip = GPU_Synced()->PerformMemorySet(addr, fillc, n);
+ 		}
+ 		if (!skip) {
+ 			Memory::Memset(addr, c, n);
+@@ -804,9 +804,9 @@ static u32 sceKernelMemset(u32 addr, u32 fillc, u32 n) {
+ static u32 sceKernelMemcpy(u32 dst, u32 src, u32 size) {
+ 	bool skip = false;
+ 	if (Memory::IsVRAMAddress(src) || Memory::IsVRAMAddress(dst)) {
+-		skip = gpu->PerformMemoryCopy(dst, src, size);
++		skip = GPU_Synced()->PerformMemoryCopy(dst, src, size);
+ 	}
+-	gpu->NotifyVideoCopy(dst, src, size);
++	GPU_Synced()->NotifyVideoCopy(dst, src, size);
+ 
+ 	// Technically should crash if these are invalid and size > 0...
+ 	// Checking just the two ends isn't enough: a range can start and end in valid memory with a gap in between.
+diff --git a/Core/HLE/sceKernelModule.cpp b/Core/HLE/sceKernelModule.cpp
+index edfac8342f..adda74386a 100644
+--- a/Core/HLE/sceKernelModule.cpp
++++ b/Core/HLE/sceKernelModule.cpp
+@@ -3265,7 +3265,7 @@ int sceKernelLoadExec(MIPSState *mips, const char *filename, u32 paramPtr) {
+ 		return hleLogError(Log::sceModule, -1, "failed: %s", error_string.c_str());;
+ 	}
+ 	if (gpu) {
+-		gpu->Reinitialize();
++		GPU_Synced()->Reinitialize();
+ 	}
+ 	return hleLogDebug(Log::sceModule, 0);
+ }
+@@ -3362,7 +3362,7 @@ bool __KernelExitToVSH(MIPSState *mips) {
+ 		return false;
+ 	}
+ 	if (gpu) {
+-		gpu->Reinitialize();
++		GPU_Synced()->Reinitialize();
+ 	}
+ 	return true;
+ }
+@@ -3566,7 +3566,7 @@ u32 sceKernelLoadModule(MIPSState *mips, const char *name, u32 flags, u32 option
+ 		// Name might get deleted.
+ 		const std::string safeName = name;
+ 		if (gpu) {
+-			gpu->Reinitialize();
++			GPU_Synced()->Reinitialize();
+ 		}
+ 		return __KernelLoadExec(mips, safeName.c_str(), 0, &error_string);
+ 	}
+diff --git a/Core/HLE/sceKernelThread.cpp b/Core/HLE/sceKernelThread.cpp
+index 5b704064ca..38adba69ec 100644
+--- a/Core/HLE/sceKernelThread.cpp
++++ b/Core/HLE/sceKernelThread.cpp
+@@ -45,6 +45,7 @@
+ #include "Core/HLE/sceAudio.h"
+ #include "Core/HLE/sceKernel.h"
+ #include "Core/HLE/sceKernelMemory.h"
++#include "GPU/GPU.h"
+ #include "Core/HLE/sceKernelThread.h"
+ #include "Core/HLE/sceKernelModule.h"
+ #include "Core/HLE/sceKernelInterrupt.h"
+@@ -1182,6 +1183,8 @@ void __KernelIdle(MIPSState *mips)
+ 	// Don't skip 0xDEADBEEF here, this is called directly bypassing CallSyscall().
+ 	// That means the hle flag would stick around until the next call.
+ 
++	// Whatever the threads wait for may come from the list the GE worker is on.
++	GPU_WorkerIdle();
+ 	CoreTiming::Idle(mips);
+ 	// We Advance within __KernelReSchedule(), so anything that has now happened after idle
+ 	// will be triggered properly upon reschedule.
+diff --git a/Core/HLE/sceMpeg.cpp b/Core/HLE/sceMpeg.cpp
+index a643a24446..545cd090d8 100644
+--- a/Core/HLE/sceMpeg.cpp
++++ b/Core/HLE/sceMpeg.cpp
+@@ -1178,7 +1178,7 @@ static u32 sceMpegAvcDecode(u32 mpeg, u32 auAddr, u32 frameWidth, u32 bufferAddr
+ 			// playing all pmp_queue frames
+ 			ctx->mediaengine->m_pFrameRGB = pmp_queue.front();
+ 			int bufferSize = ctx->mediaengine->writeVideoImage(buffer, frameWidth, ctx->videoPixelMode);
+-			gpu->PerformWriteFormattedFromMemory(buffer, bufferSize, frameWidth, (GEBufferFormat)ctx->videoPixelMode);
++			GPU_Synced()->PerformWriteFormattedFromMemory(buffer, bufferSize, frameWidth, (GEBufferFormat)ctx->videoPixelMode);
+ 			ctx->avc.avcFrameStatus = 1;
+ 			ctx->videoFrameCount++;
+ 
+@@ -1189,7 +1189,7 @@ static u32 sceMpegAvcDecode(u32 mpeg, u32 auAddr, u32 frameWidth, u32 bufferAddr
+ #endif
+ 	} else if (ctx->mediaengine->stepVideo(ctx->videoPixelMode)) {
+ 		int bufferSize = ctx->mediaengine->writeVideoImage(buffer, frameWidth, ctx->videoPixelMode);
+-		gpu->PerformWriteFormattedFromMemory(buffer, bufferSize, frameWidth, (GEBufferFormat)ctx->videoPixelMode);
++		GPU_Synced()->PerformWriteFormattedFromMemory(buffer, bufferSize, frameWidth, (GEBufferFormat)ctx->videoPixelMode);
+ 		ctx->avc.avcFrameStatus = 1;
+ 		ctx->videoFrameCount++;
+ 	} else {
+@@ -2034,7 +2034,7 @@ static u32 sceMpegAvcCsc(u32 mpeg, u32 sourceAddr, u32 rangeAddr, int frameWidth
+ 		const int rectWidth = swizzled ? 0 : std::min({width, frameWidth, ctx->mediaengine->VideoWidth() - x});
+ 		const int rectHeight = std::min(height, ctx->mediaengine->VideoHeight() - y);
+ 		const int size = swizzled ? destSize : rectHeight * frameWidth * BufferFormatBytesPerPixel(format);
+-		gpu->PerformWriteFormattedFromMemory(destAddr, size, frameWidth, format, rectWidth);
++		GPU_Synced()->PerformWriteFormattedFromMemory(destAddr, size, frameWidth, format, rectWidth);
+ 	}
+ 
+ 	// Do not use avcDecodeDelayMs 's value
+diff --git a/Core/HLE/sceMpegbase.cpp b/Core/HLE/sceMpegbase.cpp
+index 2a47188e06..9cce104785 100644
+--- a/Core/HLE/sceMpegbase.cpp
++++ b/Core/HLE/sceMpegbase.cpp
+@@ -585,11 +585,11 @@ static int MpegBaseCscFields(u32 bufferRGB, u32 bufferRGB2, bool topFieldOnly, i
+ 	// over the whole picture stops at it.
+ 	const bool adjacent = second && bufferRGB2 == bufferRGB + extent;
+ 	NotifyMemInfo(MemBlockFlags::WRITE, bufferRGB, extent, "MpegBaseCsc");
+-	gpu->PerformWriteFormattedFromMemory(bufferRGB, adjacent ? extent * 2 : extent, bufferWidth, (GEBufferFormat)g_mpegBasePixelMode, rangeWidth);
++	GPU_Synced()->PerformWriteFormattedFromMemory(bufferRGB, adjacent ? extent * 2 : extent, bufferWidth, (GEBufferFormat)g_mpegBasePixelMode, rangeWidth);
+ 	if (second) {
+ 		NotifyMemInfo(MemBlockFlags::WRITE, bufferRGB2, extent, "MpegBaseCsc");
+ 		if (!adjacent) {
+-			gpu->PerformWriteFormattedFromMemory(bufferRGB2, extent, bufferWidth, (GEBufferFormat)g_mpegBasePixelMode, rangeWidth);
++			GPU_Synced()->PerformWriteFormattedFromMemory(bufferRGB2, extent, bufferWidth, (GEBufferFormat)g_mpegBasePixelMode, rangeWidth);
+ 		}
+ 	}
+ 	const int cscUs = std::max(1, PowerScaleFromDefaultClock((int)(2400LL * rangeWidth * rowsWritten / (480 * 272))));
+@@ -701,7 +701,7 @@ static int MpegBaseCscRange(u32 bufferRGB, u32 bufferRGB2, u32 cscAddr, int buff
+ 	// don't see that on their own, so without telling them the screen keeps showing the last frame
+ 	// the GE drew (the same notification our sceMpegAvcCsc HLE does). The pixel mode numbering
+ 	// matches GEBufferFormat, as it does there, and a frame written to a mirror is not a rectangle of rows.
+-	gpu->PerformWriteFormattedFromMemory(bufferRGB, destSize, bufferWidth, (GEBufferFormat)g_mpegBasePixelMode, mirrored ? 0 : rangeWidth);
++	GPU_Synced()->PerformWriteFormattedFromMemory(bufferRGB, destSize, bufferWidth, (GEBufferFormat)g_mpegBasePixelMode, mirrored ? 0 : rangeWidth);
+ 	// This runs on the DMACPLUS and takes real time. A psmfplayer game blits the current video
+ 	// frame every render frame while it waits for the next, so an instant return is a tight loop
+ 	// that never yields and starves the audio thread that paces playback, and the A/V pipeline
+diff --git a/Core/HLE/scePsmf.cpp b/Core/HLE/scePsmf.cpp
+index d234f8ec41..1a0c38de49 100644
+--- a/Core/HLE/scePsmf.cpp
++++ b/Core/HLE/scePsmf.cpp
+@@ -1628,7 +1628,7 @@ static int scePsmfPlayerGetVideoData(u32 psmfPlayer, u32 videoDataAddr)
+ 	int bufw = videoData->frameWidth == 0 ? 512 : videoData->frameWidth & ~1;
+ 	// Always write the video frame, even after the video has ended.
+ 	int displaybufSize = psmfplayer->mediaengine->writeVideoImage(videoData->displaybuf, bufw, videoPixelMode);
+-	gpu->PerformWriteFormattedFromMemory(videoData->displaybuf, displaybufSize, bufw, (GEBufferFormat)videoPixelMode);
++	GPU_Synced()->PerformWriteFormattedFromMemory(videoData->displaybuf, displaybufSize, bufw, (GEBufferFormat)videoPixelMode);
+ 	__PsmfUpdatePts(psmfplayer, videoData);
+ 
+ 	_PsmfPlayerFillRingbuffer(psmfplayer);
+diff --git a/Core/HW/Display.cpp b/Core/HW/Display.cpp
+index c3af4ba7e0..30af79ca8f 100644
+--- a/Core/HW/Display.cpp
++++ b/Core/HW/Display.cpp
+@@ -239,7 +239,7 @@ void __DisplayGetDebugStats(StringWriter &w) {
+ 		w.C("No GPU stats available").endl();
+ 		return;
+ 	}
+-	gpu->GetStats(w);
++	GPU_Synced()->GetStats(w);
+ }
+ 
+ // On like 90hz, 144hz, etc, we return 60.0f as the framerate target. We only target other
+diff --git a/Core/HW/MeMMIO.cpp b/Core/HW/MeMMIO.cpp
+index bbcb2461b0..d26a19b66c 100644
+--- a/Core/HW/MeMMIO.cpp
++++ b/Core/HW/MeMMIO.cpp
+@@ -430,7 +430,7 @@ class MeDmacplusDevice : public MMIODevice {
+ 			const u32 size = stride * rows * bpp;
+ 			NotifyMemInfo(MemBlockFlags::WRITE, dst & 0x1FFFFFFF, size, "DMACplusCsc");
+ 			if (gpu)
+-				gpu->PerformWriteFormattedFromMemory(dst & 0x1FFFFFFF, size, stride, formats[format], width);
++				GPU_Synced()->PerformWriteFormattedFromMemory(dst & 0x1FFFFFFF, size, stride, formats[format], width);
+ 		}
+ 	}
+ 
+diff --git a/Core/HW/PopsMMIO.cpp b/Core/HW/PopsMMIO.cpp
+index 59ae02457a..d51f069265 100644
+--- a/Core/HW/PopsMMIO.cpp
++++ b/Core/HW/PopsMMIO.cpp
+@@ -42,7 +42,7 @@ class GeDevice : public MMIODevice {
+ 			return false;
+ 		}
+ 		DisplayList list;
+-		const bool running = gpu && gpu->GetCurrentDisplayList(list);
++		const bool running = gpu && GPU_Synced()->GetCurrentDisplayList(list);
+ 		if (offset == REG_STALL) {
+ 			*value = running ? list.stall : 0;
+ 			return true;
+@@ -67,15 +67,15 @@ class GeDevice : public MMIODevice {
+ 			return false;
+ 		}
+ 		DisplayList list;
+-		if (!gpu || !gpu->GetCurrentDisplayList(list)) {
++		if (!gpu || !GPU_Synced()->GetCurrentDisplayList(list)) {
+ 			WARN_LOG(Log::G3D, "GE stall register write %08x with no list running", value);
+ 			return true;
+ 		}
+ 		bool runList = false;
+-		const u32 result = gpu->UpdateStall(list.id, value, &runList);
++		const u32 result = GPU_Synced()->UpdateStall(list.id, value, &runList);
+ 		if (result & 0x80000000) {
+ 			WARN_LOG(Log::G3D, "GE stall register write %08x: list %d refused it (%08x)", value, list.id, result);
+-		} else if (runList && !gpu->IsStoppedAtDebugBreak()) {
++		} else if (runList && !GPU_Synced()->IsStoppedAtDebugBreak()) {
+ 			// Not a syscall, so there's nothing to split over the GE. If the GE debugger stops the list,
+ 			// the core loop takes it from there. Until then, the queue (with this new stall) waits for it.
+ 			if (gpu->ProcessDLQueue() == DLResult::DebugBreak) {
+diff --git a/Core/Reporting.cpp b/Core/Reporting.cpp
+index bc521b1cc1..e54e41e1c5 100644
+--- a/Core/Reporting.cpp
++++ b/Core/Reporting.cpp
+@@ -552,7 +552,7 @@ namespace Reporting
+ 	{
+ 		std::string gpuPrimary, gpuFull;
+ 		if (gpu)
+-			gpu->GetReportingInfo(gpuPrimary, gpuFull);
++			GPU_Synced()->GetReportingInfo(gpuPrimary, gpuFull);
+ 		
+ 		postdata.Add("version", PPSSPP_GIT_VERSION);
+ 		postdata.Add("gpu", gpuPrimary);
+diff --git a/Core/SaveState.cpp b/Core/SaveState.cpp
+index 2ed28ece2d..2819b33bda 100644
+--- a/Core/SaveState.cpp
++++ b/Core/SaveState.cpp
+@@ -231,7 +231,7 @@ int g_screenshotFailures;
+ 		__SasWaitForMix();
+ 		__IoWaitForAsync();
+ 		if (gpu)
+-			gpu->FlushPendingDrawing();
++			GPU_Synced()->FlushPendingDrawing();
+ 
+ 		auto s = p.Section("SaveStart", 1, 6);
+ 		if (!s)
+diff --git a/Core/Screenshot.cpp b/Core/Screenshot.cpp
+index 8eb20a0bff..c66c2b6e8b 100644
+--- a/Core/Screenshot.cpp
++++ b/Core/Screenshot.cpp
+@@ -370,7 +370,7 @@ bool ScreenshotNotifyPostGameRender(Draw::DrawContext *draw) {
+ 
+ 	const int maxRes = g_pendingScreenshot.maxRes;
+ 
+-	if (!gpu->GetCurrentFramebuffer(buf, g_pendingScreenshot.type == ScreenshotType::Render ? GPU_DBG_FRAMEBUF_RENDER : GPU_DBG_FRAMEBUF_DISPLAY, maxRes)) {
++	if (!GPU_Synced()->GetCurrentFramebuffer(buf, g_pendingScreenshot.type == ScreenshotType::Render ? GPU_DBG_FRAMEBUF_RENDER : GPU_DBG_FRAMEBUF_DISPLAY, maxRes)) {
+ 		FailPendingScreenshot();
+ 		// A readback that failed may still have ended the render pass (GL only finds out by reading).
+ 		return true;
+@@ -529,7 +529,7 @@ void TakeUserScreenshot(bool gameImage) {
+ 	} else if (GetUIState() != UISTATE_INGAME) {
+ 		// We're out in the UI, no game. The only type of screenshot available is output.
+ 		type = ScreenshotType::Output;
+-	} else if (gpu && gpu->PresentsToOtherOutput()) {
++	} else if (gpu && GPU_Synced()->PresentsToOtherOutput()) {
+ 		// The game is on a TV. The device's own screen only has the controls on it.
+ 		type = ScreenshotType::Display;
+ 	}
+diff --git a/Core/System.cpp b/Core/System.cpp
+index 5fd1c2de7b..adbd374c4a 100644
+--- a/Core/System.cpp
++++ b/Core/System.cpp
+@@ -796,7 +796,7 @@ void CPU_Shutdown(bool success) {
+ 
+ 	// The GPU outlives memory (GPU_Shutdown comes later), so it must stop writing to it now.
+ 	if (gpu) {
+-		gpu->FlushPendingDrawing();
++		GPU_Synced()->FlushPendingDrawing();
+ 	}
+ 
+ 	UninstallExceptionHandler();
+@@ -1026,7 +1026,7 @@ BootState PSP_InitUpdate(std::string *error_string) {
+ 	}
+ 
+ 	// Keeps the loading spinner going while the shader cache compiles.
+-	if (gpu->IsLoadingShaderCache()) {
++	if (GPU_Synced()->IsLoadingShaderCache()) {
+ 		return BootState::Booting;
+ 	}
+ 
+diff --git a/Core/Util/PPGeDraw.cpp b/Core/Util/PPGeDraw.cpp
+index d3de037e04..d4d2de4aed 100644
+--- a/Core/Util/PPGeDraw.cpp
++++ b/Core/Util/PPGeDraw.cpp
+@@ -469,11 +469,11 @@ void PPGeEnd()
+ 
+ 	if (dataWritePtr > dataPtr) {
+ 		// We actually drew something
+-		gpu->EnableInterrupts(false);
++		GPU_Synced()->EnableInterrupts(false);
+ 		NotifyMemInfo(MemBlockFlags::WRITE, dlPtr, dlWritePtr - dlPtr, "PPGe ListCmds");
+ 		u32 list = hleCall(sceGe_user, u32, sceGeListEnQueue, currentMIPS, dlPtr, dlWritePtr, -1, listArgs.ptr);
+ 		DEBUG_LOG(Log::sceGe, "PPGe enqueued display list %i", list);
+-		gpu->EnableInterrupts(true);
++		GPU_Synced()->EnableInterrupts(true);
+ 	}
+ }
+ 
+diff --git a/GPU/GPU.cpp b/GPU/GPU.cpp
+index ddd41211a9..554c82ef0c 100644
+--- a/GPU/GPU.cpp
++++ b/GPU/GPU.cpp
+@@ -104,6 +104,8 @@ bool GPU_Init(GPUCore gpuCore, GraphicsContext *ctx, Draw::DrawContext *draw) {
+ 
+ void GPU_Shutdown() {
+ 	GPUStepping::Reset();
++	if (gpu)
++		gpu->WorkerShutdown();
+ 	delete gpu;
+ 	gpu = nullptr;
+ }
+diff --git a/GPU/GPU.h b/GPU/GPU.h
+index e640e7a6d9..1468d9f69e 100644
+--- a/GPU/GPU.h
++++ b/GPU/GPU.h
+@@ -19,6 +19,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstring>
+ #include <cstdint>
+ 
+@@ -204,6 +205,18 @@ extern GPUStatistics gpuStats;
+ extern GPUCommon *gpu;
+ extern GPUCommon *gpu;
+ 
++// gpu, after the GE worker thread (if on) has handed its state back. Everything outside GPU/
++// reaches the GE through this.
++GPUCommon *GPU_Synced();
++// GPU_Synced(), and also finishes a list the worker stopped at an END, here. For the sceGe
++// syscalls, which must see list states as if the GE had run to the END in the call.
++GPUCommon *GPU_Serviced();
++// Set by the GE worker when it stopped somewhere the emulation thread has to go on from.
++extern std::atomic<bool> g_geWorkerNeedsEmu;
++// Called before every syscall and before idling.
++void GPU_WorkerPoll();
++void GPU_WorkerIdle();
++
+ namespace Draw {
+ 	class DrawContext;
+ }
+diff --git a/GPU/GPUCommon.cpp b/GPU/GPUCommon.cpp
+index 2411de9629..1f71f543c1 100644
+--- a/GPU/GPUCommon.cpp
++++ b/GPU/GPUCommon.cpp
+@@ -12,6 +12,7 @@
+ #include "Common/Serialize/SerializeFuncs.h"
+ #include "Common/Serialize/SerializeList.h"
+ #include "Common/TimeUtil.h"
++#include "Common/Thread/ThreadUtil.h"
+ #include "GPU/GeDisasm.h"
+ #include "GPU/GPU.h"
+ #include "GPU/GPUCommon.h"
+@@ -66,6 +67,145 @@ GPUCommon::GPUCommon(GraphicsContext *gfxCtx, Draw::DrawContext *draw) :
+ 
+ 	PPGeSetDrawContext(draw);
+ 	ResetMatrices();
++
++	workerMode_ = std::clamp(g_Config.iGeWorkerThread, 0, 3);
++	if (workerMode_ != 0)
++		WorkerStart();
++}
++
++std::atomic<bool> g_geWorkerNeedsEmu{false};
++
++GPUCommon *GPU_Synced() {
++	if (gpu && gpu->WorkerActive())
++		gpu->WorkerDrain();
++	return gpu;
++}
++
++GPUCommon *GPU_Serviced() {
++	if (gpu && gpu->WorkerActive())
++		gpu->WorkerService();
++	return gpu;
++}
++
++void GPU_WorkerPoll() {
++	if (gpu && g_geWorkerNeedsEmu.load(std::memory_order_acquire))
++		gpu->WorkerService();
++}
++
++void GPU_WorkerIdle() {
++	// The game is about to wait. What it waits for may come from the list the worker is on, so it
++	// has to be done (and its END handled here) before time skips ahead.
++	if (!gpu || !gpu->WorkerActive())
++		return;
++	// Mode 3: only when a thread sits in a GE sync. A wait for something else (vblank) lets the
++	// worker go on, as the real GE does while the CPU idles.
++	if (g_Config.iGeWorkerThread == 3 && !__GeAnyThreadWaiting() && !g_geWorkerNeedsEmu.load(std::memory_order_acquire))
++		return;
++	gpu->WorkerService();
++}
++
++bool GPUCommon::OnWorkerThread() const {
++	return workerMode_ != 0 && std::this_thread::get_id() == workerId_;
++}
++
++void GPUCommon::WorkerStart() {
++	workerQuit_ = false;
++	worker_ = std::thread([this] { WorkerLoop(); });
++	workerId_ = worker_.get_id();
++}
++
++void GPUCommon::WorkerShutdown() {
++	if (!worker_.joinable())
++		return;
++	WorkerDrain();
++	{
++		std::lock_guard<std::mutex> guard(workerMutex_);
++		workerQuit_ = true;
++	}
++	workerWake_.notify_one();
++	worker_.join();
++	workerMode_ = 0;
++	g_geWorkerNeedsEmu.store(false);
++}
++
++void GPUCommon::WorkerLoop() {
++	SetCurrentThreadName("GEWorker");
++	std::unique_lock<std::mutex> lock(workerMutex_);
++	while (true) {
++		workerWake_.wait(lock, [this] { return workerQuit_ || workerRequest_; });
++		if (workerQuit_)
++			break;
++		workerRequest_ = false;
++		workerBusy_ = true;
++		const u64 ticks = workerTicks_;
++		MemInfoSetThreadContext(ticks, workerPC_);
++		lock.unlock();
++
++		ProcessDLQueueFrom(ticks);
++
++		lock.lock();
++		workerBusy_ = false;
++		workerBusyFlag_.store(false, std::memory_order_release);
++		if (workerYielded_ || !workerDeferred_.empty())
++			g_geWorkerNeedsEmu.store(true, std::memory_order_release);
++		workerIdle_.notify_all();
++	}
++}
++
++void GPUCommon::WorkerDrain() {
++	if (workerMode_ == 0 || OnWorkerThread())
++		return;
++	std::vector<DeferredSync> deferred;
++	{
++		std::unique_lock<std::mutex> lock(workerMutex_);
++		workerIdle_.wait(lock, [this] { return !workerBusy_ && !workerRequest_; });
++		// Only the emulation thread may touch CoreTiming and the kernel.
++		if (std::this_thread::get_id() != emuThreadId_)
++			return;
++		deferred.swap(workerDeferred_);
++		g_geWorkerNeedsEmu.store(workerYielded_, std::memory_order_release);
++	}
++	for (const DeferredSync &d : deferred)
++		__GeTriggerSync((GPUSyncType)d.type, d.id, d.ticks);
++}
++
++void GPUCommon::WorkerService() {
++	if (workerMode_ == 0 || OnWorkerThread())
++		return;
++	WorkerDrain();
++	if (workerYielded_ && std::this_thread::get_id() == emuThreadId_)
++		ProcessDLQueue();
++}
++
++void GPUCommon::WorkerKick() {
++	if (workerMode_ == 0) {
++		ProcessDLQueue();
++		return;
++	}
++	emuThreadId_ = std::this_thread::get_id();
++	const bool fast = !(dumpThisFrame_ || recorder_.IsActive() || NeedsSlowInterpreter() || breakpoints_.HasBreakpoints());
++	if (!fast || workerYielded_) {
++		ProcessDLQueue();
++		return;
++	}
++	{
++		std::lock_guard<std::mutex> guard(workerMutex_);
++		workerTicks_ = CoreTiming::GetTicks(currentMIPS);
++		workerPC_ = currentMIPS->pc;
++		workerRequest_ = true;
++		workerBusyFlag_.store(true, std::memory_order_release);
++	}
++	workerWake_.notify_one();
++	if (workerMode_ == 2)
++		WorkerService();
++}
++
++void GPUCommon::TriggerSyncOrDefer(int type, int id, u64 atTicks) {
++	if (OnWorkerThread()) {
++		workerDeferred_.push_back(DeferredSync{ type, id, atTicks });
++		return;
++	}
++	__GeTriggerSync((GPUSyncType)type, id, atTicks);
+ }
+ 
+ void GPUCommon::BeginHostFrame(const DisplayLayoutConfig &config) {
+@@ -967,8 +1107,24 @@ inline void GPUCommon::UpdateState(GPURunState state) {
+ 
+ // This is now called when coreState == CORE_RUNNING_GE, in addition to from the various sceGe commands.
+ DLResult GPUCommon::ProcessDLQueue() {
+-	if (!resumingFromDebugBreak_) {
+-		startingTicks = CoreTiming::GetTicks(currentMIPS);
++	if (workerMode_ != 0 && !OnWorkerThread()) {
++		emuThreadId_ = std::this_thread::get_id();
++		WorkerDrain();
++		if (workerYielded_) {
++			// Go on from the END the worker stopped at, here, where interrupts may be raised.
++			workerYielded_ = false;
++			yieldResume_ = true;
++			g_geWorkerNeedsEmu.store(false, std::memory_order_release);
++		}
++	}
++	return ProcessDLQueueFrom(CoreTiming::GetTicks(currentMIPS));
++}
++
++DLResult GPUCommon::ProcessDLQueueFrom(u64 ticks) {
++	// A worker handoff is part of the same GE run. Keep the original clock
++	// and accumulated command cost even if the CPU has already advanced.
++	if (!resumingFromDebugBreak_ && !yieldResume_) {
++		startingTicks = ticks;
+ 		cyclesExecuted = 0;
+ 
+ 		// Still busy with earlier work (e.g. the part of a list before its stall address): run the
+@@ -1030,7 +1186,9 @@ DLResult GPUCommon::ProcessDLQueue() {
+ 			}
+ 
+ 			cycleLastPC = list.pc;
+-			cyclesExecuted += 60;
++			if (!yieldResume_)
++				cyclesExecuted += 60;
++			yieldResume_ = false;
+ 			downcount = ListDowncount(list.pc, list.stall);
+ 			list.state = PSP_GE_DL_STATE_RUNNING;
+ 			list.interrupted = false;
+@@ -1068,6 +1226,8 @@ DLResult GPUCommon::ProcessDLQueue() {
+ 			if (useFastRunLoop) {
+ 				// When no Ge debugger is active, we go full speed.
+ 				FastRunLoop(list);
++				if (workerYielded_)
++					break;
+ 			} else {
+ 				// When a Ge debugger is active (or similar), we do more checking.
+ 				if (!SlowRunLoop(list)) {
+@@ -1094,11 +1254,21 @@ DLResult GPUCommon::ProcessDLQueue() {
+ 
+ 		// We haven't run the op at list.pc, so it shouldn't count.
+ 		if (cycleLastPC != list.pc) {
+-			UpdatePC(list.pc - 4, list.pc);
++			// Execute_End normally accounts for the distance up to END itself.
++			// At a worker handoff the PC points at END, and resuming resets
++			// cycleLastPC to that address. Count the preceding word here.
++			UpdatePC(workerYielded_ ? list.pc : list.pc - 4, list.pc);
+ 		}
+ 
+ 		list.offsetAddr = gstate_c.offsetAddr;
+ 
++		if (workerYielded_) {
++			// Stopped before an END on the worker: the emulation thread goes on from there. The GE
++			// stays busy with what's done so far, like at a stall.
++			busyTicks = std::max(busyTicks, startingTicks + cyclesExecuted);
++			return DLResult::Done;
++		}
++
+ 		switch (gpuState) {
+ 		case GPUSTATE_DONE:
+ 			if (list.pendingInterrupt) {
+@@ -1109,7 +1279,7 @@ DLResult GPUCommon::ProcessDLQueue() {
+ 					// that comes after this, but before we get to deliver the interrupt, shouldn't wait.
+ 					drawCompleteTicks = startingTicks + cyclesExecuted;
+ 					busyTicks = std::max(busyTicks, drawCompleteTicks);
+-					__GeTriggerSync(GPU_SYNC_DRAW, 1, drawCompleteTicks);
++					TriggerSyncOrDefer(GPU_SYNC_DRAW, 1, drawCompleteTicks);
+ 				}
+ 				if (g_coreCollectDebugStats) {
+ 					gpuStats.perFrame.otherGPUCycles += cyclesExecuted;
+@@ -1147,7 +1317,7 @@ DLResult GPUCommon::ProcessDLQueue() {
+ 	drawCompleteTicks = startingTicks + cyclesExecuted;
+ 	busyTicks = std::max(busyTicks, drawCompleteTicks);
+ 
+-	__GeTriggerSync(GPU_SYNC_DRAW, 1, drawCompleteTicks);
++	TriggerSyncOrDefer(GPU_SYNC_DRAW, 1, drawCompleteTicks);
+ 	// Since the event is in CoreTiming, we're in sync.  Just set 0 now.
+ 	return DLResult::Done;
+ }
+@@ -1276,6 +1446,14 @@ void GPUCommon::Execute_Ret(u32 op, u32 diff) {
+ }
+ 
+ void GPUCommon::Execute_End(u32 op, u32 diff) {
++	if (OnWorkerThread()) {
++		// SIGNAL/FINISH raise interrupts and wake threads: only the emulation thread does that.
++		// Leave the PC on this END (the run loop adds 4) and stop.
++		currentList->pc -= 4;
++		downcount = 0;
++		workerYielded_ = true;
++		return;
++	}
+ 	if (flushOnParams_) {
+ 		drawEngineCommon_->SubmitQueuedDepth();
+ 		Flush();
+@@ -1489,7 +1667,7 @@ void GPUCommon::CompleteFailedList(DisplayList &list) {
+ 	list.state = PSP_GE_DL_STATE_COMPLETED;
+ 	list.waitUntilTicks = startingTicks + cyclesExecuted;
+ 	busyTicks = std::max(busyTicks, list.waitUntilTicks);
+-	__GeTriggerSync(GPU_SYNC_LIST, list.id, list.waitUntilTicks);
++	TriggerSyncOrDefer(GPU_SYNC_LIST, list.id, list.waitUntilTicks);
+ }
+ 
+ void GPUCommon::Execute_BoundingBox(u32 op, u32 diff) {
+@@ -2016,6 +2194,8 @@ struct DisplayList_v2 {
+ };
+ 
+ void GPUCommon::DoState(PointerWrap &p) {
++	// A list the worker stopped on would be saved halfway through an END nobody resumes after a load.
++	WorkerService();
+ 	auto s = p.Section("GPUCommon", 1, 9);
+ 	if (!s)
+ 		return;
+diff --git a/GPU/GPUCommon.h b/GPU/GPUCommon.h
+index 5ea9d76048..47a35a2a35 100644
+--- a/GPU/GPUCommon.h
++++ b/GPU/GPUCommon.h
+@@ -19,6 +19,10 @@
+ #if defined(__ANDROID__)
+ #include <atomic>
+ #endif
++#include <atomic>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
+ 
+ // X11, sigh.
+ #ifdef None
+@@ -122,6 +126,21 @@ class GPUCommon {
+ 
+ 	DLResult ProcessDLQueue();
+ 
++	// GE worker thread (GeWorkerThread setting). Only one thread touches GE state at a time: the
++	// emulation thread hands lists over with WorkerKick() and gets them back with WorkerDrain().
++	bool WorkerActive() const { return workerMode_ != 0; }
++	bool OnWorkerThread() const;
++	// Waits until the worker is idle and runs what it deferred to the emulation thread.
++	void WorkerDrain();
++	// WorkerDrain(), then finishes a list the worker stopped at an END, on this thread.
++	void WorkerService();
++	// Runs the queue on the worker (or here, when the worker can't take it). Call after WorkerDrain().
++	void WorkerKick();
++	// Before the GPU goes away.
++	void WorkerShutdown();
++	// The worker owns the GE right now (lock-free peek, for callers that can skip their work).
++	bool WorkerBusy() const { return workerMode_ != 0 && workerBusyFlag_.load(std::memory_order_acquire); }
++
+ 	u32 UpdateStall(int listid, u32 newstall, bool *runList);
+ 	u32 EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<PspGeListArgs> args, bool head, bool *runList);
+ 	u32 DequeueList(int listid);
+@@ -169,6 +188,8 @@ class GPUCommon {
+ 	// Invalidate any cached content sourced from the specified range.
+ 	// If size = -1, invalidate everything.
+ 	virtual void InvalidateCache(u32 addr, int size, GPUInvalidationType type) = 0;
++	// InvalidateCache(0, -1, GPU_INVALIDATE_ALL) changes nothing (no need to wait for the GE worker).
++	virtual bool InvalidateAllIsNoop() const { return false; }
+ 
+ 	// These return true if they handled the operation enough that the actual memory operation should be skipped. Not always a clear-cut case...
+ 	virtual bool PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags = GPUCopyFlag::NONE);
+@@ -443,6 +464,31 @@ class GPUCommon {
+ 	u64 paceListStartTicks_ = 0;
+ 
+ 	bool resumingFromDebugBreak_ = false;
++
++	// GE worker thread. 0 off, 1 overlapped with the CPU, 2 handed over and waited for at once
++	// (measures the hand-over alone). Everything below is guarded by workerMutex_ while the
++	// worker runs; the emulation thread only reads GE state after WorkerDrain().
++	DLResult ProcessDLQueueFrom(u64 ticks);
++	void TriggerSyncOrDefer(int type, int id, u64 atTicks);
++	void WorkerStart();
++	void WorkerLoop();
++	struct DeferredSync { int type; int id; u64 ticks; };
++	int workerMode_ = 0;
++	std::thread worker_;
++	std::thread::id workerId_;
++	std::mutex workerMutex_;
++	std::condition_variable workerWake_;
++	std::condition_variable workerIdle_;
++	bool workerQuit_ = false;
++	bool workerBusy_ = false;      // Owns the GE state.
++	std::atomic<bool> workerBusyFlag_{false};
++	bool workerRequest_ = false;   // A run is waiting to start.
++	u64 workerTicks_ = 0;          // Emulated ticks of the latest request.
++	u32 workerPC_ = 0;             // CPU PC at the request, for memory notifications.
++	std::thread::id emuThreadId_;  // Who kicks; only it runs what the worker deferred.
++	bool workerYielded_ = false;   // Stopped before an END; the emulation thread must finish it.
++	bool yieldResume_ = false;     // The next list start goes on after a yield: don't count it twice.
++	std::vector<DeferredSync> workerDeferred_;
+ 	bool dumpNextFrame_ = false;
+ 	bool dumpThisFrame_ = false;
+ 	bool useFastRunLoop_ = false;
+diff --git a/GPU/GPUCommonHW.h b/GPU/GPUCommonHW.h
+index 54a4bca641..158904299a 100644
+--- a/GPU/GPUCommonHW.h
++++ b/GPU/GPUCommonHW.h
+@@ -43,6 +43,8 @@ class GPUCommonHW : public GPUCommon {
+ 
+ 	void SetDisplayFramebuffer(u32 framebuf, u32 stride, GEBufferFormat format) override;
+ 	void InvalidateCache(u32 addr, int size, GPUInvalidationType type) override;
++	// TextureCacheCommon::InvalidateAll() is empty, and ALL skips the framebuffer check.
++	bool InvalidateAllIsNoop() const override { return true; }
+ 
+ 	u32 DrawSync(int mode) override;
+ 	void FlushPendingDrawing() override;
+diff --git a/UI/DebugOverlay.cpp b/UI/DebugOverlay.cpp
+index 46b3a83278..50d65eb53e 100644
+--- a/UI/DebugOverlay.cpp
++++ b/UI/DebugOverlay.cpp
+@@ -271,7 +271,7 @@ void DrawFramebufferList(UIContext *ctx, GPUCommon *gpu, const Bounds &bounds) {
+ 		return;
+ 	}
+ 	FontID ubuntu24("UBUNTU24");
+-	auto list = gpu->GetFramebufferList();
++	auto list = GPU_Synced()->GetFramebufferList();
+ 	ctx->Flush();
+ 	ctx->BindFontTexture();
+ 	ctx->Draw()->SetFontScale(0.7f, 0.7f);
+diff --git a/UI/DevScreens.cpp b/UI/DevScreens.cpp
+index 0378b3c353..e3b0102b3d 100644
+--- a/UI/DevScreens.cpp
++++ b/UI/DevScreens.cpp
+@@ -245,7 +245,7 @@ void SaveFrameDump() {
+ 	if (!gpu) {
+ 		return;
+ 	}
+-	gpu->GetRecorder()->RecordNextFrame([](const Path &dumpPath) {
++	GPU_Synced()->GetRecorder()->RecordNextFrame([](const Path &dumpPath) {
+ 		OnFrameDumpCreated(dumpPath, true);
+ 	});
+ }
+@@ -334,7 +334,7 @@ void DevMenuScreen::CreatePopupContents(UI::ViewGroup *parent) {
+ 	if (System_GetPropertyInt(SYSPROP_DEVICE_TYPE) == DEVICE_TYPE_DESKTOP) {
+ 		logGroup->Add(new Choice(dev->T("Dump next frame to log")))->OnClick.Add([](UI::EventParams &e) {
+ 			if (gpu) {
+-				gpu->DumpNextFrame();
++				GPU_Synced()->DumpNextFrame();
+ 			}
+ 		});
+ 	}
+@@ -612,10 +612,10 @@ void JitDebugScreen::OnDisableAll(UI::EventParams &e) {
+ 
+ int ShaderListScreen::ListShaders(DebugShaderType shaderType, UI::LinearLayout *view) {
+ 	using namespace UI;
+-	std::vector<std::string> shaderIds_ = gpu->DebugGetShaderIDs(shaderType);
++	std::vector<std::string> shaderIds_ = GPU_Synced()->DebugGetShaderIDs(shaderType);
+ 	int count = 0;
+ 	for (const auto &id : shaderIds_) {
+-		Choice *choice = view->Add(new Choice(gpu->DebugGetShaderString(id, shaderType, SHADER_STRING_SHORT_DESC)));
++		Choice *choice = view->Add(new Choice(GPU_Synced()->DebugGetShaderString(id, shaderType, SHADER_STRING_SHORT_DESC)));
+ 		choice->SetTag(id);
+ 		choice->SetDrawTextFlags(FLAG_DYNAMIC_ASCII);
+ 		choice->OnClick.Handle(this, &ShaderListScreen::OnShaderClick);
+@@ -637,7 +637,7 @@ void ShaderListScreen::CreateTabs() {
+ 	using namespace UI;
+ 
+ 	for (size_t i = 0; i < ARRAY_SIZE(shaderTypes); i++) {
+-		int count = (int)gpu->DebugGetShaderIDs(shaderTypes[i].type).size();
++		int count = (int)GPU_Synced()->DebugGetShaderIDs(shaderTypes[i].type).size();
+ 		AddTab(shaderTypes[i].name, StringFromFormat("%s (%d)", shaderTypes[i].name, count), [this, i](UI::LinearLayout *tabContent) {
+ 			if (g_Config.iGPUBackend == (int)GPUBackend::VULKAN && shaderTypes[i].type == SHADER_TYPE_PIPELINE) {
+ 				CollapsibleSection *pipelineAnalysisSection = tabContent->Add(new CollapsibleSection("Pipeline Analysis"));
+@@ -729,12 +729,12 @@ void ShaderViewScreen::CreateViews() {
+ 	LinearLayout *topbar = new LinearLayout(ORIENT_HORIZONTAL);
+ 	topbar->Add(new Choice(ImageID("I_CHEVRON_LEFT"), new LinearLayoutParams(ITEM_HEIGHT, ITEM_HEIGHT)))->OnClick.Handle<UIScreen>(this, &UIScreen::OnBack);
+ 	topbar->Add(new Choice(ImageID("I_FILE_COPY"), new LinearLayoutParams(ITEM_HEIGHT, ITEM_HEIGHT)))->OnClick.Add([this](UI::EventParams &e) {
+-		System_CopyStringToClipboard(gpu->DebugGetShaderString(id_, type_, SHADER_STRING_SHORT_DESC));
++		System_CopyStringToClipboard(GPU_Synced()->DebugGetShaderString(id_, type_, SHADER_STRING_SHORT_DESC));
+ 	});
+ 	topbar->Add(new Choice(dev->T("Copy source code"), ImageID("I_FILE_COPY"), new LinearLayoutParams(WRAP_CONTENT, ITEM_HEIGHT)))->OnClick.Add([this](UI::EventParams &e) {
+-		System_CopyStringToClipboard(gpu->DebugGetShaderString(id_, type_, SHADER_STRING_SOURCE_CODE));
++		System_CopyStringToClipboard(GPU_Synced()->DebugGetShaderString(id_, type_, SHADER_STRING_SOURCE_CODE));
+ 	});
+-	topbar->Add(new TextView(gpu->DebugGetShaderString(id_, type_, SHADER_STRING_SHORT_DESC), FLAG_DYNAMIC_ASCII | FLAG_WRAP_TEXT, false, new LinearLayoutParams(0.0f, Gravity::G_VCENTER)));
++	topbar->Add(new TextView(GPU_Synced()->DebugGetShaderString(id_, type_, SHADER_STRING_SHORT_DESC), FLAG_DYNAMIC_ASCII | FLAG_WRAP_TEXT, false, new LinearLayoutParams(0.0f, Gravity::G_VCENTER)));
+ 	topbar->SetRoundCorners();
+ 	layout->Add(topbar);
+ 
+@@ -747,7 +747,7 @@ void ShaderViewScreen::CreateViews() {
+ 	scroll->Add(lineLayout);
+ 
+ 	std::vector<std::string> lines;
+-	SplitString(gpu->DebugGetShaderString(id_, type_, SHADER_STRING_SOURCE_CODE), '\n', lines);
++	SplitString(GPU_Synced()->DebugGetShaderString(id_, type_, SHADER_STRING_SOURCE_CODE), '\n', lines);
+ 
+ 	for (const auto &line : lines) {
+ 		lineLayout->Add(new TextView(line, FLAG_DYNAMIC_ASCII | FLAG_WRAP_TEXT, true));
+@@ -757,7 +757,7 @@ void ShaderViewScreen::CreateViews() {
+ bool ShaderViewScreen::key(const KeyInput &ki) {
+ 	if (ki.flags & KeyInputFlags::CHAR) {
+ 		if (ki.unicodeChar == 'C' || ki.unicodeChar == 'c') {
+-			System_CopyStringToClipboard(gpu->DebugGetShaderString(id_, type_, SHADER_STRING_SHORT_DESC));
++			System_CopyStringToClipboard(GPU_Synced()->DebugGetShaderString(id_, type_, SHADER_STRING_SHORT_DESC));
+ 		}
+ 	}
+ 	return UIBaseDialogScreen::key(ki);
+diff --git a/UI/DisplayLayoutScreen.cpp b/UI/DisplayLayoutScreen.cpp
+index 27526057e8..9ababb261d 100644
+--- a/UI/DisplayLayoutScreen.cpp
++++ b/UI/DisplayLayoutScreen.cpp
+@@ -167,7 +167,7 @@ static void NotifyPostChanges() {
+ 	System_PostUIMessage(UIMessage::POSTSHADER_UPDATED);
+ 
+ 	if (gpu) {
+-		gpu->NotifyConfigChanged();
++		GPU_Synced()->NotifyConfigChanged();
+ 	}
+ }
+ 
+diff --git a/UI/EmuScreen.cpp b/UI/EmuScreen.cpp
+index 390cd43e66..cfaa7fb5e5 100644
+--- a/UI/EmuScreen.cpp
++++ b/UI/EmuScreen.cpp
+@@ -763,7 +763,7 @@ void EmuScreen::sendMessage(UIMessage message, const char *value) {
+ 		screenManager()->push(new GameSettingsScreen(gamePath_));
+ 	} else if (message == UIMessage::REQUEST_GPU_DUMP_NEXT_FRAME) {
+ 		if (gpu)
+-			gpu->DumpNextFrame();
++			GPU_Synced()->DumpNextFrame();
+ 	} else if (message == UIMessage::REQUEST_CLEAR_JIT) {
+ 		if (!bootPending_) {
+ 			currentMIPS->ClearJitCacheDeferred();
+@@ -891,7 +891,7 @@ void EmuScreen::ProcessVKey(VirtKey virtKey, bool down) {
+ 				return;
+ 			}
+ 			// Not opened right away, which would interrupt the game.
+-			gpu->GetRecorder()->RecordNextFrame([](const Path &dumpPath) {
++			GPU_Synced()->GetRecorder()->RecordNextFrame([](const Path &dumpPath) {
+ 				OnFrameDumpCreated(dumpPath, false);
+ 			});
+ 		}
+@@ -1904,7 +1904,7 @@ bool EmuScreen::ShouldRunEmulation(ScreenRenderMode mode) const {
+ // paused it can still be in non-buffered mode. Then it draws directly to the backbuffer, which isn't
+ // bound yet in PreRender.
+ static bool GPUIsBuffered() {
+-	FramebufferManagerCommon *framebufferManager = gpu->GetFramebufferManagerCommon();
++	FramebufferManagerCommon *framebufferManager = GPU_Synced()->GetFramebufferManagerCommon();
+ 	return !framebufferManager || framebufferManager->UseBufferedRendering();
+ }
+ 
+@@ -1930,7 +1930,7 @@ ScreenRenderFlags EmuScreen::PreRender(ScreenRenderMode mode) {
+ 			// Need to check for gpu here, we might be in reset.
+ 			const DisplayLayoutConfig &displayLayoutConfig = GameLayoutConfig();
+ 			// We run just the post shaders.
+-			gpu->PrepareCopyDisplayToOutput(displayLayoutConfig);
++			GPU_Synced()->PrepareCopyDisplayToOutput(displayLayoutConfig);
+ 			// Screens on top like reporting might want to take screenshots of existing framebuffers.
+ 			ScreenshotNotifyPostGameRender(screenManager()->getDrawContext());
+ 		}
+@@ -1962,14 +1962,14 @@ void EmuScreen::UpdateGameOutput() {
+ 		return;
+ 	}
+ 	if (!gameOnOutput_) {
+-		gpu->SetPresentationOutput(nullptr);
++		GPU_Synced()->SetPresentationOutput(nullptr);
+ 		return;
+ 	}
+ 	OutputParams params;
+ 	screenManager()->getDrawContext()->GetFramebufferDimensions(output->swapchain, &params.pixelWidth, &params.pixelHeight);
+ 	params.orientation = OutputOrientation(params.pixelWidth, params.pixelHeight);
+ 	gameOutputOrientation_ = params.orientation;
+-	gpu->SetPresentationOutput(&params);
++	GPU_Synced()->SetPresentationOutput(&params);
+ }
+ 
+ DeviceOrientation EmuScreen::GameLayoutOrientation() const {
+@@ -1992,7 +1992,7 @@ bool EmuScreen::renderOutput(const OutputDisplay &output) {
+ 	if (output.role != OutputRole::Game || !gameOnOutput_ || !PSP_IsInited()) {
+ 		return false;
+ 	}
+-	gpu->CopyDisplayToOutput(GameLayoutConfig());
++	GPU_Synced()->CopyDisplayToOutput(GameLayoutConfig());
+ 	return true;
+ }
+ 
+@@ -2021,7 +2021,7 @@ ScreenRenderFlags EmuScreen::render(ScreenRenderMode mode) {
+ 		if (gameOnOutput_) {
+ 			drawGameOnOutputMessage();
+ 		} else if (gpu) {
+-			gpu->CopyDisplayToOutput(displayLayoutConfig);
++			GPU_Synced()->CopyDisplayToOutput(displayLayoutConfig);
+ 		}
+ 		draw->SetViewport(viewport);
+ 		draw->SetScissorRect(0, 0, g_display.pixel_xres, g_display.pixel_yres);
+@@ -2056,7 +2056,7 @@ ScreenRenderFlags EmuScreen::render(ScreenRenderMode mode) {
+ 	if (gameOnOutput_) {
+ 		drawGameOnOutputMessage();
+ 	} else if (gpu) {
+-		gpu->CopyDisplayToOutput(displayLayoutConfig);
++		GPU_Synced()->CopyDisplayToOutput(displayLayoutConfig);
+ 	}
+ 
+ 	// Reset the viewport. Needed in case Cardboard or something similar was enabled.
+@@ -2143,7 +2143,7 @@ ScreenRenderFlags EmuScreen::RunEmulation(bool skipBufferEffects) {
+ 		}
+ 
+ 		if (gpu) {
+-			gpu->BeginHostFrame(displayLayoutConfig);
++			GPU_Synced()->BeginHostFrame(displayLayoutConfig);
+ 		}
+ 
+ 		// Freeze-frame functionality (loads a savestate on every frame). It's a savestate load
+@@ -2192,7 +2192,7 @@ ScreenRenderFlags EmuScreen::RunEmulation(bool skipBufferEffects) {
+ 				// If we're stepping, it's convenient not to clear the screen entirely, so we copy display to output.
+ 				// This won't work in non-buffered, but that's fine.
+ 				if (PSP_IsInited()) {
+-					gpu->SetCurFramebufferDirty(true);
++					GPU_Synced()->SetCurFramebufferDirty(true);
+ 				}
+ 			}
+ 			break;
+@@ -2210,8 +2210,8 @@ ScreenRenderFlags EmuScreen::RunEmulation(bool skipBufferEffects) {
+ 
+ 		if (gpu) {
+ 			// Run post processing and other passes.
+-			gpu->PrepareCopyDisplayToOutput(displayLayoutConfig);
+-			gpu->EndHostFrame();
++			GPU_Synced()->PrepareCopyDisplayToOutput(displayLayoutConfig);
++			GPU_Synced()->EndHostFrame();
+ 
+ 			// The right time to run this
+ 			if (ScreenshotNotifyPostGameRender(draw) && skipBufferEffects) {
+diff --git a/UI/ImDebugger/ImGe.cpp b/UI/ImDebugger/ImGe.cpp
+index dce7744a05..0ea27f750b 100644
+--- a/UI/ImDebugger/ImGe.cpp
++++ b/UI/ImDebugger/ImGe.cpp
+@@ -248,9 +248,9 @@ void DrawTexturesWindow(ImConfig &cfg, TextureCacheCommon *textureCache) {
+ 				replacementStateCounts[(int)ReplacementState::ACTIVE],
+ 				replacementStateCounts[(int)ReplacementState::CANCEL_INIT]);
+ 		}
+-		if (gpu->Videos().size()) {
++		if (GPU_Synced()->Videos().size()) {
+ 			if (ImGui::CollapsingHeader("Tracked video playback memory")) {
+-				for (auto &video : gpu->Videos()) {
++				for (auto &video : GPU_Synced()->Videos()) {
+ 					ImGui::Text("%08x: %d flips, size = %d", video.addr, video.flips, video.size);
+ 				}
+ 			}
+@@ -724,7 +724,7 @@ bool ImGeReadbackViewer::Draw(GPUCommon *gpuDebug, Draw::DrawContext *draw, floa
+ }
+ 
+ bool ImGeReadbackViewer::FormatValueAt(char *buf, size_t bufSize, int x, int y) const {
+-	FramebufferManagerCommon *fbMan = gpu->GetFramebufferManagerCommon();
++	FramebufferManagerCommon *fbMan = GPU_Synced()->GetFramebufferManagerCommon();
+ 	VirtualFramebuffer *vfb = GetVFB(fbMan);
+ 	if (!vfb || !vfb->fbo || !data_) {
+ 		snprintf(buf, bufSize, "N/A");
+@@ -1118,7 +1118,7 @@ void ImGeDebuggerWindow::NotifyStep() {
+ 		break;
+ 	}
+ 
+-	FramebufferManagerCommon *fbman = gpu->GetFramebufferManagerCommon();
++	FramebufferManagerCommon *fbman = GPU_Synced()->GetFramebufferManagerCommon();
+ 	if (fbman) {
+ 		rbViewer_.fbAddr = gstate.getFrameBufAddress();
+ 		rbViewer_.fbStride = gstate.FrameBufStride();
+@@ -1816,7 +1816,7 @@ void DrawImGeVertsWindow(ImConfig &cfg, ImControl &control, GPUCommon *gpu) {
+ 		ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_BordersV | ImGuiTableFlags_NoBordersInBody | ImGuiTableFlags_ScrollY;
+ 
+ 	if (ImGui::BeginTabBar("vertexmode", ImGuiTabBarFlags_None)) {
+-		auto state = gpu->GetGState();
++		auto state = GPU_Synced()->GetGState();
+ 		auto buildVertexTable = [&](bool transformed) {
+ 			// Let's see if it's fast enough to just do all this each frame.
+ 			GEPrimitiveType prim;
+@@ -1833,13 +1833,13 @@ void DrawImGeVertsWindow(ImConfig &cfg, ImControl &control, GPUCommon *gpu) {
+ 			}
+ 
+ 			GECommand cmd;
+-			int inputVertexCount = gpu->GetCurrentPrim(&prim, &cmd);
++			int inputVertexCount = GPU_Synced()->GetCurrentPrim(&prim, &cmd);
+ 
+ 			// TODO: If cmd is BOUNDING_BOX, actually test the bounding box here and show the result.
+ 
+ 			// This performs software transform, if transformed is checked. We might want to cache it? Although, it's only for a single draw...
+ 			TransformStats stats{};
+-			if (!gpu->GetCurrentDrawAsDebugVertices(cmd, prim, &prim, inputVertexCount, &vertices, &indices, &indexOffset, &stats, flags)) {
++			if (!GPU_Synced()->GetCurrentDrawAsDebugVertices(cmd, prim, &prim, inputVertexCount, &vertices, &indices, &indexOffset, &stats, flags)) {
+ 				inputVertexCount = 0;
+ 			}
+ 
+diff --git a/UI/NativeApp.cpp b/UI/NativeApp.cpp
+index 281ae096da..cbc19417e2 100644
+--- a/UI/NativeApp.cpp
++++ b/UI/NativeApp.cpp
+@@ -1212,7 +1212,7 @@ bool NativeInitGraphics(GraphicsContext *graphicsContext) {
+ 	if (gpu) {
+ 		PSP_CoreParameter().pixelWidth = g_display.pixel_xres;
+ 		PSP_CoreParameter().pixelHeight = g_display.pixel_yres;
+-		gpu->DeviceRestore(g_draw);
++		GPU_Synced()->DeviceRestore(g_draw);
+ 	}
+ 
+ 	if (imguiInited_) {
+@@ -1298,7 +1298,7 @@ void NativeShutdownGraphics(GraphicsContext *graphicsContext) {
+ 	g_iconCache.ClearTextures();
+ 
+ 	if (gpu) {
+-		gpu->DeviceLost();
++		GPU_Synced()->DeviceLost();
+ 	}
+ 
+ 	// The imgui context and the debugger outlive the graphics, so that their state survives Android
+@@ -1658,20 +1658,20 @@ bool HandleGlobalMessage(UIMessage message, const std::string &value) {
+ 	}
+ 	else if (message == UIMessage::GPU_DISPLAY_RESIZED) {
+ 		if (gpu) {
+-			gpu->NotifyDisplayResized();
++			GPU_Synced()->NotifyDisplayResized();
+ 		}
+ 		return true;
+ 	}
+ 	else if (message == UIMessage::GPU_RENDER_RESIZED) {
+ 		if (gpu) {
+ 			DisplayLayoutConfig &config = g_Config.GetDisplayLayoutConfig(g_display.GetDeviceOrientation());
+-			gpu->NotifyRenderResized(config);
++			GPU_Synced()->NotifyRenderResized(config);
+ 		}
+ 		return true;
+ 	}
+ 	else if (message == UIMessage::GPU_CONFIG_CHANGED) {
+ 		if (gpu) {
+-			gpu->NotifyConfigChanged();
++			GPU_Synced()->NotifyConfigChanged();
+ 		}
+ 		Reporting::UpdateConfig();
+ 		return true;

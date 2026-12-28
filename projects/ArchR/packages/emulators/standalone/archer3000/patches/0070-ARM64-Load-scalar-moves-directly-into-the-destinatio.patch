@@ -1,0 +1,119 @@
+From d36ce5b0f12004c44ddef6bb6c3d0c0e00335007 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sun, 27 Dec 2026 11:11:53 -0300
+Subject: [PATCH 70/83] ARM64: Load scalar moves directly into the destination
+ register
+
+When the source is only in the CPU context, load its bits once and leave it in memory. Keep the normal mapping if the following instruction reads it directly. Cover raw floating-point values, cross-bank copies, overwrites and reuse in the JIT harness.
+---
+ Core/MIPS/ARM64/Arm64IRCompALU.cpp    |  2 +-
+ Core/MIPS/ARM64/Arm64IRCompFPU.cpp    |  2 +-
+ Core/MIPS/ARM64/Arm64IRCompSystem.cpp |  4 ++++
+ Core/MIPS/ARM64/Arm64IRRegCache.cpp   | 30 +++++++++++++++++++++++++++
+ Core/MIPS/ARM64/Arm64IRRegCache.h     |  1 +
+ 5 files changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/Core/MIPS/ARM64/Arm64IRCompALU.cpp b/Core/MIPS/ARM64/Arm64IRCompALU.cpp
+index 2845622b61..5cec75923d 100644
+--- a/Core/MIPS/ARM64/Arm64IRCompALU.cpp
++++ b/Core/MIPS/ARM64/Arm64IRCompALU.cpp
+@@ -96,7 +96,7 @@ void Arm64JitBackend::CompIR_Assign(IRInst inst) {
+ 
+ 	switch (inst.op) {
+ 	case IROp::Mov:
+-		if (inst.dest != inst.src1) {
++		if (inst.dest != inst.src1 && !regs_.TryLoadMove(inst)) {
+ 			regs_.Map(inst);
+ 			MOV(regs_.R(inst.dest), regs_.R(inst.src1));
+ 		}
+diff --git a/Core/MIPS/ARM64/Arm64IRCompFPU.cpp b/Core/MIPS/ARM64/Arm64IRCompFPU.cpp
+index 3f495ba327..2f6a8859d3 100644
+--- a/Core/MIPS/ARM64/Arm64IRCompFPU.cpp
++++ b/Core/MIPS/ARM64/Arm64IRCompFPU.cpp
+@@ -87,7 +87,7 @@ void Arm64JitBackend::CompIR_FAssign(IRInst inst) {
+ 
+ 	switch (inst.op) {
+ 	case IROp::FMov:
+-		if (inst.dest != inst.src1) {
++		if (inst.dest != inst.src1 && !regs_.TryLoadMove(inst)) {
+ 			regs_.Map(inst);
+ 			fp_.FMOV(regs_.F(inst.dest), regs_.F(inst.src1));
+ 		}
+diff --git a/Core/MIPS/ARM64/Arm64IRCompSystem.cpp b/Core/MIPS/ARM64/Arm64IRCompSystem.cpp
+index cf44faf0d5..5a9d13cb05 100644
+--- a/Core/MIPS/ARM64/Arm64IRCompSystem.cpp
++++ b/Core/MIPS/ARM64/Arm64IRCompSystem.cpp
+@@ -352,6 +352,8 @@ void Arm64JitBackend::CompIR_Transfer(IRInst inst) {
+ 		break;
+ 
+ 	case IROp::FMovFromGPR:
++		if (regs_.TryLoadMove(inst))
++			break;
+ 		if (regs_.IsGPRImm(inst.src1) && regs_.GetGPRImm(inst.src1) == 0) {
+ 			regs_.MapFPR(inst.dest, MIPSMap::NOINIT);
+ 			fp_.MOVI2F(regs_.F(inst.dest), 0.0f, SCRATCH1);
+@@ -362,6 +364,8 @@ void Arm64JitBackend::CompIR_Transfer(IRInst inst) {
+ 		break;
+ 
+ 	case IROp::FMovToGPR:
++		if (regs_.TryLoadMove(inst))
++			break;
+ 		regs_.Map(inst);
+ 		fp_.FMOV(regs_.R(inst.dest), regs_.F(inst.src1));
+ 		break;
+diff --git a/Core/MIPS/ARM64/Arm64IRRegCache.cpp b/Core/MIPS/ARM64/Arm64IRRegCache.cpp
+index d46432d841..d4417e1378 100644
+--- a/Core/MIPS/ARM64/Arm64IRRegCache.cpp
++++ b/Core/MIPS/ARM64/Arm64IRRegCache.cpp
+@@ -305,6 +305,36 @@ ARM64Reg Arm64IRRegCache::MapGPR(IRReg mipsReg, MIPSMap mapFlags) {
+ 	return FromNativeReg(nreg);
+ }
+ 
++// A move can load the source bits directly into the destination. The
++// original register remains valid in memory if a later op needs it again.
++bool Arm64IRRegCache::TryLoadMove(IRInst inst) {
++	_dbg_assert_(inst.op == IROp::Mov || inst.op == IROp::FMov || inst.op == IROp::FMovFromGPR || inst.op == IROp::FMovToGPR);
++	const bool fromFloat = inst.op == IROp::FMov || inst.op == IROp::FMovToGPR;
++	const bool toFloat = inst.op == IROp::FMov || inst.op == IROp::FMovFromGPR;
++	if (inst.src1 >= 32 || inst.dest >= 32 || (!fromFloat && inst.src1 == 0) || (!toFloat && inst.dest == 0))
++		return false;
++
++	const IRReg src = fromFloat ? inst.src1 + 32 : inst.src1;
++	if (mr[src].loc != MIPSLoc::MEM)
++		return false;
++
++	// Keep the normal mapping if the next op can reuse it. An exit
++	// that only needs the value in memory doesn't require a register.
++	if (irIndex_ + 1 < irCount_) {
++		bool direct = false;
++		IRReadsFrom(GetIRMeta(irInsts_[irIndex_ + 1]), inst.src1, fromFloat ? 'F' : 'G', &direct);
++		if (direct)
++			return false;
++	}
++
++	const int offset = GetMipsRegOffset(src);
++	if (toFloat)
++		fp_->LDR(32, INDEX_UNSIGNED, MapFPR(inst.dest, MIPSMap::NOINIT), CTXREG, offset);
++	else
++		emit_->LDR(INDEX_UNSIGNED, MapGPR(inst.dest, MIPSMap::NOINIT), CTXREG, offset);
++	return true;
++}
++
+ ARM64Reg Arm64IRRegCache::MapGPR2(IRReg mipsReg, MIPSMap mapFlags) {
+ 	_dbg_assert_(IsValidGPR(mipsReg) && IsValidGPR(mipsReg + 1));
+ 
+diff --git a/Core/MIPS/ARM64/Arm64IRRegCache.h b/Core/MIPS/ARM64/Arm64IRRegCache.h
+index aa5c6b4367..4f652b1bd6 100644
+--- a/Core/MIPS/ARM64/Arm64IRRegCache.h
++++ b/Core/MIPS/ARM64/Arm64IRRegCache.h
+@@ -56,6 +56,7 @@ class Arm64IRRegCache : public IRNativeRegCacheBase {
+ 
+ 	// May fail and return INVALID_REG if it needs flushing.
+ 	Arm64Gen::ARM64Reg TryMapTempImm(IRReg reg);
++	bool TryLoadMove(IRInst inst);
+ 
+ 	// Returns an arm64 register containing the requested MIPS register.
+ 	Arm64Gen::ARM64Reg MapGPR(IRReg reg, MIPSMap mapFlags = MIPSMap::INIT);
+-- 
+2.56.1
+

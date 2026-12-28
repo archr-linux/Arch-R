@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Fri, 25 Dec 2026 22:50:47 -0300
+Subject: [PATCH 47/63] SAS: Share voice decoding and specialize only sample
+ accumulation
+
+
+diff --git a/Core/HW/SasAudio.cpp b/Core/HW/SasAudio.cpp
+index 552679b47c..e701b12621 100644
+--- a/Core/HW/SasAudio.cpp
++++ b/Core/HW/SasAudio.cpp
+@@ -601,12 +601,107 @@ static inline int EnvelopeGain(const ADSREnvelope &envelope) {
+ 	return (height + (1 << 14)) >> 15;
+ }
+ 
+-void SasInstance::MixVoice(SasVoice &voice) {
+-	MixVoiceImpl<true>(voice);
++template <bool mixSend>
++u32 SasInstance::MixSamples(SasVoice &voice, int delay, int voicePitch, u32 sampleFrac) {
++	const bool needsInterp = voicePitch != PSP_SAS_PITCH_BASE || (sampleFrac & PSP_SAS_PITCH_MASK) != 0;
++	const int initialGain = EnvelopeGain(voice.envelope);
++	const bool constant = voice.envelope.IsConstant();
++	const int volumeLeft = voice.volumeLeft;
++	const int volumeRight = voice.volumeRight;
++	const int effectLeft = voice.effectLeft;
++	const int effectRight = voice.effectRight;
++	// Keep the buffer addresses and loop bound in registers across stereo writes.
++	int *const mix = mixBuffer;
++	int *const send = sendBuffer;
++	const int end = grainSize;
++	int i = delay;
++#if PPSSPP_ARCH(ARM64_NEON) && PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID) && !defined(__AARCH64EB__)
++	// Precompute gains only for complete vectors. Bound the scratch space
++	// to a typical grain, leaving larger varying envelopes to the scalar loop.
++	int envelopeGains[256];
++	const int vectorCount = (end - i) & ~3;
++	if (needsInterp && vectorCount >= 4 && (constant || vectorCount <= (int)ARRAY_SIZE(envelopeGains))) {
++		if (!constant)
++			voice.envelope.GetGains(envelopeGains, vectorCount);
++
++		const int32x4_t volume = {volumeLeft, volumeRight, volumeLeft, volumeRight};
++		const int32x4_t effect = {effectLeft, effectRight, effectLeft, effectRight};
++		const u32 pitch = voicePitch;
++		const uint32x4_t start = {sampleFrac, sampleFrac + pitch, sampleFrac + 2 * pitch, sampleFrac + 3 * pitch};
++		const uint32x4_t mask = vdupq_n_u32(PSP_SAS_PITCH_MASK);
++		uint32x4_t fractions = vandq_u32(start, mask);
++
++		// Each lane needs two adjacent samples at its own source position.
++		// Read exactly those two, even at the end of the input buffer.
++		auto loadPair = [&](u32 pos) {
++			int32_t pair;
++			memcpy(&pair, mixTemp_ + (pos >> PSP_SAS_PITCH_BASE_SHIFT), sizeof(pair));
++			return pair;
++		};
++		auto accumulate = [](int *buf, int32x4_t stereo, int32x4_t gains) {
++			vst1q_s32(buf, vsraq_n_s32(vld1q_s32(buf), vmulq_s32(stereo, gains), 12));
++		};
++		for (; i + 3 < end; i += 4) {
++			const int32x4_t pairs = {
++				loadPair(sampleFrac), loadPair(sampleFrac + pitch),
++				loadPair(sampleFrac + 2 * pitch), loadPair(sampleFrac + 3 * pitch),
++			};
++			sampleFrac += 4 * pitch;
++
++			// Keep both fixed-point rounding steps in the scalar order.
++			const int32x4_t a = vshrq_n_s32(vshlq_n_s32(pairs, 16), 16);
++			const int32x4_t b = vshrq_n_s32(pairs, 16);
++			const int32x4_t delta = vmulq_s32(vsubq_s32(a, b), vreinterpretq_s32_u32(fractions));
++			const int32x4_t samples = vsubq_s32(a, vshrq_n_s32(delta, PSP_SAS_PITCH_BASE_SHIFT));
++			fractions = vandq_u32(vaddq_u32(fractions, vdupq_n_u32(4 * pitch)), mask);
++			const int32x4_t levels = constant ? vdupq_n_s32(initialGain) : vld1q_s32(envelopeGains + (i - delay));
++			const int32x4_t scaled = vrshrq_n_s32(vmulq_s32(samples, levels), 15);
++			const int32x4_t lo = vzip1q_s32(scaled, scaled);
++			const int32x4_t hi = vzip2q_s32(scaled, scaled);
++			accumulate(mix + i * 2, lo, volume);
++			accumulate(mix + i * 2 + 4, hi, volume);
++			if constexpr (mixSend) {
++				accumulate(send + i * 2, lo, effect);
++				accumulate(send + i * 2 + 4, hi, effect);
++			}
++		}
++	}
++#endif
++	for (; i < end; i++) {
++		const int16_t *s = mixTemp_ + (sampleFrac >> PSP_SAS_PITCH_BASE_SHIFT);
++
++		// Two-tap linear interpolation. The hardware does the same, unlike the PSX there's no bicubic lookup table etc.
++		int sample = s[0];
++		if (needsInterp) {
++			int f = sampleFrac & PSP_SAS_PITCH_MASK;
++			sample = s[0] - (((s[0] - s[1]) * f) >> PSP_SAS_PITCH_BASE_SHIFT);
++		}
++		sampleFrac += voicePitch;
++
++		int envelopeValue = initialGain;
++		if (!constant) {
++			envelopeValue = EnvelopeGain(voice.envelope);
++			voice.envelope.Step();
++		}
++
++		// We just scale by the envelope before we scale by volumes.
++		// Again, we round up by adding (1 << 14) first (*after* multiplying.)
++		sample = ((sample * envelopeValue) + (1 << 14)) >> 15;
++
++		// We mix into this 32-bit temp buffer and clip in a second loop
++		// Ideally, the shift right should be there too but for now I'm concerned about
++		// not overflowing.
++		mix[i * 2] += (sample * volumeLeft) >> 12;
++		mix[i * 2 + 1] += (sample * volumeRight) >> 12;
++		if constexpr (mixSend) {
++			send[i * 2] += sample * effectLeft >> 12;
++			send[i * 2 + 1] += sample * effectRight >> 12;
++		}
++	}
++	return sampleFrac;
+ }
+ 
+-template <bool mixSend>
+-void SasInstance::MixVoiceImpl(SasVoice &voice) {
++void SasInstance::MixVoice(SasVoice &voice, bool mixSend) {
+ 	switch (voice.type) {
+ 	case VOICETYPE_VAG:
+ 		if (voice.type == VOICETYPE_VAG && !voice.vagAddr)
+@@ -658,101 +753,10 @@ void SasInstance::MixVoiceImpl(SasVoice &voice) {
+ 			voice.envelope.Step();
+ 		}
+ 
+-		const bool needsInterp = voicePitch != PSP_SAS_PITCH_BASE || (sampleFrac & PSP_SAS_PITCH_MASK) != 0;
+-		const int initialGain = EnvelopeGain(voice.envelope);
+-		const bool constant = voice.envelope.IsConstant();
+-		const int volumeLeft = voice.volumeLeft;
+-		const int volumeRight = voice.volumeRight;
+-		const int effectLeft = voice.effectLeft;
+-		const int effectRight = voice.effectRight;
+-		// Keep the buffer addresses and loop bound in registers across stereo writes.
+-		int *const mix = mixBuffer;
+-		int *const send = sendBuffer;
+-		const int end = grainSize;
+-		int i = delay;
+-#if PPSSPP_ARCH(ARM64_NEON) && PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID) && !defined(__AARCH64EB__)
+-		// Precompute gains only for complete vectors. Bound the scratch space
+-		// to a typical grain, leaving larger varying envelopes to the scalar loop.
+-		int envelopeGains[256];
+-		const int vectorCount = (end - i) & ~3;
+-		if (needsInterp && vectorCount >= 4 && (constant || vectorCount <= (int)ARRAY_SIZE(envelopeGains))) {
+-			if (!constant)
+-				voice.envelope.GetGains(envelopeGains, vectorCount);
+-
+-			const int32x4_t volume = {volumeLeft, volumeRight, volumeLeft, volumeRight};
+-			const int32x4_t effect = {effectLeft, effectRight, effectLeft, effectRight};
+-			const u32 pitch = voicePitch;
+-			const uint32x4_t start = {sampleFrac, sampleFrac + pitch, sampleFrac + 2 * pitch, sampleFrac + 3 * pitch};
+-			const uint32x4_t mask = vdupq_n_u32(PSP_SAS_PITCH_MASK);
+-			uint32x4_t fractions = vandq_u32(start, mask);
+-
+-			// Each lane needs two adjacent samples at its own source position.
+-			// Read exactly those two, even at the end of the input buffer.
+-			auto loadPair = [&](u32 pos) {
+-				int32_t pair;
+-				memcpy(&pair, mixTemp_ + (pos >> PSP_SAS_PITCH_BASE_SHIFT), sizeof(pair));
+-				return pair;
+-			};
+-			auto accumulate = [](int *buf, int32x4_t stereo, int32x4_t gains) {
+-				vst1q_s32(buf, vsraq_n_s32(vld1q_s32(buf), vmulq_s32(stereo, gains), 12));
+-			};
+-			for (; i + 3 < end; i += 4) {
+-				const int32x4_t pairs = {
+-					loadPair(sampleFrac), loadPair(sampleFrac + pitch),
+-					loadPair(sampleFrac + 2 * pitch), loadPair(sampleFrac + 3 * pitch),
+-				};
+-				sampleFrac += 4 * pitch;
+-
+-				// Keep both fixed-point rounding steps in the scalar order.
+-				const int32x4_t a = vshrq_n_s32(vshlq_n_s32(pairs, 16), 16);
+-				const int32x4_t b = vshrq_n_s32(pairs, 16);
+-				const int32x4_t delta = vmulq_s32(vsubq_s32(a, b), vreinterpretq_s32_u32(fractions));
+-				const int32x4_t samples = vsubq_s32(a, vshrq_n_s32(delta, PSP_SAS_PITCH_BASE_SHIFT));
+-				fractions = vandq_u32(vaddq_u32(fractions, vdupq_n_u32(4 * pitch)), mask);
+-				const int32x4_t levels = constant ? vdupq_n_s32(initialGain) : vld1q_s32(envelopeGains + (i - delay));
+-				const int32x4_t scaled = vrshrq_n_s32(vmulq_s32(samples, levels), 15);
+-				const int32x4_t lo = vzip1q_s32(scaled, scaled);
+-				const int32x4_t hi = vzip2q_s32(scaled, scaled);
+-				accumulate(mix + i * 2, lo, volume);
+-				accumulate(mix + i * 2 + 4, hi, volume);
+-				if constexpr (mixSend) {
+-					accumulate(send + i * 2, lo, effect);
+-					accumulate(send + i * 2 + 4, hi, effect);
+-				}
+-			}
+-		}
+-#endif
+-		for (; i < end; i++) {
+-			const int16_t *s = mixTemp_ + (sampleFrac >> PSP_SAS_PITCH_BASE_SHIFT);
+-
+-			// Two-tap linear interpolation. The hardware does the same, unlike the PSX there's no bicubic lookup table etc.
+-			int sample = s[0];
+-			if (needsInterp) {
+-				int f = sampleFrac & PSP_SAS_PITCH_MASK;
+-				sample = s[0] - (((s[0] - s[1]) * f) >> PSP_SAS_PITCH_BASE_SHIFT);
+-			}
+-			sampleFrac += voicePitch;
+-
+-			int envelopeValue = initialGain;
+-			if (!constant) {
+-				envelopeValue = EnvelopeGain(voice.envelope);
+-				voice.envelope.Step();
+-			}
+-
+-			// We just scale by the envelope before we scale by volumes.
+-			// Again, we round up by adding (1 << 14) first (*after* multiplying.)
+-			sample = ((sample * envelopeValue) + (1 << 14)) >> 15;
+-
+-			// We mix into this 32-bit temp buffer and clip in a second loop
+-			// Ideally, the shift right should be there too but for now I'm concerned about
+-			// not overflowing.
+-			mix[i * 2] += (sample * volumeLeft) >> 12;
+-			mix[i * 2 + 1] += (sample * volumeRight) >> 12;
+-			if constexpr (mixSend) {
+-				send[i * 2] += sample * effectLeft >> 12;
+-				send[i * 2 + 1] += sample * effectRight >> 12;
+-			}
+-		}
++		if (mixSend)
++			sampleFrac = MixSamples<true>(voice, delay, voicePitch, sampleFrac);
++		else
++			sampleFrac = MixSamples<false>(voice, delay, voicePitch, sampleFrac);
+ 
+ 		voice.resampleHist[0] = mixTemp_[tempPos - 2];
+ 		voice.resampleHist[1] = mixTemp_[tempPos - 1];
+@@ -777,10 +781,7 @@ void SasInstance::Mix(u32 outAddr, u32 inAddr, int leftVol, int rightVol, bool m
+ 		SasVoice &voice = voices[v];
+ 		if (!voice.playing || voice.paused)
+ 			continue;
+-		if (mixSend)
+-			MixVoiceImpl<true>(voice);
+-		else
+-			MixVoiceImpl<false>(voice);
++		MixVoice(voice, mixSend);
+ 	}
+ 
+ 	// Apply mute if needed (note: we try to keep everything else identical to the non-muted case).
+diff --git a/Core/HW/SasAudio.h b/Core/HW/SasAudio.h
+index d7f7d6722c..0c4c2c650a 100644
+--- a/Core/HW/SasAudio.h
++++ b/Core/HW/SasAudio.h
+@@ -321,7 +321,7 @@ class SasInstance {
+ 	FILE *audioDump = nullptr;
+ 
+ 	void Mix(u32 outAddr, u32 inAddr, int leftVol, int rightVol, bool mute);
+-	void MixVoice(SasVoice &voice);
++	void MixVoice(SasVoice &voice, bool mixSend = true);
+ 
+ 	// Applies reverb to send buffer, according to waveformEffect.
+ 	void ApplyWaveformEffect();
+@@ -338,7 +338,7 @@ class SasInstance {
+ 
+ private:
+ 	template <bool mixSend>
+-	void MixVoiceImpl(SasVoice &voice);
++	u32 MixSamples(SasVoice &voice, int delay, int voicePitch, u32 sampleFrac);
+ 
+ 	SasReverb reverb_;
+ 	int grainSize = 0;

@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Douglas Teles <dga.teles@gmail.com>
+Date: Sat, 26 Dec 2026 19:43:34 -0300
+Subject: [PATCH 58/63] IR: Skip redundant masks on variable shifts and bounded
+ integer results
+
+
+diff --git a/Core/MIPS/IR/IRCompALU.cpp b/Core/MIPS/IR/IRCompALU.cpp
+index 61f96de403..e410f133c6 100644
+--- a/Core/MIPS/IR/IRCompALU.cpp
++++ b/Core/MIPS/IR/IRCompALU.cpp
+@@ -193,13 +193,15 @@ void IRFrontend::CompShiftVar(MIPSOpcode op, IROp shiftOp) {
+ 	MIPSGPReg rt = _RT;
+ 	MIPSGPReg rs = _RS;
+ 
+-	if (opts.optimizeForInterpreter) {
+-		// The interpreter already masks where needed, don't need to generate extra ops.
+-		ir.Write(shiftOp, rd, rt, rs);
+-	} else {
+-		ir.Write(IROp::AndConst, IRTEMP_0, rs, 0, (u32)31);
++	// AArch64 and x86-64 word shifts and rotates already use the low five bits.
++#if !PPSSPP_ARCH(ARM64) && !PPSSPP_ARCH(AMD64)
++	if (!opts.optimizeForInterpreter) {
++		ir.Write(IROp::AndConst, IRTEMP_0, rs, 0, 31);
+ 		ir.Write(shiftOp, rd, rt, IRTEMP_0);
++		return;
+ 	}
++#endif
++	ir.Write(shiftOp, rd, rt, rs);
+ }
+ 
+ void IRFrontend::Comp_ShiftType(MIPSOpcode op) {
+diff --git a/Core/MIPS/IR/IRPassSimplify.cpp b/Core/MIPS/IR/IRPassSimplify.cpp
+index 5e57f958f2..a1d406d622 100644
+--- a/Core/MIPS/IR/IRPassSimplify.cpp
++++ b/Core/MIPS/IR/IRPassSimplify.cpp
+@@ -1056,6 +1056,27 @@ bool IRMutatesDestGPR(const IRInstMeta &inst, int reg) {
+ 	return (inst.m.flags & IRFLAG_SRC3DST) != 0 && inst.m.types[0] == 'G' && inst.src3 == reg;
+ }
+ 
++// Only bits the preceding instruction can set need to survive an in-place AND.
++static bool RedundantMask(const IRInst &prev, const IRInst &mask) {
++	if (prev.dest != mask.dest)
++		return false;
++	switch (prev.op) {
++	case IROp::Slt:
++	case IROp::SltU:
++	case IROp::SltConst:
++	case IROp::SltUConst:
++		return (mask.constant & 1) != 0;
++	case IROp::Load8:
++		return (mask.constant & 0xFF) == 0xFF;
++	case IROp::Load16:
++		return (mask.constant & 0xFFFF) == 0xFFFF;
++	case IROp::AndConst:
++		return (prev.constant & ~mask.constant) == 0;
++	default:
++		return false;
++	}
++}
++
+ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
+ 	CONDITIONAL_DISABLE;
+ 	// Reused, to not allocate for every block (see IRApplyPasses).
+@@ -1403,9 +1424,11 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
+ 
+ 	for (const IRInst &inst : insts) {
+ 		// Simply skip any Mov 0, 0 instructions, since that's how we nuke one.
+-		if (inst.op != IROp::Mov || inst.dest != 0 || inst.src1 != 0) {
+-			out.Write(inst);
+-		}
++		if (inst.op == IROp::Mov && inst.dest == 0 && inst.src1 == 0)
++			continue;
++		if (inst.op == IROp::AndConst && inst.dest == inst.src1 && !out.GetInstructions().empty() && RedundantMask(out.GetInstructions().back(), inst))
++			continue;
++		out.Write(inst);
+ 	}
+ 
+ 	return logBlocks;

@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: itskenny0 <0@kenny.cat>
+Date: Sun, 6 Dec 2026 01:21:58 +0000
+Subject: [PATCH 08/41] Dead or Alive 2: fast vector maths on by default for
+ this game, a setting still overrides
+
+---
+ core/cfg/option.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/core/cfg/option.cpp b/core/cfg/option.cpp
+index 14c0351..f5c5c82 100644
+--- a/core/cfg/option.cpp
++++ b/core/cfg/option.cpp
+@@ -35,7 +35,7 @@ Option<bool, false> Sh4PairedFloatStore("Sh4PairedFloatStore", false);
+ Option<bool, false> Sh4Sq64Prefetch("Sh4Sq64Prefetch", false);
+ Option<bool, false> Sh4BranchState("Sh4BranchState", true);
+ Option<int, false> Sh4AuditJit("Sh4AuditJit", 0);
+-Option<bool, false> Sh4FastVector("Sh4FastVector", false);
++Option<bool, false> Sh4FastVector("Sh4FastVector", true);	// used only for Dead or Alive 2 (RDC-0140), see rec_arm64.cpp useFastVector()
+ Option<bool, false> Sh4VectorLanes("Sh4VectorLanes", false);
+ Option<bool, false> Sh4TwoEntryDispatch("Sh4TwoEntryDispatch", false);
+ Option<bool, false> Sh4FollowBranches("Sh4FollowBranches", false);

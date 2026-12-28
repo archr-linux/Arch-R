@@ -1,0 +1,485 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: itskenny0 <0@kenny.cat>
+Date: Thu, 10 Dec 2026 03:31:46 +0000
+Subject: [PATCH 12/41] Optional precise code change tracking from Deadcast:
+ code pages stay protected, only changed blocks are dropped, off by default
+
+---
+ core/cfg/option.cpp                    |   1 +
+ core/cfg/option.h                      |   3 +
+ core/hw/mem/addrspace.cpp              |   6 +-
+ core/hw/sh4/dyna/blockmanager.cpp      | 114 +++++++++++++++++++++++--
+ core/hw/sh4/dyna/blockmanager.h        |  22 +++++
+ core/hw/sh4/dyna/driver.cpp            |   1 +
+ core/hw/sh4/dyna/ngen.h                |   3 +
+ core/hw/sh4/dyna/ssa.cpp               |   7 +-
+ core/linux/common.cpp                  |  14 +++
+ core/rec-ARM64/rec_arm64.cpp           |  22 +++++
+ shell/libretro/libretro_core_options.h |  14 +++
+ shell/libretro/option.cpp              |   1 +
+ 12 files changed, 200 insertions(+), 8 deletions(-)
+
+diff --git a/core/cfg/option.cpp b/core/cfg/option.cpp
+index 2405fc1..bf0af78 100644
+--- a/core/cfg/option.cpp
++++ b/core/cfg/option.cpp
+@@ -26,6 +26,7 @@ namespace config {
+ // Dynarec
+ 
+ Option<bool> DynarecEnabled("Dynarec.Enabled", true);
++Option<bool> KeepCodeProtected("Dynarec.KeepCodeProtected", false);
+ Option<int> Sh4Clock("Sh4Clock", 200);
+ Option<int, false> Sh4IdleSkip("Sh4IdleSkip", 0);
+ #ifdef FLYCAST_A35_FIGHT_JIT
+diff --git a/core/cfg/option.h b/core/cfg/option.h
+index 6218dc6..cc69ee5 100644
+--- a/core/cfg/option.h
++++ b/core/cfg/option.h
+@@ -350,6 +350,9 @@ using OptionString = Option<std::string>;
+ // Dynarec
+ 
+ extern Option<bool> DynarecEnabled;
++// Pages of translated code stay protected after a write, only changed blocks are dropped
++// (blockmanager.cpp, from Deadcast). Applied at the next code cache reset.
++extern Option<bool> KeepCodeProtected;
+ #ifndef LIBRETRO
+ extern Option<int> Sh4Clock;
+ extern Option<int, false> Sh4IdleSkip;
+diff --git a/core/hw/mem/addrspace.cpp b/core/hw/mem/addrspace.cpp
+index c343ee5..5192cae 100644
+--- a/core/hw/mem/addrspace.cpp
++++ b/core/hw/mem/addrspace.cpp
+@@ -171,7 +171,11 @@ void DYNACALL writet(u32 addr, T data)
+ 		addr <<= (iirf & HANDLER_MAX);
+ 		addr >>= (iirf & HANDLER_MAX);
+ 
+-		*(T *)&((u8 *)ptr)[addr] = data;
++		// config::KeepCodeProtected: past the protection of a page of code (bm_CodeWrite)
++		if (unlikely(ptr == (void *)&mem_b[0]) && unlikely(bm_IsCodeLocked(addr)))
++			bm_CodeWrite(addr, sz, (u64)data);
++		else
++			*(T *)&((u8 *)ptr)[addr] = data;
+ 	}
+ 	else
+ 	{
+diff --git a/core/hw/sh4/dyna/blockmanager.cpp b/core/hw/sh4/dyna/blockmanager.cpp
+index fa7bfdb..f5f414e 100644
+--- a/core/hw/sh4/dyna/blockmanager.cpp
++++ b/core/hw/sh4/dyna/blockmanager.cpp
+@@ -6,6 +6,8 @@
+ #include <algorithm>
+ #include <set>
+ #include <map>
++#include <memory>
++#include <unordered_set>
+ #include "blockmanager.h"
+ #include "ngen.h"
+ 
+@@ -16,6 +18,7 @@
+ #include "hw/sh4/sh4_sched.h"
+ #include "hw/sh4/modules/mmu.h"
+ #include "oslib/virtmem.h"
++#include "cfg/option.h"
+ 
+ #if defined(__unix__) && defined(DYNA_OPROF)
+ #include <opagent.h>
+@@ -41,6 +44,29 @@ static bm_Map blkmap;
+ u32 protected_blocks;
+ u32 unprotected_blocks;
+ 
++// Keep code pages protected (config::KeepCodeProtected, from Deadcast). Upstream unprotects a page of
++// code for good on its first write, and every block compiled there afterwards checks its code each time
++// it runs. In this mode, without the MMU and with virtmem:
++// - A store of translated code that faults on a page of code is moved to its slow path for good
++//   (Sh4Dynarec::rewriteCodeStore); the slow path (addrspace::writet) writes past the protection
++//   through an unlocked mirror of RAM and throws away only the blocks whose bytes it changed
++//   (bm_CodeWrite). A store that changes nothing throws nothing away.
++// - Any other write (C++ code, DMA) throws the page's blocks away and unlocks it, without marking it
++//   unprotected: the next block compiled there locks it again. A page that does this more than
++//   FaultLimit times in a second goes back to upstream's way until the next cache reset.
++// - A page is unlocked when its last block goes.
++// - A word read into a constant that gets written is data from then on (dataWords).
++static bool keepProtected;
++u8 *bm_codeLocked;
++static u16 *pageFaults;
++static std::unordered_set<u32> dataWords;
++constexpr u16 FaultLimit = 100;
++
++bool bm_KeepCodeProtected()
++{
++	return keepProtected && !mmu_enabled() && addrspace::virtmemEnabled();
++}
++
+ #define FPCA(x) ((DynarecCodeEntryPtr&)p_sh4rcb->fpcb[(x>>1)&FPCB_MASK])
+ 
+ // addr must be a physical address
+@@ -265,6 +291,8 @@ void bm_DiscardBlock(RuntimeBlockInfo* block)
+ void bm_Periodical_1s()
+ {
+ 	bm_CleanupDeletedBlocks();
++	if (pageFaults != nullptr)
++		memset(pageFaults, 0, pageCount * sizeof(pageFaults[0]));
+ }
+ 
+ void bm_vmem_pagefill(void** ptr, u32 size_bytes)
+@@ -275,12 +303,11 @@ void bm_vmem_pagefill(void** ptr, u32 size_bytes)
+ 	}
+ }
+ 
+-void bm_Reset()
++// every page of RAM unlocked
++static void unlockAllRam()
+ {
+-	bm_CleanupDeletedBlocks();
+-	protected_blocks = 0;
+-	unprotected_blocks = 0;
+-
++	if (bm_codeLocked != nullptr)
++		memset(bm_codeLocked, 0, pageCount);
+ #ifndef __SWITCH__
+ 	if (addrspace::virtmemEnabled())
+ 	{
+@@ -306,9 +333,20 @@ void bm_Reset()
+ 	}
+ }
+ 
++void bm_Reset()
++{
++	bm_CleanupDeletedBlocks();
++	protected_blocks = 0;
++	unprotected_blocks = 0;
++	unlockAllRam();
++}
++
+ void bm_LockPage(u32 addr, u32 size)
+ {
+ 	addr = addr & (RAM_MASK - PAGE_MASK);
++	if (bm_KeepCodeProtected())
++		for (u32 offset = 0; offset < size; offset += PAGE_SIZE)
++			bm_codeLocked[(addr + offset) / PAGE_SIZE] = 1;
+ 	if (addrspace::virtmemEnabled())
+ 		virtmem::region_lock(addrspace::ram_base + 0x0C000000 + addr, size);
+ 	else
+@@ -318,6 +356,9 @@ void bm_LockPage(u32 addr, u32 size)
+ void bm_UnlockPage(u32 addr, u32 size)
+ {
+ 	addr = addr & (RAM_MASK - PAGE_MASK);
++	if (bm_codeLocked != nullptr)
++		for (u32 offset = 0; offset < size; offset += PAGE_SIZE)
++			bm_codeLocked[(addr + offset) / PAGE_SIZE] = 0;
+ 	if (addrspace::virtmemEnabled())
+ 		virtmem::region_unlock(addrspace::ram_base + 0x0C000000 + addr, size);
+ 	else
+@@ -328,6 +369,8 @@ void bm_ResetCache()
+ {
+ 	sh4Dynarec->reset();
+ 	addrspace::bm_reset();
++	const bool wasKeeping = keepProtected;
++	keepProtected = config::KeepCodeProtected;
+ 
+ 	for (const auto& it : blkmap)
+ 	{
+@@ -350,6 +393,14 @@ void bm_ResetCache()
+ 		blocks_per_page[i].clear();
+ 
+ 	memset(unprotected_pages, 0, pageCount);
++	dataWords.clear();
++	if (pageFaults != nullptr)
++		memset(pageFaults, 0, pageCount * sizeof(pageFaults[0]));
++	if (wasKeeping || keepProtected)
++		// no block left, so no page of code: every page unlocked
++		unlockAllRam();
++	else if (bm_codeLocked != nullptr)
++		memset(bm_codeLocked, 0, pageCount);
+ 
+ #ifdef DYNA_OPROF
+ 	if (oprofHandle)
+@@ -384,6 +435,8 @@ void bm_Init()
+ 	pageCount = RAM_SIZE_MAX / PAGE_SIZE;
+ 	unprotected_pages = new bool[pageCount];
+ 	blocks_per_page = new std::set<RuntimeBlockInfo*>[pageCount];
++	bm_codeLocked = new u8[pageCount]();
++	pageFaults = new u16[pageCount]();
+ 
+ #ifdef DYNA_OPROF
+ 	oprofHandle=op_open_agent();
+@@ -404,6 +457,10 @@ void bm_Term()
+ 	bm_Reset();
+ 	delete[] unprotected_pages;
+ 	delete[] blocks_per_page;
++	delete[] bm_codeLocked;
++	bm_codeLocked = nullptr;
++	delete[] pageFaults;
++	pageFaults = nullptr;
+ }
+ 
+ void bm_WriteBlockMap(const std::string& file)
+@@ -491,6 +548,9 @@ void RuntimeBlockInfo::Discard()
+ 		{
+ 			auto& block_list = blocks_per_page[(addr & RAM_MASK) / PAGE_SIZE];
+ 			block_list.erase(this);
++			// config::KeepCodeProtected: a page is locked while it holds a protected block, no longer
++			if (block_list.empty() && bm_IsCodeLocked(addr))
++				bm_UnlockPage(addr);
+ 		}
+ 	}
+ }
+@@ -530,7 +590,10 @@ void bm_RamWriteAccess(u32 addr)
+ 	if (unprotected_pages[addr / PAGE_SIZE])
+ 		return;
+ 
+-	unprotected_pages[addr / PAGE_SIZE] = true;
++	// config::KeepCodeProtected: the next block compiled there locks the page again, unless the page
++	// keeps being written this way
++	if (!bm_KeepCodeProtected() || ++pageFaults[addr / PAGE_SIZE] > FaultLimit)
++		unprotected_pages[addr / PAGE_SIZE] = true;
+ 	bm_UnlockPage(addr);
+ 	std::set<RuntimeBlockInfo*>& block_list = blocks_per_page[addr / PAGE_SIZE];
+ 	if (!block_list.empty())
+@@ -545,6 +608,45 @@ void bm_RamWriteAccess(u32 addr)
+ 	}
+ }
+ 
++bool bm_StoreToSlowPath(void *p)
++{
++	if (!bm_KeepCodeProtected())
++		return false;
++	const u32 offset = bm_getRamOffset(p);
++	return offset != (u32)-1 && bm_IsCodeLocked(offset) && !unprotected_pages[offset / PAGE_SIZE];
++}
++
++bool bm_IsDataWord(u32 offset)
++{
++	return !dataWords.empty() && dataWords.count((offset & RAM_MASK) & ~3u) != 0;
++}
++
++void bm_CodeWrite(u32 offset, u32 size, u64 data)
++{
++	offset &= RAM_MASK;
++	if (memcmp(&mem_b[offset], &data, size) == 0)
++		return;
++	// through the RAM's next mirror, which is never locked
++	memcpy(&mem_b[RAM_SIZE + offset], &data, size);
++	const auto touched = [&](u32 addr, u32 bytes) { return addr < offset + size && addr + bytes > offset; };
++	std::vector<RuntimeBlockInfo*> stale;
++	for (u32 page = offset / PAGE_SIZE; page <= (offset + size - 1) / PAGE_SIZE; page++)
++		for (RuntimeBlockInfo *block : blocks_per_page[page])
++		{
++			bool hit = touched(block->addr & RAM_MASK, block->sh4_code_size);
++			for (const auto& [addr, bytes] : block->constReads)
++				if (touched(addr, bytes))
++				{
++					dataWords.insert(addr & ~3u);
++					hit = true;
++				}
++			if (hit && std::find(stale.begin(), stale.end(), block) == stale.end())
++				stale.push_back(block);
++		}
++	for (RuntimeBlockInfo *block : stale)
++		bm_DiscardBlock(block);
++}
++
+ u32 bm_getRamOffset(void *p)
+ {
+ #ifndef __SWITCH__
+diff --git a/core/hw/sh4/dyna/blockmanager.h b/core/hw/sh4/dyna/blockmanager.h
+index 11f7c2e..07bf51f 100644
+--- a/core/hw/sh4/dyna/blockmanager.h
++++ b/core/hw/sh4/dyna/blockmanager.h
+@@ -48,6 +48,9 @@ struct RuntimeBlockInfo
+ 	bool read_only;
+ 	// The conditional branch that ends the block targets the block's own start
+ 	bool self_loop;
++	// RAM read at compile time outside the block's own code (folded constants, skipped branches):
++	// offset and size. With config::KeepCodeProtected a write there throws the block away too.
++	std::vector<std::pair<u32, u32>> constReads;
+ 
+ 	std::vector<shil_opcode> oplist;
+ 	//predecessors references
+@@ -100,6 +103,20 @@ static inline bool bm_IsRamPageProtected(u32 addr)
+ 
+ bool bm_RamWriteAccess(void *p);
+ void bm_RamWriteAccess(u32 addr);
++// config::KeepCodeProtected (from Deadcast): pages of code stay protected after a write, and only the
++// blocks whose code (or folded constants) changed are thrown away. Latched at each cache reset.
++bool bm_KeepCodeProtected();
++// whether a store faulting at p on protected code should be moved to its slow path for good
++bool bm_StoreToSlowPath(void *p);
++// a store past the protection of a page of code (addrspace::writet): written through an unlocked
++// mirror, the blocks whose bytes it changes are thrown away
++void bm_CodeWrite(u32 offset, u32 size, u64 data);
++// a RAM word written as data next to code: never folded into a constant again
++bool bm_IsDataWord(u32 offset);
++extern u8 *bm_codeLocked;
++static inline bool bm_IsCodeLocked(u32 offset) {
++	return bm_codeLocked != nullptr && bm_codeLocked[(offset & RAM_MASK) / PAGE_SIZE] != 0;
++}
+ void bm_LockPage(u32 addr, u32 size = PAGE_SIZE);
+ void bm_UnlockPage(u32 addr, u32 size = PAGE_SIZE);
+ u32 bm_getRamOffset(void *p);
+@@ -110,6 +127,11 @@ inline static bool bm_RamWriteAccess(void *p) {
+ 	return false;
+ }
+ inline static void bm_RamWriteAccess(u32 addr) {}
++inline static bool bm_KeepCodeProtected() { return false; }
++inline static bool bm_StoreToSlowPath(void *p) { return false; }
++inline static void bm_CodeWrite(u32 offset, u32 size, u64 data) {}
++inline static bool bm_IsDataWord(u32 offset) { return false; }
++static inline bool bm_IsCodeLocked(u32 offset) { return false; }
+ inline static void bm_LockPage(u32 addr, u32 size = PAGE_SIZE) {}
+ inline static void bm_UnlockPage(u32 addr, u32 size = PAGE_SIZE) {}
+ inline static u32 bm_getRamOffset(void *p) {
+diff --git a/core/hw/sh4/dyna/driver.cpp b/core/hw/sh4/dyna/driver.cpp
+index 84f807c..3243b11 100644
+--- a/core/hw/sh4/dyna/driver.cpp
++++ b/core/hw/sh4/dyna/driver.cpp
+@@ -109,6 +109,7 @@ bool RuntimeBlockInfo::Setup(u32 rpc,fpscr_t rfpu_cfg)
+ 	code=0;
+ 	has_jcond=false;
+ 	self_loop = false;
++	constReads.clear();
+ 	BranchBlock = NullAddress;
+ 	NextBlock = NullAddress;
+ 	BlockType = BET_SCL_Intr;
+diff --git a/core/hw/sh4/dyna/ngen.h b/core/hw/sh4/dyna/ngen.h
+index de50ba1..d25aa51 100644
+--- a/core/hw/sh4/dyna/ngen.h
++++ b/core/hw/sh4/dyna/ngen.h
+@@ -99,6 +99,9 @@ public:
+ 	// Rewrite the memory access at host PC address 'faultAddress'. This fast memory access failed and should be rewritten
+ 	// to use mem access handlers.
+ 	virtual bool rewrite(host_context_t& context, void *faultAddress) = 0;
++	// config::KeepCodeProtected: a fast store of translated code faulted on a protected page of code.
++	// Move it to its slow path for good (as rewrite does) if it is one, else return false.
++	virtual bool rewriteCodeStore(host_context_t& context, void *faultAddress) { return false; }
+ 	// Allocate a new block information structure.
+ 	virtual RuntimeBlockInfo *allocateBlock() {
+ 		return new RuntimeBlockInfo();
+diff --git a/core/hw/sh4/dyna/ssa.cpp b/core/hw/sh4/dyna/ssa.cpp
+index 85c1fdf..069385f 100644
+--- a/core/hw/sh4/dyna/ssa.cpp
++++ b/core/hw/sh4/dyna/ssa.cpp
+@@ -496,8 +496,11 @@ void SSAOptimizer::ConstPropPass()
+ 					void *ptr;
+ 					bool isRam;
+ 					u32 paddr;
+-					if (rdv_readMemImmediate(op.rs1._imm, op.size, ptr, isRam, paddr, block) && isRam)
++					if (rdv_readMemImmediate(op.rs1._imm, op.size, ptr, isRam, paddr, block) && isRam
++							&& !bm_IsDataWord(paddr))
+ 					{
++						// config::KeepCodeProtected: a write there must throw this block away too
++						block->constReads.emplace_back(paddr & RAM_MASK, (u32)op.size);
+ 						u32 v;
+ 						switch (op.size)
+ 						{
+@@ -980,6 +983,8 @@ bool SSAOptimizer::skipSingleBranchTarget(u32& addr, bool updateCycles)
+ 		if (disp == 0)
+ 			// infiniloop
+ 			break;
++		// config::KeepCodeProtected: the block now depends on this branch and its delay slot
++		block->constReads.emplace_back(addr & RAM_MASK, 4);
+ 		addr += disp;
+ 		if (updateCycles)
+ 		{
+diff --git a/core/linux/common.cpp b/core/linux/common.cpp
+index 7bd1327..33618a6 100644
+--- a/core/linux/common.cpp
++++ b/core/linux/common.cpp
+@@ -46,6 +46,20 @@ void fault_handler(int sn, siginfo_t * si, void *segfault_ctx)
+ 	if (memwatch::writeAccess(si->si_addr))
+ 		return;
+ 	// code protection in RAM
++#if FEAT_SHREC == DYNAREC_JIT
++	// config::KeepCodeProtected: a store of translated code next to code goes to its slow path for good,
++	// which writes past the protection (bm_CodeWrite)
++	if (bm_StoreToSlowPath(si->si_addr))
++	{
++		host_context_t ctx;
++		context_from_segfault(&ctx, segfault_ctx);
++		if (sh4Dynarec->rewriteCodeStore(ctx, si->si_addr))
++		{
++			context_to_segfault(&ctx, segfault_ctx);
++			return;
++		}
++	}
++#endif
+ 	if (bm_RamWriteAccess(si->si_addr))
+ 		return;
+ 	// texture protection in VRAM
+diff --git a/core/rec-ARM64/rec_arm64.cpp b/core/rec-ARM64/rec_arm64.cpp
+index 8497a4c..202a323 100644
+--- a/core/rec-ARM64/rec_arm64.cpp
++++ b/core/rec-ARM64/rec_arm64.cpp
+@@ -3254,6 +3254,9 @@ private:
+ 		u32 addr;
+ 		if (!rdv_writeMemImmediate(op.rs1._imm, op.size, ptr, isram, addr, block))
+ 			return false;
++		// config::KeepCodeProtected: RAM stores take the fast path, whose fault on code can be rewritten
++		if (isram && bm_KeepCodeProtected())
++			return false;
+ 
+ 		if (isram)
+ 		{
+@@ -3652,6 +3655,25 @@ public:
+ 		context.pc = (uintptr_t)::handleException;
+ 	}
+ 
++	bool rewriteCodeStore(host_context_t &context, void *faultAddress) override
++	{
++		if (codeBuffer == nullptr)
++			return false;
++		const u32 *code_ptr = (const u32 *)CC_RX2RW(context.pc);
++		if ((const u8 *)code_ptr < (const u8 *)codeBuffer->getBase()
++				|| (const u8 *)code_ptr >= (const u8 *)codeBuffer->getBase() + codeBuffer->getSize())
++			return false;
++		// only the register-offset stores of the fast memory path (GenWriteMemoryFast), which rewrite() handles
++		const u32 masked = *code_ptr & 0xFFE0EC00;
++		bool fastStore = masked == 0x38206800 || masked == 0x78206800 || masked == 0xB8206800 || masked == 0xF8206800;
++#ifdef FLYCAST_A35_FIGHT_JIT
++		fastStore = fastStore || masked == 0xFC206800;
++#endif
++		if (!fastStore)
++			return false;
++		return rewrite(context, faultAddress);
++	}
++
+ 	bool rewrite(host_context_t &context, void *faultAddress) override
+ 	{
+ 		constexpr u32 STR_LDR_MASK = 0xFFE0EC00;
+diff --git a/shell/libretro/libretro_core_options.h b/shell/libretro/libretro_core_options.h
+index 8d14807..67ff66d 100644
+--- a/shell/libretro/libretro_core_options.h
++++ b/shell/libretro/libretro_core_options.h
+@@ -710,6 +710,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       },
+       "disabled",
+    },
++   {
++      CORE_OPTION_NAME "_keep_code_protected",
++      "Precise Code Change Tracking (Restart Required)",
++      NULL,
++      "When a game writes into memory next to its own program code, only the translated code that really changed is thrown away, and the code around it keeps running at full speed. Normally the whole 4 KB page loses that speed for good. Helps games that keep data next to code. Experimental - if a game crashes or acts oddly, turn this off. Also applies after loading a save state.",
++      NULL,
++      "performance",
++      {
++         { "disabled", NULL },
++         { "enabled",  NULL },
++         { NULL, NULL },
++      },
++      "disabled",
++   },
+    {
+       CORE_OPTION_NAME "_widescreen_cheats",
+       "Widescreen Cheats (Restart Required)",
+diff --git a/shell/libretro/option.cpp b/shell/libretro/option.cpp
+index 55420e1..73015ca 100644
+--- a/shell/libretro/option.cpp
++++ b/shell/libretro/option.cpp
+@@ -24,6 +24,7 @@ namespace config {
+ // Dynarec
+ 
+ Option<bool> DynarecEnabled("", true);
++Option<bool> KeepCodeProtected(CORE_OPTION_NAME "_keep_code_protected", false);
+ IntOption Sh4Clock(CORE_OPTION_NAME "_sh4clock", 200);
+ 
+ // General
