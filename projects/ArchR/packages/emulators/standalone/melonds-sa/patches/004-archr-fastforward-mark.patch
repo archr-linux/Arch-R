@@ -1,0 +1,82 @@
+Arch R: keep /run/archr/fastforward while the game runs faster than normal
+
+Same file and meaning as RetroArch's 0016-archr-fastforward-mark.patch:
+archr-perf-probe leaves the seconds it exists out of a game's measure, so
+the ajuste-cpu module does not learn a clock from sped-up play.
+
+Faster than normal is the emulation loop's frame rate above the target:
+fast-forward (held, or the toggle on hotkey + R2 here) or the frame limiter
+off. Slow motion is not. Checked on each frame, false while paused and when
+the loop ends; only a change touches the file, errors are ignored.
+
+diff --git a/src/frontend/qt_sdl/EmuThread.cpp b/src/frontend/qt_sdl/EmuThread.cpp
+index 514d135..72a36b4 100755
+--- a/src/frontend/qt_sdl/EmuThread.cpp
++++ b/src/frontend/qt_sdl/EmuThread.cpp
+@@ -27,6 +27,11 @@
+ #include <algorithm>
+ 
+ #include <SDL2/SDL.h>
++#if defined(__linux__) && !defined(__ANDROID__)
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
+ 
+ #include "main.h"
+ 
+@@ -61,6 +66,30 @@
+ 
+ using namespace melonDS;
+ 
++// Arch R: /run/archr/fastforward exists while the game runs faster than
++// normal (fast-forward, or the frame limiter off), so the system's per-game
++// measure (archr-perf-probe) leaves those seconds out. The emulation loop
++// calls it on each frame, with false while paused and when it ends; only a
++// change touches the file, and a failure to write it is ignored.
++static void archrFastForwardMark(bool on)
++{
++    static bool marked = false;
++    if (on == marked)
++        return;
++    marked = on;
++#if defined(__linux__) && !defined(__ANDROID__)
++    if (on)
++    {
++        mkdir("/run/archr", 0755);
++        int fd = open("/run/archr/fastforward", O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
++        if (fd >= 0)
++            close(fd);
++    }
++    else
++        unlink("/run/archr/fastforward");
++#endif
++}
++
+ 
+ EmuThread::EmuThread(EmuInstance* inst, QObject* parent) : QThread(parent)
+ {
+@@ -398,6 +427,7 @@ void EmuThread::run()
+             else if (fastforward) emuInstance->curFPS = emuInstance->fastForwardFPS;
+             else if (!emuInstance->doLimitFPS && !emuInstance->doAudioSync) emuInstance->curFPS = 1000.0;
+             else emuInstance->curFPS = emuInstance->targetFPS;
++            archrFastForwardMark(emuInstance->curFPS > emuInstance->targetFPS);
+ 
+             if (emuInstance->audioDSiVolumeSync && emuInstance->nds->ConsoleType == 1)
+             {
+@@ -464,6 +494,7 @@ void EmuThread::run()
+         else
+         {
+             // paused
++            archrFastForwardMark(false);
+             nframes = 0;
+             lastTime = SDL_GetPerformanceCounter() * perfCountsSec;
+             lastMeasureTime = lastTime;
+@@ -480,6 +511,7 @@ void EmuThread::run()
+ 
+         handleMessages();
+     }
++    archrFastForwardMark(false);
+ }
+ 
+ void EmuThread::sendMessage(Message msg)

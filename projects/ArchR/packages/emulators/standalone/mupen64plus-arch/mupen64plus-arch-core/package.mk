@@ -9,7 +9,8 @@ PKG_VERSION="5340dafcc0f5e8284057ab931dd5c66222d3d49e"
 # 2: start_mupen64plus.sh extracts .7z games.
 # 3: Conker's Bad Fur Day opens with glide64mk2 (GLideN64 aborts it).
 # 4: start_mupen64plus.sh: ParaLLEl-RDP (Vulkan) as an optional plugin.
-PKG_REV="4"
+# 5: the fast-forward mark for the system's per-game measure (patch 001).
+PKG_REV="5"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://github.com/mupen64plus/mupen64plus-core"
 PKG_URL="https://github.com/mupen64plus/mupen64plus-core/archive/${PKG_VERSION}.tar.gz"

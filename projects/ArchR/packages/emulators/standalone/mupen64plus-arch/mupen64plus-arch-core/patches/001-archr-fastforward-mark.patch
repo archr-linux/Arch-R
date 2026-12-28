@@ -1,0 +1,77 @@
+Arch R: keep /run/archr/fastforward while the game runs faster than normal
+
+Same file and meaning as RetroArch's 0016-archr-fastforward-mark.patch:
+archr-perf-probe leaves the seconds it exists out of a game's measure, so
+the ajuste-cpu module does not learn a clock from sped-up play.
+
+Faster than normal is the held fast-forward hotkey (main_set_fastforward,
+250%), a speed raised above 100% (Speed Up) or the speed limiter off.
+new_vi() checks it on each frame and main_run() removes the file when the
+game ends; only a change touches it, errors are ignored.
+
+diff --git a/src/main/main.c b/src/main/main.c
+index 1a0b28f..a057177 100644
+--- a/src/main/main.c
++++ b/src/main/main.c
+@@ -35,6 +35,11 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#if defined(__linux__) && !defined(__ANDROID__)
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
+ 
+ #define M64P_CORE_PROTOTYPES 1
+ #include "api/callbacks.h"
+@@ -1063,6 +1068,33 @@ static void pause_loop(void)
+ 
+ /* called on vertical interrupt.
+  * Allow the core to perform various things */
++/* Arch R: /run/archr/fastforward exists while the game runs faster than
++ * normal (the fast-forward hotkey, a speed above 100% or the speed limiter
++ * off), so the system's per-game measure (archr-perf-probe) leaves those
++ * seconds out. new_vi() calls it on each frame and main_run() when the game
++ * ends; only a change touches the file, and a failure to write it is
++ * ignored. */
++static void archr_fastforward_mark(int on)
++{
++    static int marked = 0;
++    on = on ? 1 : 0;
++    if (on == marked)
++        return;
++    marked = on;
++#if defined(__linux__) && !defined(__ANDROID__)
++    if (on)
++    {
++        int fd;
++        mkdir("/run/archr", 0755);
++        fd = open("/run/archr/fastforward", O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
++        if (fd >= 0)
++            close(fd);
++    }
++    else
++        unlink("/run/archr/fastforward");
++#endif
++}
++
+ void new_vi(void)
+ {
+ #if defined(PROFILE)
+@@ -1073,6 +1105,7 @@ void new_vi(void)
+ 
+     apply_speed_limiter();
+     main_check_inputs();
++    archr_fastforward_mark(l_SpeedFactor > 100 || !l_MainSpeedLimit);
+ 
+     pause_loop();
+ 
+@@ -1971,6 +2004,7 @@ m64p_error main_run(void)
+     poweron_device(&g_dev);
+     pif_bootrom_hle_execute(&g_dev.r4300);
+     run_device(&g_dev);
++    archr_fastforward_mark(0);
+ 
+     /* now begin to shut down */
+ #ifdef WITH_LIRC

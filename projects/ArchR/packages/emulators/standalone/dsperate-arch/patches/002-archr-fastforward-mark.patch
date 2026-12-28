@@ -1,0 +1,65 @@
+Arch R: keep /run/archr/fastforward while the game runs faster than normal
+
+Same file and meaning as RetroArch's 0016-archr-fastforward-mark.patch:
+archr-perf-probe leaves the seconds it exists out of a game's measure, so
+the ajuste-cpu module does not learn a clock from sped-up play.
+
+Faster than normal is fast forward (held, mod + R2 by default, or the
+toggle; the fast boot counts too), the limiter off, or emu.speed above the
+console's rate. The frame loop checks it on each frame, false while paused
+and when run() ends; only a change touches the file, errors are ignored.
+
+diff --git a/src/frontend/sdl/main.cpp b/src/frontend/sdl/main.cpp
+index e297bc1..1119f52 100644
+--- a/src/frontend/sdl/main.cpp
++++ b/src/frontend/sdl/main.cpp
+@@ -1763,6 +1763,25 @@ std::vector<std::string> firmware_command_line(int argc, char** argv, int rom_ar
+ }
+ }
+ 
++// Arch R: /run/archr/fastforward exists while the game runs faster than
++// normal (fast forward, the limiter off, or a speed above the console's), so
++// the system's per-game measure (archr-perf-probe) leaves those seconds out.
++// The frame loop calls it on each frame, with false while paused and when
++// run() ends; only a change touches the file, and a failure to write
++// it is ignored.
++static void archr_fastforward_mark(bool on) {
++  static bool marked = false;
++  if (on == marked) return;
++  marked = on;
++  if (on) {
++    mkdir("/run/archr", 0755);
++    const int fd = open("/run/archr/fastforward", O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
++    if (fd >= 0) close(fd);
++  } else {
++    unlink("/run/archr/fastforward");
++  }
++}
++
+ static int run(int argc, char** argv) {
+   if (g_startup.start == 0) g_startup.start = boot_seconds();
+   ++g_run_gen;
+@@ -5166,6 +5185,7 @@ sdl_ready:
+       }
+     }
+     if (paused) {
++      archr_fastforward_mark(false);
+       // Nothing runs behind the menu, so composite only on a change.
+       pump_menu();
+       update_backlight(menu.open());
+@@ -5424,6 +5444,7 @@ sdl_ready:
+       fast = false;
+     }
+     rt_budget.set_unpaced(fast || limiter_off, verbose());
++    archr_fastforward_mark(fast || limiter_off || base_scale > 1.01);
+     if (fast != was_fast) {
+       was_fast = fast;
+       pacer.reset();
+@@ -6276,6 +6297,7 @@ sdl_ready:
+                    static_cast<double>(ps.wait_ns) / 1e6, static_cast<unsigned long long>(ps.long_waits));
+     ds::handoff::report(stderr);
+   }
++  archr_fastforward_mark(false);
+   log.close();
+   ds::prof::report();
+   lid.close();
