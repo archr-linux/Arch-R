@@ -154,6 +154,37 @@ if [ -f "${BOOT}/dtbs/rk3326-gameconsole-r36s.dtb" ]; then
   fi
 fi
 
+# Original image layout with a panel overlay from the generator: the
+# overlay is made from the console's R36S device tree, but the stock
+# U-Boot of some boards (an R36S V22 2545, issue #133) now and then reads
+# the board as an ODROID-GO Super (hwrev v10-go3), and boot.ini then picks
+# that device tree: a rotated or black screen, other buttons. While this
+# boot runs as the R36S (the right reading), the active extlinux.conf gets
+# its FDT line pinned to the R36S device tree, but only when that line is
+# still the commented default (a device tree the user chose stays).
+R36S=rk3326-gameconsole-r36s
+conf="${BOOT}/extlinux/extlinux.conf"
+if [ -f "${BOOT}/dtbs/${R36S}.dtb" ] && [ -f "${BOOT}/overlays/mipi-panel.dtbo" ] &&
+   [ -f "${conf}" ] &&
+   [ "$(tr -d '\0' <"${ROOT}/proc/device-tree/model" 2>/dev/null)" = "Game Console R36S" ] &&
+   ! grep -Eq '^[[:space:]]*FDT[[:space:]]' "${conf}" &&
+   grep -Eq '^[[:space:]]*#[[:space:]]*FDT[[:space:]]+/dtbs/your-custom-devicetree\.dtb[[:space:]]*$' "${conf}"; then
+  if sed -E 's|^([[:space:]]*)#[[:space:]]*FDT[[:space:]]+/dtbs/your-custom-devicetree\.dtb[[:space:]]*$|\1FDT /dtbs/'"${R36S}"'.dtb|' \
+       "${conf}" >"${conf}.new" 2>/dev/null &&
+     [ "$(wc -l <"${conf}.new")" = "$(wc -l <"${conf}")" ] &&
+     [ "$(grep -Ec '^[[:space:]]*FDT /dtbs/'"${R36S}"'\.dtb$' "${conf}.new")" = 1 ]; then
+    sync
+    mv -f "${conf}.new" "${conf}"
+    sync
+    log "FDT pinned to ${R36S}.dtb in ${conf} (panel overlay present)"
+    CHANGED=1
+  else
+    rm -f "${conf}.new" 2>/dev/null
+    log "ERROR: pinning the FDT in ${conf} failed, kept as it was"
+    FAILED=1
+  fi
+fi
+
 # Kernel command line: images until 2026-12 carry "nowatchdog", which keeps
 # the soft and hard lockup detectors off until the sysctl turns them on
 # (zz-archr-lockup.conf); a lockup in that window never panics, and only a
