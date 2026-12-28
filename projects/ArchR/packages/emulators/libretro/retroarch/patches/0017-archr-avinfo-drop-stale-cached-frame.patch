@@ -1,0 +1,20 @@
+diff --git a/runloop.c b/runloop.c
+index 6b2c8a3..410ab94 100644
+--- a/runloop.c
++++ b/runloop.c
+@@ -2574,6 +2574,15 @@ bool runloop_set_system_av_info(const struct retro_system_av_info *info)
+       if (sample_rate_changed)
+          av_info->timing.sample_rate = info->timing.sample_rate;
+ 
++      /* Arch R: a core that changes its frame size may already have
++       * freed the buffer it last handed to video_refresh (melonDS
++       * frees and reallocates its layout buffer before this call).
++       * The cached frame still names that buffer, and the reinit
++       * below copies it as a snapshot: a read of unmapped memory.
++       * Forget it; the core's next frame publishes a fresh one. */
++      if (base_size_changed || max_size_changed)
++         video_driver_cached_frame_invalidate();
++
+       /* The running audio driver takes timing changes in place. */
+       if (!no_video_reinit)
+          command_event(CMD_EVENT_REINIT, &reinit_flags);
