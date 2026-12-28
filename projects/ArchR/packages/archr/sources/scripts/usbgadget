@@ -597,6 +597,22 @@ prepare_usb_mtp() {
     ln -s "${g_mtp}/functions/ffs.mtp" "${g_mtp}/configs/c.1"
 }
 
+# The MTP storages: the packaged config (SD1's /storage/roms) plus the
+# second card when automount has it at /storage/games-external, so a PC
+# sees both cards. With unified storage on, /storage/roms already shows the
+# second card's games and nothing is added. The card mounted later is seen
+# at the next USB connection.
+MTP_CONF=${ROOT}/run/archr/umtprd.conf
+mtp_conf() {
+	local base="${ROOT}/etc/umtprd/umtprd.conf" card2="${ROOT}/storage/games-external"
+	mkdir -p "${MTP_CONF%/*}"
+	cp "${base}" "${MTP_CONF}" 2>/dev/null || : >"${MTP_CONF}"
+	( . "${ROOT}/etc/profile.d/001-functions" 2>/dev/null && [ "$(get_setting system.merged.storage)" = 1 ] ) && return 0
+	grep -q " /storage/games-external " "${ROOT}/proc/mounts" 2>/dev/null || return 0
+	[ -d "${card2}" ] || return 0
+	echo "storage \"/storage/games-external\" \"Roms 2\"" >>"${MTP_CONF}"
+}
+
 cleanup_usb_mtp() {
     rm -f \
         "${g_mtp}/configs/c.1/ffs.mtp"
@@ -684,8 +700,9 @@ usb_start() {
 
 		mkdir /dev/ffs-umtp
 		mount mtp -t functionfs /dev/ffs-umtp
+		mtp_conf
 		systemd-run --quiet --collect --unit="${MTP_UNIT}" \
-			/usr/sbin/umtprd >/dev/null 2>&1
+			/usr/sbin/umtprd -conf "${MTP_CONF}" >/dev/null 2>&1
 		sleep 1
 
 	elif [ "${USB_MODE}" = cdc ] ; then
