@@ -234,6 +234,20 @@ echo '2026-11-18 05:52:00 -0500' >"${M}"
 report boot
 F=$(abrupt_report '2026-11-18 05:52:00')
 check "a mark from before the id: the last but one, as before" "$(grep -c '^boot: -1 aaaa0001' "${F}")" "1"
+check "no game mark: in the launcher or an app" "$(grep -c '^game open: none' "${F}")" "1"
+# runemu.sh's mark of the game it had open: the report says which game.
+# (the day's limit is not what this tests: a fresh queue and count)
+rm -f "${Q}"/*.txt "${R}/storage/.cache/error-reports/today"
+echo '2026-11-18 05:55:00 -0500' >"${M}"
+printf 'Super Mario World\nsnes\nretroarch\nsnes9x\n2026-11-18 05:53:10 -0500\n' >"${R}/storage/.cache/error-reports/game-running"
+report boot
+F=$(abrupt_report '2026-11-18 05:55:00')
+check "the game that was open, by name, system and core" "$(grep -c '^game open: Super Mario World (snes, retroarch/snes9x), started 2026-11-18 05:53:10 -0500$' "${F}")" "1"
+check "the game mark is taken at boot" "$([ -f "${R}/storage/.cache/error-reports/game-running" ] && echo yes)" ""
+echo '2026-11-18 05:57:00 -0500' >"${M}"
+report boot
+F=$(abrupt_report '2026-11-18 05:57:00')
+check "the boot after: the old game is not named again" "$(grep -c '^game open: none' "${F}")" "1"
 rm -f "${TMP}/journal" "${TMP}"/journal-*
 rm -rf "${Q}"; cp -a "${SAVED}/queue" "${Q}"; cp -a "${SAVED}/today" "${R}/storage/.cache/error-reports/today"; rm -rf "${SAVED}"
 

@@ -828,6 +828,11 @@ BOOTID="${DIR}/boot-id"
 # alone where it is not armed, or the reset button). Register bits from the RK817 datasheet
 # (rev 2.1, PMIC_ON_SOURCE 0xf5 and PMIC_OFF_SOURCE 0xf6).
 PMIC="${DIR}/pmic"
+# The game runemu.sh had open, kept on the card from its start to its end
+# (name, system, emulator, core, start time). Found at boot, it was open
+# when that boot ended: moved to .previous for the kernel report, which
+# says which game it was (or that the console was in the menu).
+GAME_MARK="${DIR}/game-running"
 
 pmic_sources() {
   local d on off name
@@ -876,8 +881,9 @@ boot() {
   rm -f "${BOOTID}.previous"
   [ -f "${BOOTID}" ] && mv -f "${BOOTID}" "${BOOTID}.previous"
   tr -cd '0-9a-f' <"${ROOT}/proc/sys/kernel/random/boot_id" >"${BOOTID}" 2>/dev/null
-  rm -f "${PMIC}.previous"
+  rm -f "${PMIC}.previous" "${GAME_MARK}.previous"
   [ -f "${PMIC}" ] && mv -f "${PMIC}" "${PMIC}.previous"
+  [ -f "${GAME_MARK}" ] && mv -f "${GAME_MARK}" "${GAME_MARK}.previous"
   pmic_sources >"${PMIC}.new" 2>/dev/null && mv -f "${PMIC}.new" "${PMIC}"
   rm -f "${PMIC}.new"
   enabled || return 0
@@ -902,6 +908,13 @@ abrupt() {
     echo "exit: abrupt"
     echo "signature: ${SIGNATURE}"
     echo "previous boot started: ${since}"
+    if [ -f "${GAME_MARK}.previous" ]; then
+      local gname gsys gemu gcore gstart
+      { read -r gname; read -r gsys; read -r gemu; read -r gcore; read -r gstart; } <"${GAME_MARK}.previous"
+      echo "game open: ${gname} (${gsys}, ${gemu}${gcore:+/${gcore}}), started ${gstart}"
+    else
+      echo "game open: none (the launcher or an app)"
+    fi
     if [ -f "${PMIC}" ]; then
       local on off
       read -r on off <"${PMIC}"
