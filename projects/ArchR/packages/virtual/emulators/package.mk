@@ -16,7 +16,7 @@ case "${DEVICE}" in
   RK3326) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid" ;;
   # The RK3562 alone gets PS2 (ARMSX2 on malisx2) and GameCube/Wii
   # (Dolphin, Vulkan under sway): not worth it on the RK3326 yet.
-  RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid armsx2-arch dolphin-sa" ;;
+  RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid armsx2-arch dolphin-sa archer-ultra64-lr" ;;
 esac
 
 PKG_EMUS="amiberry flycast-sa gzdoom-arch hatarisa hypseus-singe moonlight mupen64plus-arch openbor pico-8 ppsspp-arch touchhle-sa vice-sa wine"
