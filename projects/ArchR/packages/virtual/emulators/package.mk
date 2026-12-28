@@ -3,7 +3,7 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="15"
+PKG_REV="16"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
@@ -16,7 +16,7 @@ case "${DEVICE}" in
   RK3326) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid" ;;
   # The RK3562 alone gets PS2 (ARMSX2 on malisx2) and GameCube/Wii
   # (Dolphin, Vulkan under sway): not worth it on the RK3326 yet.
-  RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid armsx2-arch dolphin-sa archer-ultra64-lr" ;;
+  RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid armsx2-arch dolphin-sa" ;;
 esac
 [ "${DEVICE}" = "RK3562" ] && PKG_PACMAN_DEPENDS+=" archerfly archer3000"
 
@@ -53,7 +53,7 @@ case "${DEVICE}" in
     [ "${ENABLE_32BIT}" == "true" ] && EMUS_32BIT="box86 desmume-lr gpsp-lr pcsx_rearmed-lr"
     PKG_DEPENDS_TARGET+=" common-shaders glsl-shaders"
     PKG_EMUS+=" box64 drastic-arch dsperate-arch mednafen melonds-sa portmaster scummvmsa yabasanshiro-arch duckstation-sa"
-    LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr azahar-andr36oid archer-ultra64-lr"
+    LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr azahar-andr36oid"
     # ArcherFly and Archer-3000 are beta options next to the defaults.
     [ "${DEVICE}" = "RK3562" ] && PKG_EMUS+=" archerfly archer3000"
     PKG_RETROARCH+=" retropie-shaders"
@@ -884,9 +884,6 @@ EOF
     RK3326|RK3562)
       add_emu_core n64 mupen64plus mupen64plus-arch true
       add_emu_core n64 retroarch mupen64plus_next false
-      # Archer Ultra 64 (archer-ultra64-lr): ArcherOS's N64 core on Vulkan,
-      # paraLLEl RDP and RSP, beside the others until it proves itself.
-      add_emu_core n64 retroarch archer_ultra64 false
       ;;
     *)
       add_emu_core n64 retroarch mupen64plus_next true
