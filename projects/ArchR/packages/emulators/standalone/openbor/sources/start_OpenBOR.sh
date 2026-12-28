@@ -9,7 +9,13 @@
 pakname=$(basename "$1")
 pakname="${pakname%.*}"
 
-CONFIGDIR="/var/lib/archr/games/openbor"
+# OpenBOR loads the pak it finds in Paks/ through a symlink. The roms
+# partition is exFAT on current images, which takes no symlinks: with the
+# folder there the link failed, Paks/ stayed empty and OpenBOR opened its
+# own menu instead of the game. Its folder lives on /storage (ext4) now;
+# the master.cfg and saves of the old folder (the roms one) come along once.
+CONFIGDIR="/storage/.config/openbor"
+OLDDIR="/storage/roms/openbor"
 PAKS="${CONFIGDIR}/Paks"
 SAVES="${CONFIGDIR}/Saves"
 
@@ -18,13 +24,21 @@ SAVES="${CONFIGDIR}/Saves"
   mkdir -p "${PAKS}"
   mkdir -p "${SAVES}"
 
+# Bring the old folder's settings and saves over, once
+  if [ ! -e "${CONFIGDIR}/.migrated" ]; then
+    [ -f "${OLDDIR}/master.cfg" ] && [ ! -f "${CONFIGDIR}/master.cfg" ] &&
+      cp -f "${OLDDIR}/master.cfg" "${CONFIGDIR}/"
+    [ -d "${OLDDIR}/Saves" ] && cp -rn "${OLDDIR}/Saves/." "${SAVES}/" 2>/dev/null
+    : > "${CONFIGDIR}/.migrated"
+  fi
+
 # Check if master.cfg exists
   if [ ! -f "${CONFIGDIR}/master.cfg" ]; then
     cp -f "/usr/config/openbor/master.cfg" "${CONFIGDIR}/"
   fi
 
 # Clear PAKS folder to avoid getting the launcher on next run
-  rm -rf ${PAKS}/*
+  rm -rf "${PAKS:?}"/*
 
 # make a symlink to the pak
   ln -sf "$1" "${PAKS}"

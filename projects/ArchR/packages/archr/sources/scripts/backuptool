@@ -62,6 +62,7 @@ CONFIG_LOCATIONS=(
 SAVE_LOCATIONS=(
     /storage/roms/savestates
     /storage/roms/openbor/Saves
+    /storage/.config/openbor/Saves
     /storage/roms/pico-8/cdata
     /storage/.lexaloffle/pico-8/cdata
     /storage/.local/share/pico-8/cdata
