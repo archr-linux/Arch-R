@@ -399,6 +399,17 @@ function set_ra_videodriver() {
         add_setting "none" "video_driver" "vulkan"
         return
     fi
+    # Archer Ultra 64 renders on Vulkan (paraLLEl RDP and RSP) by default,
+    # libmali and panfrost alike; a system or game set to opengl keeps gl,
+    # for the GLideN64/HLE path its core options can pick.
+    if [ "${CORE}" = archer_ultra64 ]; then
+        if [ "$(game_setting graphics_backend)" = opengl ]; then
+            add_setting "none" "video_driver" "gl"
+        else
+            add_setting "none" "video_driver" "vulkan"
+        fi
+        return
+    fi
     case "$(game_setting graphics_backend)" in
         vulkan)
             if ra32_core; then
@@ -1075,6 +1086,17 @@ function set_tatemode() {
 
 function set_n64opts() {
     log "Set up N64..."
+    # Archer Ultra 64's own options file: the paraLLEl RDP and RSP on its
+    # first start; after that it is the user's (Quick Menu changes stay).
+    if [ "${CORE}" = "archer_ultra64" ]
+    then
+        local ULTRA64DIR="${RETROARCH_PATH}/config/Archer Ultra 64"
+        mkdir -p "${ULTRA64DIR}"
+        if [ ! -f "${ULTRA64DIR}/Archer Ultra 64.opt" ] && [ -f "/usr/config/retroarch/Archer Ultra 64.opt" ]
+        then
+            cp "/usr/config/retroarch/Archer Ultra 64.opt" "${ULTRA64DIR}/Archer Ultra 64.opt"
+        fi
+    fi
     if [ "${CORE}" = "parallel_n64" ]
     then
         local PARALLELN64DIR="${RETROARCH_PATH}/config/ParaLLEl N64"

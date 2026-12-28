@@ -3,7 +3,7 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="13"
+PKG_REV="14"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
@@ -52,7 +52,7 @@ case "${DEVICE}" in
     [ "${ENABLE_32BIT}" == "true" ] && EMUS_32BIT="box86 desmume-lr gpsp-lr pcsx_rearmed-lr"
     PKG_DEPENDS_TARGET+=" common-shaders glsl-shaders"
     PKG_EMUS+=" box64 drastic-arch dsperate-arch mednafen melonds-sa portmaster scummvmsa yabasanshiro-arch duckstation-sa"
-    LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr azahar-andr36oid"
+    LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr azahar-andr36oid archer-ultra64-lr"
     PKG_RETROARCH+=" retropie-shaders"
     ;;
   RK3399)
@@ -877,6 +877,9 @@ EOF
     RK3326|RK3562)
       add_emu_core n64 mupen64plus mupen64plus-arch true
       add_emu_core n64 retroarch mupen64plus_next false
+      # Archer Ultra 64 (archer-ultra64-lr): ArcherOS's N64 core on Vulkan,
+      # paraLLEl RDP and RSP, beside the others until it proves itself.
+      add_emu_core n64 retroarch archer_ultra64 false
       ;;
     *)
       add_emu_core n64 retroarch mupen64plus_next true
