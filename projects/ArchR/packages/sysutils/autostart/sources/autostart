@@ -319,7 +319,7 @@ disown $!
 ### files from the boot before). Detached, like the prefetch list.
 if [ "${FAST_BOOT}" = 1 ]; then
   ( for i in $(seq 1 60); do
-      pidof archr-launcher >/dev/null 2>&1 && break
+      pidof archr-launcher archr-launcher-mini >/dev/null 2>&1 && break
       sleep 0.5
     done
     sleep 3
