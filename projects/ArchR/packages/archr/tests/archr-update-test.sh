@@ -234,6 +234,10 @@ cat >"${TMP}/bin/curl" <<'EOF'
 #!/bin/sh
 echo "curl $*" >>"${FAKE}/calls"
 [ -f "${FAKE}/changelog" ] || exit 22
+# curl's whole-file limit: a bigger file fails the download (exit 63).
+case " $* " in
+  *" --max-filesize 65536 "*) [ "$(wc -c <"${FAKE}/changelog")" -le 65536 ] || exit 63 ;;
+esac
 cat "${FAKE}/changelog"
 EOF
 cat >"${TMP}/bin/df" <<'EOF'
@@ -322,6 +326,18 @@ check "check packages" "$(field packages <<<"${OUT}")" \
 check "an unpublished channel reads stable" "$(grep '^Server' "${TMP}/mirrorlist")" \
   "Server = https://github.com/archr-linux/archr-repo/releases/download/repo-stable"
 check "log written" "$(grep -c 'check: 3 package' "${TMP}/log/archr-update.log")" 1
+
+# The channel's changelog.txt grows with every update: past 64 KiB a
+# whole-file limit failed the download (curl exit 63), new_version stayed
+# empty and no update was recorded (RK3326, 20261228.32). Only the head is
+# read now, with a range.
+cp "${TMP}/changelog" "${TMP}/changelog.small"
+{ printf '2.1.2\n\nLauncher 1.5: "temas" e sons.\nKernel novo.\n'; head -c 90000 /dev/zero | tr '\0' 'x'; echo; } >"${TMP}/changelog"
+rm -f "${TMP}/calls"
+OUT=$(run)
+check "a changelog past 64 KiB: the version still read" "$(field new_version <<<"${OUT}")" 2.1.2
+check "the changelog head is read with a range" "$(grep -c 'curl .*--range 0-32767' "${TMP}/calls")" 1
+mv "${TMP}/changelog.small" "${TMP}/changelog"
 
 # An RK3562 board reads its own tags; the kernel of one SoC must never
 # reach the other.
