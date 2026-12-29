@@ -19,9 +19,19 @@
 #
 # A register that read "charger" at every power-on would leave the console
 # that can never boot: after 3 power-offs in a row this one boots anyway.
+#
+# Instead of going off at once, the console shows the charging screen
+# (archr-charge, from archr-splash): the battery's level for 10 s, again on
+# a short POWER press. POWER held 2 s boots the system; taking the charger
+# away powers off. A charge that ends with the cable pulled out is a real
+# one: it clears the count. The screen failing in any way (missing, no
+# display, no battery, a crash) powers off as before, and counts.
 
 : "${REGMAP:=/sys/kernel/debug/regmap}"
 : "${CACHE:=/storage/.cache}"
+: "${CHARGE_SCREEN:=/usr/bin/archr-charge}"
+: "${SPLASH:=/usr/bin/archr-splash}"
+: "${SYSFS:=/sys}"
 COUNT=${CACHE}/archr-charge-boot
 LOG=${CACHE}/archr-charge-boot.log
 MARK=${CACHE}/archr-charge-boot.reboot
@@ -71,6 +81,40 @@ if [ "${n}" -ge 3 ]; then
   exit 0
 fi
 echo $((n + 1)) >"${COUNT}"
-log "on=0x${on}: charger plugged in while off, powering off"
+sync
+if [ -x "${CHARGE_SCREEN}" ]; then
+  # The boot screen (if the initramfs started it) gives the display up.
+  "${SPLASH}" quit 2>/dev/null
+  i=0
+  while [ "${i}" -lt 20 ] && "${SPLASH}" msg "" 2>/dev/null; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  log "on=0x${on}: charger plugged in while off, charging screen"
+  rc=0
+  "${CHARGE_SCREEN}" || rc=$?
+  case "${rc}" in
+    0)
+      rm -f "${COUNT}"
+      # The screen as the boot expects it, whatever the charging screen
+      # left: lit, and the boot screen back until sway takes over.
+      for f in "${SYSFS}"/class/backlight/*/bl_power; do
+        [ -e "${f}" ] && echo 0 >"${f}" 2>/dev/null
+      done
+      [ -e "${SYSFS}/class/graphics/fb0/blank" ] && echo 0 >"${SYSFS}/class/graphics/fb0/blank" 2>/dev/null
+      "${SPLASH}" start >/dev/null 2>&1
+      log "POWER held on the charging screen: booting"
+      exit 0
+      ;;
+    3)
+      rm -f "${COUNT}"
+      log "charger unplugged: powering off"
+      ;;
+    4) log "no charger seen: powering off" ;;
+    *) log "charging screen failed (${rc}): powering off" ;;
+  esac
+else
+  log "on=0x${on}: charger plugged in while off, powering off"
+fi
 sync
 systemctl --no-block poweroff
