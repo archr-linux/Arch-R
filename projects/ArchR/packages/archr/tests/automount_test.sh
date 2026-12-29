@@ -353,4 +353,31 @@ echo "system.automount=0" >>"${TMP}/system.cfg"
 run
 check "automount off: nothing mounted" '! mounted "${EXT}" && ! [ -e "${LINK}" ]'
 
+# A pendrive (USB, /dev/sda1) is udevil's: never the second card, even when
+# it is plugged in at boot and tried first, or saved as the games device.
+USB="${TMP}/dev/sda1"
+usb() {
+  echo exfat >"${USB}.type"
+  touch "${USB}"
+  mkdir -p "${USB}.card/snes"
+  touch "${USB}.card/snes/Usb.sfc"
+  printf ' 8 0 15000000 sda\n 8 1 15000000 sda1\n' >>"${TMP}/proc/partitions"
+  ln -sfn ../devices/platform/ff300000.usb/usb1/1-1/1-1:1.0/host0/target0:0:0/0:0:0:0/block/sda "${TMP}/sys/sda"
+}
+setup exfat 62000000 "snes/A.sfc"
+usb
+run
+check "pendrive and card at boot: the card is the second card" '[ "$(awk -v p="${EXT}" "\$2 == p {print \$1}" "${TMP}/proc/mounts")" = "${SD2}" ]'
+check "pendrive and card at boot: the pendrive is left to udevil" '! called "${USB} ${EXT}" && grep -q "${USB} is a USB drive, left to udevil." "${TMP}/log"'
+setup
+usb
+run
+check "pendrive alone at boot: no second card" '! mounted "${EXT}" && ! [ -e "${LINK}" ] && ! called "${USB}"'
+setup exfat 62000000 "snes/A.sfc"
+usb
+echo "system.gamesdevice=${USB}" >>"${TMP}/system.cfg"
+run
+check "pendrive saved as the games device: skipped, the card mounted" '[ "$(awk -v p="${EXT}" "\$2 == p {print \$1}" "${TMP}/proc/mounts")" = "${SD2}" ] && ! called "${USB}"'
+rm -rf "${TMP}/sys/sda" "${USB}"*
+
 exit ${FAILED}
