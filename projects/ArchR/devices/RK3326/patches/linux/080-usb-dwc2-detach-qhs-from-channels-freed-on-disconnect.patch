@@ -1,0 +1,91 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] usb: dwc2: detach QHs from the channels freed on disconnect
+
+dwc2_hcd_disconnect() completes every URB (dwc2_kill_all_urbs()) and then
+frees the host channels in use (dwc2_hcd_cleanup_channels()), setting
+chan->qh = NULL. The QHs that owned those channels stay in the active
+schedules with qh->channel still set, and a URB resubmitted on the same
+endpoint finds its QH "already in a schedule", so no new channel is ever
+assigned to it.
+
+The next dwc2_hcd_queue_transactions() (any channel completing) queues
+that QH on the freed channel. Since commit 7b8137676457 ("usb: dwc2: Fix
+NULL qh in dwc2_queue_transaction") a channel without a QH takes the
+Slave mode path in Buffer DMA mode: it is restarted with the stale DMA
+address of a completed URB and, on the next pass, dwc2_hc_write_packet()
+reads chan->xfer_buf, which is never set in DMA mode:
+
+  usb 1-1: reset high-speed USB device number 2 using dwc2
+  Unable to handle kernel NULL pointer dereference at virtual address 0
+  pc : dwc2_hc_write_packet+0xfc/0x120
+  lr : dwc2_hc_continue_transfer+0x74/0x180
+   dwc2_queue_transaction+0x138/0x140
+   dwc2_hcd_queue_transactions+0xe4/0x460
+   dwc2_release_channel+0x170/0x240
+   dwc2_hc_xfercomp_intr+0x338/0x560
+
+Seen on PX30/RK3326 with USB Wi-Fi dongles on the OTG port, around a
+device reset. For an IN endpoint the same path silently re-enables the
+channel into a buffer that was already given back.
+
+Deactivate those QHs before the channels are freed, the way
+dwc2_hcd_urb_dequeue() does for an in-process QTD, so they leave the
+active schedule and get a fresh channel on the next URB. Descriptor DMA
+is left alone: dwc2_release_channel_ddma() handles it.
+---
+diff --git a/drivers/usb/dwc2/hcd.c b/drivers/usb/dwc2/hcd.c
+index fd2b8d2..ee52b8d 100644
+--- a/drivers/usb/dwc2/hcd.c
++++ b/drivers/usb/dwc2/hcd.c
+@@ -1665,6 +1665,26 @@ void dwc2_hcd_start(struct dwc2_hsotg *hsotg)
+ 			   msecs_to_jiffies(50));
+ }
+ 
++/*
++ * Takes the host channel away from every QH in a schedule list. Each QH is
++ * deactivated the way dwc2_hcd_urb_dequeue() does it, so it leaves the
++ * active schedule and gets a new channel when an URB is queued on it again.
++ *
++ * Must be called with interrupt disabled and spinlock held
++ */
++static void dwc2_hcd_detach_qh_channels(struct dwc2_hsotg *hsotg,
++					struct list_head *qh_list)
++{
++	struct dwc2_qh *qh, *qh_tmp;
++
++	list_for_each_entry_safe(qh, qh_tmp, qh_list, qh_list_entry) {
++		if (!qh->channel)
++			continue;
++		dwc2_hcd_qh_deactivate(hsotg, qh, 0);
++		qh->channel = NULL;
++	}
++}
++
+ /* Must be called with interrupt disabled and spinlock held */
+ static void dwc2_hcd_cleanup_channels(struct dwc2_hsotg *hsotg)
+ {
+@@ -1673,6 +1693,24 @@ static void dwc2_hcd_cleanup_channels(struct dwc2_hsotg *hsotg)
+ 	u32 hcchar;
+ 	int i;
+ 
++	/*
++	 * The channels in use are freed below, but the QHs that own them
++	 * stay in the schedule with qh->channel still set. The next call to
++	 * dwc2_hcd_queue_transactions() then queues those QHs on a channel
++	 * that is free (chan->qh == NULL) or already given to another QH:
++	 * in Buffer DMA mode dwc2_queue_transaction() takes the Slave mode
++	 * path and dwc2_hc_write_packet() reads the NULL chan->xfer_buf.
++	 * Descriptor DMA releases its channels in dwc2_release_channel_ddma().
++	 */
++	if (!hsotg->params.dma_desc_enable) {
++		dwc2_hcd_detach_qh_channels(hsotg,
++					    &hsotg->non_periodic_sched_active);
++		dwc2_hcd_detach_qh_channels(hsotg,
++					    &hsotg->periodic_sched_assigned);
++		dwc2_hcd_detach_qh_channels(hsotg,
++					    &hsotg->periodic_sched_queued);
++	}
++
+ 	if (!hsotg->params.host_dma) {
+ 		/* Flush out any channel requests in slave mode */
+ 		for (i = 0; i < num_channels; i++) {

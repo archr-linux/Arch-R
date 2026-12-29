@@ -1,0 +1,46 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] usb: dwc2: do not queue a transaction on a freed channel in
+ DMA mode
+
+Commit 7b8137676457 ("usb: dwc2: Fix NULL qh in dwc2_queue_transaction")
+made dwc2_queue_transaction() skip the DMA branch when chan->qh is NULL,
+which sends a freed channel down the Slave mode code in DMA mode. That
+code restarts the channel with a stale DMA address and, for an OUT
+transfer, dwc2_hc_write_packet() dereferences chan->xfer_buf, which DMA
+mode never sets (NULL pointer dereference at dwc2_hc_write_packet+0xfc).
+
+Return early instead, before the channel is put back on the split order
+list. Patch 080 removes the known source of such channels; this keeps any
+other one from touching the hardware.
+---
+diff --git a/drivers/usb/dwc2/hcd.c b/drivers/usb/dwc2/hcd.c
+index ee52b8d..f9107d6 100644
+--- a/drivers/usb/dwc2/hcd.c
++++ b/drivers/usb/dwc2/hcd.c
+@@ -2834,12 +2834,25 @@ static int dwc2_queue_transaction(struct dwc2_hsotg *hsotg,
+ {
+ 	int retval = 0;
+ 
++	if (hsotg->params.host_dma && !chan->qh) {
++		/*
++		 * The channel was freed under its QH, see
++		 * dwc2_hcd_cleanup_channels(). Leave it alone: the Slave mode
++		 * code below would restart it with a stale DMA address and
++		 * write the Tx FIFO from chan->xfer_buf, which is never set
++		 * in DMA mode.
++		 */
++		dev_dbg(hsotg->dev, "%s: channel %d has no QH\n", __func__,
++			chan->hc_num);
++		return 0;
++	}
++
+ 	if (chan->do_split)
+ 		/* Put ourselves on the list to keep order straight */
+ 		list_move_tail(&chan->split_order_list_entry,
+ 			       &hsotg->split_order);
+ 
+-	if (hsotg->params.host_dma && chan->qh) {
++	if (hsotg->params.host_dma) {
+ 		if (hsotg->params.dma_desc_enable) {
+ 			if (!chan->xfer_started ||
+ 			    chan->ep_type == USB_ENDPOINT_XFER_ISOC) {
