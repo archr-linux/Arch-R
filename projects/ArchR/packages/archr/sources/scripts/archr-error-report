@@ -911,7 +911,13 @@ abrupt() {
     if [ -f "${GAME_MARK}.previous" ]; then
       local gname gsys gemu gcore gstart
       { read -r gname; read -r gsys; read -r gemu; read -r gcore; read -r gstart; } <"${GAME_MARK}.previous"
-      echo "game open: ${gname} (${gsys}, ${gemu}${gcore:+/${gcore}}), started ${gstart}"
+      if [ -n "${gname}" ]; then
+        echo "game open: ${gname} (${gsys}, ${gemu}${gcore:+/${gcore}}), started ${gstart}"
+      else
+        # The mark was made but its lines never reached the card (the power
+        # went off within seconds of the start): a game, its name lost.
+        echo "game open: a game that had just started (its name never reached the card)"
+      fi
     else
       echo "game open: none (the launcher or an app)"
     fi

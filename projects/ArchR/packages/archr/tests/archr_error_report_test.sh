@@ -248,6 +248,15 @@ echo '2026-11-18 05:57:00 -0500' >"${M}"
 report boot
 F=$(abrupt_report '2026-11-18 05:57:00')
 check "the boot after: the old game is not named again" "$(grep -c '^game open: none' "${F}")" "1"
+# A mark left empty (power off within seconds of the start): a game, no
+# name, never "(, )".
+rm -f "${Q:?}"/*.txt "${R:?}/storage/.cache/error-reports/today"
+echo '2026-11-18 05:59:00 -0500' >"${M}"
+: >"${R}/storage/.cache/error-reports/game-running"
+report boot
+F=$(abrupt_report '2026-11-18 05:59:00')
+check "an empty game mark: a game, its name lost" "$(grep -c '^game open: a game that had just started' "${F}")" "1"
+check "an empty game mark: no empty fields" "$(grep -c '^game open:  (, )' "${F}")" "0"
 rm -f "${TMP}/journal" "${TMP}"/journal-*
 rm -rf "${Q}"; cp -a "${SAVED}/queue" "${Q}"; cp -a "${SAVED}/today" "${R}/storage/.cache/error-reports/today"; rm -rf "${SAVED}"
 
