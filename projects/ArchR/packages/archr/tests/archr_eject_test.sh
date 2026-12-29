@@ -31,19 +31,32 @@ unmount='
 dst=${!#}
 [ "$(cat "$T/busy" 2>/dev/null)" = "$dst" ] && exit 32
 esc=${dst// /\\040}
-grep -qF " $esc " "$T/proc/mounts" || exit 1
-P=$esc awk "\$2 != ENVIRON[\"P\"]" "$T/proc/mounts" >"$T/m" && mv "$T/m" "$T/proc/mounts"'
+# The last mount at that folder only: a stacked one stays.
+n=$(P=$esc awk "\$2 == ENVIRON[\"P\"] { n = NR } END { print n }" "$T/proc/mounts")
+[ -n "$n" ] || exit 1
+awk -v n="$n" "NR != n" "$T/proc/mounts" >"$T/m" && mv "$T/m" "$T/proc/mounts"'
 tool udevil 'echo "udevil $*" >>"$T/calls"; [ -e "$T/no-udevil" ] && exit 1'"${unmount}"
-tool umount 'echo "umount $*" >>"$T/calls"'"${unmount}"
+# umount -N NS DIR: takes DIR out of that process's mountinfo (unless
+# ${TMP}/ns-locked says the namespace keeps it).
+tool umount 'echo "umount $*" >>"$T/calls"
+if [ "$1" = -N ]; then
+  [ -e "$T/ns-locked" ] && exit 32
+  f="${2%/ns/mnt}/mountinfo"; P=$3 awk "\$5 != ENVIRON[\"P\"]" "$f" >"$T/m" && mv "$T/m" "$f"
+  exit 0
+fi'"${unmount}"
 tool systemctl 'echo "systemctl $*" >>"$T/calls"'
 tool sync 'echo sync >>"$T/calls"'
-tool automount 'echo "automount $*" >>"$T/calls"; exit "$(cat "$T/automount-rc" 2>/dev/null || echo 0)"'
+# automount eject takes the card out of the table when it succeeds
+# (unless ${TMP}/automount-keeps says it left it there).
+tool automount 'echo "automount $*" >>"$T/calls"; rc=$(cat "$T/automount-rc" 2>/dev/null || echo 0)
+[ "$rc" = 0 ] && ! [ -e "$T/automount-keeps" ] && awk "\$2 != \"$T/storage/games-external\"" "$T/proc/mounts" >"$T/m" && mv "$T/m" "$T/proc/mounts"
+exit "$rc"'
 tool kill 'echo "kill $*" >>"$T/calls"'
 export PATH="${BIN}:${PATH}"
 
 # Both drives mounted, and processes that hold nothing.
 setup() {
-  rm -rf "${TMP:?}"/{proc,storage,media,calls,busy,automount-rc,no-udevil}
+  rm -rf "${TMP:?}"/{proc,storage,media,calls,busy,automount-rc,automount-keeps,no-udevil,ns-locked}
   mkdir -p "${TMP}/proc" "${EXT}" "${USB}" "${SPACED}"
   {
     echo "/dev/mmcblk1p3 ${STORAGE} ext4 rw 0 0"
@@ -156,6 +169,38 @@ echo "${USB}" >"${TMP}/busy"
 run eject "${USB}"
 check "umount refused: exit 1, other, still mounted, unit kept" '[ ${RC} = 1 ] && [ "${OUT}" = other ] && mounted "${USB}" && ! called "systemctl --no-block stop udevil-mount@/dev/sda1.service"'
 
+# 0.21.25: "You can remove it" with the FAT still mounted. The same
+# filesystem twice at the folder, or also at another: every mount goes.
+setup
+echo "/dev/sda1 ${USB} vfat rw 0 0" >>"${TMP}/proc/mounts"
+run eject "${USB}"
+check "stacked twice at the folder: both unmounted, exit 0" '[ ${RC} = 0 ] && ! mounted "${USB}" && [ "$(grep -c "^udevil umount ${USB}$" "${TMP}/calls")" = 2 ]'
+setup
+mkdir -p "${USB}-1"
+echo "/dev/sda1 ${USB}-1 vfat rw 0 0" >>"${TMP}/proc/mounts"
+run eject "${USB}"
+check "also at another folder: that one goes too" '[ ${RC} = 0 ] && ! mounted "${USB}" && ! mounted "${USB}-1" && called "udevil umount ${USB}-1"'
+check "also at another folder: the unit stops after both" '[ "$(tail -1 "${TMP}/calls")" = "systemctl --no-block stop udevil-mount@/dev/sda1.service" ]'
+setup
+mkdir -p "${USB}-1"
+echo "/dev/sda1 ${USB}-1 vfat rw 0 0" >>"${TMP}/proc/mounts"
+echo "${USB}-1" >"${TMP}/busy"
+run eject "${USB}"
+check "the other folder refuses: exit 1, never said done" '[ ${RC} = 1 ] && [ "${OUT}" = other ] && mounted "${USB}-1" && ! called "systemctl --no-block stop udevil-mount@/dev/sda1.service"'
+# Another mount namespace (a sandbox) kept its own copy: unmounted there,
+# or the drive is still in use.
+setup
+proc 4000060 4000001 sandboxed /
+printf '%s\n' "21 1 8:1 / ${USB} rw,nosuid - vfat /dev/sda1 rw" "22 1 179:3 / ${STORAGE} rw - ext4 /dev/mmcblk1p3 rw" >"${TMP}/proc/4000060/mountinfo"
+run eject "${USB}"
+check "a namespace's copy: unmounted there, exit 0" '[ ${RC} = 0 ] && called "umount -N ${TMP}/proc/4000060/ns/mnt ${USB}" && ! grep -q sda1 "${TMP}/proc/4000060/mountinfo"'
+setup
+proc 4000061 4000001 sandboxed /
+printf '%s\n' "21 1 8:1 / /media/x rw shared:3 master:1 - vfat /dev/sda1 rw" >"${TMP}/proc/4000061/mountinfo"
+touch "${TMP}/ns-locked"
+run eject "${USB}"
+check "a namespace keeps its copy: exit 1, not done" '[ ${RC} = 1 ] && [ "${OUT}" = other ] && ! called "systemctl --no-block stop udevil-mount@/dev/sda1.service"'
+
 # The second card goes through automount.
 setup
 run eject "${EXT}"
@@ -170,6 +215,10 @@ setup
 proc 4000300 1 mergerfs / "${EXT}/roms"
 run eject "${EXT}"
 check "second card under mergerfs only: automount eject runs" '[ ${RC} = 0 ] && called "automount eject"'
+setup
+touch "${TMP}/automount-keeps"
+run eject "${EXT}"
+check "second card, automount says done but the card is still there: exit 1" '[ ${RC} = 1 ] && [ "${OUT}" = other ]'
 setup
 echo 2 >"${TMP}/automount-rc"
 run eject "${EXT}"

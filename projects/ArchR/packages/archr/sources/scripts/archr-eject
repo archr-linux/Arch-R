@@ -9,9 +9,10 @@
 #   archr-eject eject MOUNT     write what is pending and unmount MOUNT
 #   archr-eject holders MOUNT   who has files open there (always exit 0)
 #
-# eject exits 0 when it is done, 1 when something still uses the drive (it
-# stays mounted), 2 when nothing removable is mounted at MOUNT, 3 on any
-# other failure. Busy, or asked for holders, it prints who uses the drive,
+# eject exits 0 when it is done (the device is mounted nowhere, in no
+# mount namespace), 1 when something still uses the drive (it stays
+# mounted), 2 when nothing removable is mounted at MOUNT, 3 on any other
+# failure. Busy, or asked for holders, it prints who uses the drive,
 # one word a line, each once, in this order: player (Archer Player), game
 # (a game or an emulator), share (the PC's access: Samba, the web share,
 # SFTP, MTP), other. Nothing is ever killed: the player is told what to
@@ -44,10 +45,9 @@ removable() {
   return 1
 }
 
-# The device mounted at $1, from the mount table (octal escapes decoded:
-# udevil names the folder after the label, which may hold spaces).
-device_at() {
-  P="$1" awk '
+# The mount table's octal escapes, decoded (udevil names the folder after
+# the label, which may hold spaces).
+UNESCAPE='
     function unescape(s,  out, i, c) {
       out = ""
       for (i = 1; i <= length(s); i++) {
@@ -58,9 +58,56 @@ device_at() {
         } else out = out c
       }
       return out
-    }
+    }'
+
+# The device mounted at $1, from the mount table.
+device_at() {
+  P="$1" awk "${UNESCAPE}"'
     BEGIN { p = ENVIRON["P"] }
     unescape($2) == p { d = unescape($1) } END { print d }' "${MOUNTS}"
+}
+
+# Every folder the device $1 is mounted at, the last mounted first: the
+# same filesystem twice at one folder, or also at another, is still
+# mounted after one umount, and pulled then a FAT stays dirty ("not
+# properly unmounted", and Windows calls it corrupted).
+mounts_of() {
+  D="$1" awk "${UNESCAPE}"'
+    BEGIN { d = ENVIRON["D"] }
+    unescape($1) == d { m[++n] = unescape($2) }
+    END { for (i = n; i > 0; i--) print m[i] }' "${MOUNTS}"
+}
+
+# Processes in another mount namespace (a sandbox, a service of its own)
+# that still have the device mounted, one "pid folder" a namespace: such a
+# copy keeps the filesystem alive after ours is gone. mountinfo gives the
+# source after the " - " separator.
+elsewhere() {
+  local seen= pid ns dir
+  while read -r pid dir; do
+    ns=$(readlink "${PROC}/${pid}/ns/mnt" 2>/dev/null)
+    case " ${seen} " in *" ${ns:-${pid}} "*) continue ;; esac
+    seen+=" ${ns:-${pid}}"
+    echo "${pid} ${dir}"
+  done < <(D="$1" awk "${UNESCAPE}"'
+    BEGIN { d = ENVIRON["D"] }
+    FNR == 1 { n = split(FILENAME, f, "/"); pid = f[n - 1] }
+    {
+      for (i = 7; i <= NF; i++) if ($i == "-") break
+      if (unescape($(i + 2)) == d) print pid, unescape($5)
+    }' "${PROC}"/[0-9]*/mountinfo 2>/dev/null)
+}
+
+# Out for good: no folder of ours and no other namespace has the device.
+# What another namespace kept is unmounted there (util-linux umount -N),
+# never by ending anyone.
+gone() {
+  local pid dir
+  [ -z "$(mounts_of "${1}")" ] || return 1
+  while read -r pid dir; do
+    umount -N "${PROC}/${pid}/ns/mnt" "${dir}" >/dev/null 2>&1
+  done < <(elsewhere "${1}")
+  [ -z "$(elsewhere "${1}")" ]
 }
 
 # True when the path is the mount or lies under it.
@@ -155,7 +202,7 @@ if [ "${MOUNT}" = "${EXTERNAL}" ]; then
   # with it, and come back if the card turns out busy.
   automount eject >/dev/null 2>&1
   case $? in
-    0) exit 0 ;;
+    0) gone "${DEVICE}" || busy; exit 0 ;;
     1) busy ;;
     2) exit 2 ;;
     *) exit 3 ;;
@@ -163,11 +210,17 @@ if [ "${MOUNT}" = "${EXTERNAL}" ]; then
 fi
 
 # udevil mounted the drive and may unmount it; plain umount if udevil is
-# not there or refuses (we run as root). Gone either way counts.
-if ! udevil umount "${MOUNT}" >/dev/null 2>&1 && ! umount "${MOUNT}" >/dev/null 2>&1 &&
-  [ -n "$(device_at "${MOUNT}")" ]; then
-  busy
-fi
+# not there or refuses (we run as root). Every mount of the device goes,
+# stacked at the folder or elsewhere; a round that takes none down is busy.
+for _ in 1 2 3 4 5 6 7 8; do
+  left=$(mounts_of "${DEVICE}")
+  [ -n "${left}" ] || break
+  while IFS= read -r dir; do
+    udevil umount "${dir}" >/dev/null 2>&1 || umount "${dir}" >/dev/null 2>&1
+  done <<<"${left}"
+  [ "$(mounts_of "${DEVICE}")" != "${left}" ] || busy
+done
+gone "${DEVICE}" || busy
 # The unit that mounted it stops too: its ExecStopPost takes the share off
 # Samba, and the next plug starts it again.
 systemctl --no-block stop "udevil-mount@${DEVICE}.service" >/dev/null 2>&1
