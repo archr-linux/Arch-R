@@ -377,7 +377,7 @@ setup exfat 62000000 "snes/A.sfc"
 usb
 echo "system.gamesdevice=${USB}" >>"${TMP}/system.cfg"
 run
-check "pendrive saved as the games device: skipped, the card mounted" '[ "$(awk -v p="${EXT}" "\$2 == p {print \$1}" "${TMP}/proc/mounts")" = "${SD2}" ] && ! called "${USB}"'
+check "a pendrive set by hand as the games device: taken as set" '[ "$(awk -v p="${EXT}" "\$2 == p {print \$1}" "${TMP}/proc/mounts")" = "${USB}" ]'
 rm -rf "${TMP}/sys/sda" "${USB}"*
 
 exit ${FAILED}
