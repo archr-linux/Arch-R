@@ -200,6 +200,28 @@ check "L1 on another pad does not cancel the chord" "$(report 3)" "--osd"
 events "${CHORD[@]}" "1.5 $(key BTN_MODE 0)"
 events2 "0.6 /dev/input/x: error reading: No such device"
 check "another pad gone does not cancel the chord" "$(report 3)" "--osd"
+# A pad with L3 and R3 but no FN (the XiFan XF35H): L3 + R3 held is the
+# report; on a pad with FN, L3 + R3 is nothing and FN + L1 + R1 stays.
+caps() {
+  local N
+  for N in /dev/input/event*; do
+    mkdir -p "${TMP}/sysfs/${N##*/}/device/capabilities"
+    echo "${1} 0 0 0 0" >"${TMP}/sysfs/${N##*/}/device/capabilities/key"
+  done
+}
+export INPUT_SYSFS="${TMP}/sysfs"
+L3R3=("0.3 $(key BTN_THUMBL 1)" "0.1 $(key BTN_THUMBR 1)")
+caps 6000000000000000
+events "${L3R3[@]}" "1.3 $(key BTN_THUMBR 0)" "0.1 $(key BTN_THUMBL 0)"
+check "no FN: L3 + R3 held is the report" "$(report 3)" "--osd"
+events "${L3R3[@]}" "0.5 $(key BTN_THUMBR 0)" "0.1 $(key BTN_THUMBL 0)"
+check "no FN: L3 + R3 let go early, nothing" "$(report 3)" ""
+caps 7000000000000000
+events "${L3R3[@]}" "1.3 $(key BTN_THUMBR 0)" "0.1 $(key BTN_THUMBL 0)"
+check "with FN: L3 + R3 is nothing" "$(report 3)" ""
+events "${CHORD[@]}" "1.3 $(key BTN_MODE 0)"
+check "with FN: FN + L1 + R1 still" "$(report 3)" "--osd"
+unset INPUT_SYSFS
 check "the report's unit is capped" \
   "$(grep -o 'RuntimeMaxSec=120 -p MemoryMax=128M -p CPUQuota=50%' "${TMP}/units" | sort -u)" \
   "RuntimeMaxSec=120 -p MemoryMax=128M -p CPUQuota=50%"

@@ -51,6 +51,9 @@ set -o pipefail
 #                                       diagnostic report (archr-report
 #                                       --osd) in the background, with its
 #                                       card on screen; the game goes on.
+#                                       A pad with no FN but with L3 and R3
+#                                       (the XiFan XF35H): L3 + R3
+#                                       (BTN_THUMBL, BTN_THUMBR) held 3 s.
 #                                       No emulator binds that chord: their
 #                                       hotkeys all hold Select, and FN is
 #                                       in no pad mapping
@@ -438,6 +441,25 @@ report_reset() {
 report_held() {
   [ -n "${REPORT_DOWN["${LINE_DEV} ${1}"]:-}" ]
 }
+# The device of this line has L3 and R3 but no FN (its key capabilities
+# in sysfs: BTN_MODE, BTN_THUMBL and BTN_THUMBR are bits 60-62 of the
+# fifth 64-bit word, the words listed most significant first). Unknown
+# capabilities count as having FN: the FN chord only.
+report_no_fn() {
+  local CAPS WORDS W
+  CAPS=$(cat "${INPUT_SYSFS:-/sys/class/input}/${LINE_DEV##*/}/device/capabilities/key" 2>/dev/null) || return 1
+  read -r -a WORDS <<<"${CAPS}"
+  [ "${#WORDS[@]}" -ge 5 ] || return 1
+  W=${WORDS[$((${#WORDS[@]} - 5))]}
+  [[ "${W}" =~ ^[0-9a-f]{1,16}$ ]] || return 1
+  (( ((0x${W} >> 60) & 7) == 6 ))
+}
+# The chord held on the device of this line: FN + L1 + R1, or L3 + R3 on
+# a pad without FN.
+report_chord_held() {
+  { report_held BTN_MODE && report_held BTN_TL && report_held BTN_TR; } && return 0
+  report_held BTN_THUMBL && report_held BTN_THUMBR && report_no_fn
+}
 report_key() {
   [[ "${line}" =~ \((BTN_[A-Z]+)\),\ value\ ([01]) ]] || return 0
   local KEY="${LINE_DEV} ${BASH_REMATCH[1]}"
@@ -448,8 +470,7 @@ report_key() {
     [ "${REPORT_DEV}" = "${LINE_DEV}" ] && report_stop
     return 0
   fi
-  if [ -z "${REPORT_TIMER}" ] && ${HOTKEY_REPORT_ENABLED} &&
-     report_held BTN_MODE && report_held BTN_TL && report_held BTN_TR; then
+  if [ -z "${REPORT_TIMER}" ] && ${HOTKEY_REPORT_ENABLED} && report_chord_held; then
     REPORT_DEV=${LINE_DEV}
     (
       sleep "${REPORT_HOLD}"
@@ -802,7 +823,8 @@ watch_inputs | grep --line-buffered "EV_KEY\|EV_SW\|error reading" | while next_
       continue
     fi
     case ${line} in
-      (*"(BTN_MODE), value "[01]|*"(BTN_TL), value "[01]|*"(BTN_TR), value "[01]) report_key ;;
+      (*"(BTN_MODE), value "[01]|*"(BTN_TL), value "[01]|*"(BTN_TR), value "[01]|\
+       *"(BTN_THUMBL), value "[01]|*"(BTN_THUMBR), value "[01]) report_key ;;
     esac
     # FN let go cancels the power off that FN + Power started.
     case ${line} in
