@@ -91,6 +91,10 @@ for r in 0x9d 0x9e 0x9f 0xa0 0xa1 0xa2; do
 done
 log "before: ${regs}"
 
+# archr-battery-learn writes the gauge and its state every few seconds:
+# stopped first, so the state removed below stays removed.
+systemctl stop archr-battery-learn.service 2>/dev/null
+
 # The gauge's driver stops saving and caching before the writes.
 for dev in "${DRIVER}"/*; do
   [ -L "${dev}" ] || continue

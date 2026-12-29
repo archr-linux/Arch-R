@@ -11,14 +11,29 @@
 #   archr-battery-learn empty   archr-battery-guard, at its low battery
 #                               power off: the pack is empty
 #
-# A cycle starts when the gauge counter reaches the full charge (a finished
-# charge sets it there) and ends at the low battery power off. What the
-# pack gave in between is its capacity: the counter's drop, or the current
-# added up here (the kernel stops the counter at 0, so a pack larger than
-# the capacity it has would never show more), whichever is larger. The
-# learned capacity is the mean of the last SAMPLES cycles. A cycle without
-# a full start (a partial charge) teaches nothing, but the power off still
-# sets the counter to 0: the pack is empty there, whatever it held.
+# A cycle starts at a finished charge: the counter at the full charge on a
+# charger, with the pack at its charge voltage and taking no more than the
+# termination current (a counter clamped at a capacity learned too low
+# reads full while the pack still charges, and a cycle started there would
+# teach the same low capacity again). It ends at the low battery power
+# off. What the pack gave in between is its capacity: the counter's drop,
+# or the current added up here (the kernel stops the counter at 0, so a
+# pack larger than the capacity it has would never show more), whichever
+# is larger. A cycle without a full start (a partial charge) teaches
+# nothing, but the power off still sets the counter to 0: the pack is
+# empty there, whatever it held.
+#
+# The learned capacity is the median of the last SAMPLES cycles, in whole
+# mAh (the gauge keeps mAh), and only within LOW_PCT-HIGH_PCT % of the
+# design: a value outside it, from this service or left by an older one,
+# is forgotten and the gauge goes back to the design. A cycle more than
+# AGREE_PCT % away from the learned capacity is held, not taken: one bad
+# cycle (a power off under a heavy load, a charge cut short) moves
+# nothing, and a second one like it (within CONFIRM_PCT %) means another
+# pack, and replaces the capacity. A gauge that reads the design capacity
+# again at start, when another one was learned, started over (the PMIC
+# lost its memory: the battery was disconnected or swapped): the learned
+# capacity is put aside until the next cycle measures the pack again.
 #
 # The state survives a reboot. The kernel picks the counter again at every
 # boot from the rest voltage (issue #99), so a counter that moved across a
@@ -28,6 +43,23 @@
 # faster than the current explains was set from outside (the kernel pulls
 # a worn pack's counter down to its voltage near empty, patch 070): that
 # fall is no charge the pack gave, and stays out of the counter's drop.
+#
+# A counter left low: the R36S charges through its own charger IC, with
+# the PMIC off while the console is off, so a pack run flat (the counter
+# set to 0 here), charged off and switched on reads 0% while full; the
+# kernel picks the counter and the saved level at boot (both the same
+# stale number) over the voltage, and raises it only after 30 s at a
+# menu's load, once per boot. On battery, the voltage under load read on
+# the device tree's ocv table gives a level L; the pack has at least
+# 2L - 100 % (full at the top, nothing at half): checked against two full
+# discharges (R36S and Soysauce, 2026-12-01), never over the real level,
+# where the voltage with the resistance's drop taken out read up to 40
+# points over it on the Soysauce pack. The lowest of RAISE_READINGS
+# readings in a row, RAISE_GAP points over the counter, raises the
+# counter to it. Only upwards, never on a charger or in the SETTLE seconds
+# after one (a pack just charged reads high), never in a discharge the
+# kernel set the counter down in (near empty, or at a rested voltage),
+# and only with the device tree's ocv table.
 # Needs the rk817 driver with a writable charge_now (patch 064).
 
 : "${BATTERY:=/sys/class/power_supply/battery}"
@@ -50,9 +82,29 @@ MARGIN=50000
 # The pack's resistance for the rest voltage (uohm), as the rk817 driver's
 # "rests at" (3804220 uV at -217408 uA rests at 3843353 uV).
 RES=180000
-# A cycle shorter than this, or a capacity outside 1000 mAh - twice the
-# design, is not a measure.
+# A cycle shorter than this is not a measure.
 MIN_UAH=1000000
+# A capacity outside these percent of the design is not the pack's.
+LOW_PCT=60
+HIGH_PCT=130
+# A cycle this far (percent) from the learned capacity is held; a second
+# one this close to the held one replaces the capacity.
+AGREE_PCT=20
+CONFIRM_PCT=10
+# A finished charge: the pack this close (uV) to the charge voltage and
+# taking no more than the termination current (this much without one).
+FULL_MARGIN=100000
+TERM_UA=300000
+# The raise of a counter left low: currents (uA, on battery) the estimate
+# is taken at, readings in a row, points over the counter, and seconds
+# after a charger.
+RAISE_MIN_UA=20000
+RAISE_MAX_UA=2000000
+RAISE_READINGS=3
+RAISE_GAP=20
+# The battery node of the device tree: its ocv table.
+: "${BATTERY_DT:=/sys/firmware/devicetree/base/battery}"
+: "${SETTLE:=600}"
 
 say() { echo "archr-battery-learn: $*"; }
 
@@ -60,6 +112,53 @@ read_int() {
   local value
   value=$(cat "${BATTERY}/$1" 2>/dev/null)
   [[ "${value}" =~ ^-?[0-9]+$ ]] && echo "${value}"
+}
+
+# Big endian 32 bit cells of a device tree property, one per line.
+dt_cells() {
+  local -a b
+  local i
+  [ -r "$1" ] || return 1
+  read -r -a b <<<"$(od -An -v -tu1 "$1" 2>/dev/null | tr -s ' \n' '  ')"
+  for ((i = 0; i + 3 < ${#b[@]}; i += 4)); do
+    echo $(((b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]))
+  done
+}
+
+# The device tree's ocv table (OCV_UV[i] at OCV_PCT[i], from the highest
+# voltage down), when it has one.
+OCV_UV=() OCV_PCT=()
+load_dt() {
+  local -a cells
+  local i
+  mapfile -t cells < <(dt_cells "${BATTERY_DT}/ocv-capacity-table-0")
+  for ((i = 0; i + 1 < ${#cells[@]}; i += 2)); do
+    OCV_UV+=("${cells[i]}") OCV_PCT+=("${cells[i + 1]}")
+  done
+  # A table that is not one: under two points, or not falling.
+  for ((i = 1; i < ${#OCV_UV[@]}; i++)); do
+    if [ "${OCV_UV[i]}" -ge "${OCV_UV[i - 1]}" ] || [ "${OCV_PCT[i]}" -gt "${OCV_PCT[i - 1]}" ]; then
+      OCV_UV=() OCV_PCT=()
+      break
+    fi
+  done
+  [ "${#OCV_UV[@]}" -ge 2 ] || OCV_UV=() OCV_PCT=()
+}
+
+# The level (percent) of a rest voltage on the ocv table, interpolated as
+# the kernel's power_supply_ocv2cap_simple.
+ocv_level() {
+  local uv=$1 n=${#OCV_UV[@]} i
+  [ "${n}" -ge 2 ] || return 1
+  [ "${uv}" -ge "${OCV_UV[0]}" ] && { echo "${OCV_PCT[0]}"; return 0; }
+  [ "${uv}" -le "${OCV_UV[n - 1]}" ] && { echo "${OCV_PCT[n - 1]}"; return 0; }
+  for ((i = 1; i < n; i++)); do
+    if [ "${uv}" -ge "${OCV_UV[i]}" ]; then
+      echo $((OCV_PCT[i] + (OCV_PCT[i - 1] - OCV_PCT[i]) * (uv - OCV_UV[i]) / (OCV_UV[i - 1] - OCV_UV[i])))
+      return 0
+    fi
+  done
+  return 1
 }
 
 # The voltage the pack would rest at: the average under its current.
@@ -72,6 +171,7 @@ rest_v() {
 # key=value state; unknown keys are dropped.
 load() {
   FCC="" ANCHOR="" USED=0 JUMPED=0 LAST="" LASTV="" BOOT="" HISTORY=""
+  PENDING="" STALE=""
   [ -r "${STATE}" ] || return 0
   local key value
   while IFS='=' read -r key value; do
@@ -84,23 +184,96 @@ load() {
       lastv) [[ "${value}" =~ ^[0-9]+$ ]] && LASTV=${value} ;;
       boot) BOOT=${value} ;;
       history) [[ "${value}" =~ ^[0-9\ ]*$ ]] && HISTORY=${value} ;;
+      pending) [[ "${value}" =~ ^[0-9]+$ ]] && PENDING=${value} ;;
+      stale) [ "${value}" = 1 ] && STALE=1 ;;
     esac
   done <"${STATE}"
 }
 
 save() {
   mkdir -p "${STATE%/*}" || return 1
-  printf 'fcc=%s\nanchor=%s\nused=%s\njumped=%s\nlast=%s\nlastv=%s\nboot=%s\nhistory=%s\n' \
-    "${FCC}" "${ANCHOR}" "${USED}" "${JUMPED}" "${LAST}" "${LASTV}" "${BOOT}" "${HISTORY}" >"${STATE}.new" &&
+  printf 'fcc=%s\nanchor=%s\nused=%s\njumped=%s\nlast=%s\nlastv=%s\nboot=%s\nhistory=%s\npending=%s\nstale=%s\n' \
+    "${FCC}" "${ANCHOR}" "${USED}" "${JUMPED}" "${LAST}" "${LASTV}" "${BOOT}" "${HISTORY}" \
+    "${PENDING}" "${STALE}" >"${STATE}.new" &&
     mv -f "${STATE}.new" "${STATE}"
 }
 
 boot_id() { cat "${BOOT_ID}" 2>/dev/null; }
 
+# Whether a capacity ($1, uAh) can be this pack's: within LOW_PCT-HIGH_PCT
+# of the design ($2).
+plausible() {
+  [ -n "$1" ] && [ -n "$2" ] && [ "$1" -ge "${MIN_UAH}" ] &&
+    [ $(($1 * 100)) -ge $(($2 * LOW_PCT)) ] && [ $(($1 * 100)) -le $(($2 * HIGH_PCT)) ]
+}
+
+# Whether $1 is within $3 percent of $2.
+close_to() {
+  local d=$(($1 - $2))
+  [ "${d}" -lt 0 ] && d=$((-d))
+  [ $((d * 100)) -le $(($2 * $3)) ]
+}
+
+# The median of the numbers in $1 (the mean of the middle two for an even
+# count), in whole mAh.
+median() {
+  local -a v
+  local n
+  mapfile -t v < <(printf '%s\n' $1 | grep -E '^[0-9]+$' | sort -n)
+  n=${#v[@]}
+  [ "${n}" -gt 0 ] || return 1
+  if [ $((n % 2)) = 1 ]; then
+    echo $((v[n / 2] / 1000 * 1000))
+  else
+    echo $(((v[n / 2 - 1] + v[n / 2]) / 2 / 1000 * 1000))
+  fi
+}
+
+# Learned values that cannot be the pack's are forgotten: the history
+# kept to the plausible ones, the capacity taken again from it, and the
+# gauge back to the design when the capacity goes.
+sanitize() {
+  local design v keep="" old=${FCC} new=""
+  design=$(read_int charge_full_design)
+  [ -n "${design}" ] || return 0
+  # shellcheck disable=SC2086
+  for v in ${HISTORY}; do
+    plausible "${v}" "${design}" && keep="${keep:+${keep} }${v}"
+  done
+  plausible "${PENDING}" "${design}" || PENDING=""
+  if [ -n "${keep}" ]; then
+    new=$(median "${keep}")
+  elif plausible "${FCC}" "${design}"; then
+    new=$((FCC / 1000 * 1000))
+  fi
+  if [ "${keep}" != "${HISTORY}" ] || { [ -n "${old}" ] && ! plausible "${old}" "${design}"; }; then
+    say "learned capacity ${old:-none} uAh (${HISTORY:-no cycles}) is not this pack's (${LOW_PCT}-${HIGH_PCT}% of ${design} uAh): now ${new:-the design}"
+  fi
+  HISTORY=${keep} FCC=${new}
+  if [ -z "${FCC}" ] && [ -n "${old}" ] && [ -z "${STALE}" ] && [ "$(read_int charge_full)" != "${design}" ]; then
+    echo "${design}" >"${BATTERY}/charge_full" 2>/dev/null && say "the gauge is back to the design capacity ${design} uAh"
+  fi
+}
+
+# At start: a gauge that reads the design capacity again, when another one
+# was learned and applied, started over (the PMIC lost its memory: the
+# battery was disconnected or swapped). The learned capacity is put aside
+# (not applied) until the next cycle measures the pack, and the open cycle,
+# on a counter the kernel picked again, ends.
+check_reset() {
+  local full design
+  [ -n "${FCC}" ] && [ -z "${STALE}" ] || return 0
+  full=$(read_int charge_full) design=$(read_int charge_full_design)
+  [ -n "${full}" ] && [ -n "${design}" ] && [ "${full}" = "${design}" ] || return 0
+  close_to "${FCC}" "${design}" 1 && return 0
+  STALE=1 ANCHOR="" USED=0 JUMPED=0
+  say "the gauge reads the design capacity ${design} uAh again (the battery was disconnected or swapped): capacity ${FCC} uAh put aside until a cycle measures the pack"
+}
+
 # The learned capacity on the gauge, when it differs.
 apply() {
   local full
-  [ -n "${FCC}" ] || return 0
+  [ -n "${FCC}" ] && [ -z "${STALE}" ] || return 0
   full=$(read_int charge_full)
   [ "${full}" = "${FCC}" ] && return 0
   if echo "${FCC}" >"${BATTERY}/charge_full" 2>/dev/null; then
@@ -141,28 +314,88 @@ check_boot() {
   BOOT=${id}
 }
 
-# One reading: a full counter starts a cycle, the current adds up.
+# A finished charge ($1 status, $2 voltage, $3 current): the charger says
+# Full, or the pack is at its charge voltage taking no more than the
+# termination current. A kernel without the voltages: the counter alone.
+finished() {
+  local cv term
+  [ "$1" = Full ] && return 0
+  cv=$(read_int constant_charge_voltage_max)
+  [ -n "$2" ] && [ -n "${cv}" ] || return 0
+  term=$(read_int charge_term_current)
+  [ -n "${term}" ] || term=${TERM_UA}
+  [ "$2" -ge $((cv - FULL_MARGIN)) ] && [ -n "$3" ] && [ "$3" -le "${term}" ]
+}
+
+# A counter left low ($1 counter, $2 full charge, $3 current, $4 voltage,
+# on battery): the lowest voltage of the last RAISE_READINGS readings reads
+# L on the ocv table, and the pack has at least 2L - 100 %; RAISE_GAP
+# points over the counter, the counter goes to it.
+RAISE_WIN=() LOWERED="" CHARGER_AT=""
+raise() {
+  local now=$1 full=$2 cur=$3 volt=$4 low v level least cap target
+  [ "${#OCV_UV[@]}" -ge 2 ] || return 0
+  if [ -z "${now}" ] || [ -z "${full}" ] || [ "${full}" -le 0 ] || [ -z "${cur}" ] || [ -z "${volt}" ] ||
+     [ -n "${LOWERED}" ] || { [ -n "${CHARGER_AT}" ] && [ $((T - CHARGER_AT)) -lt "${SETTLE}" ]; } ||
+     [ "${cur}" -gt $((-RAISE_MIN_UA)) ] || [ "${cur}" -lt $((-RAISE_MAX_UA)) ] ||
+     [ "${volt}" -lt 2700000 ] || [ "${volt}" -gt 4450000 ]; then
+    RAISE_WIN=()
+    return 0
+  fi
+  RAISE_WIN+=("${volt}")
+  [ "${#RAISE_WIN[@]}" -gt "${RAISE_READINGS}" ] && RAISE_WIN=("${RAISE_WIN[@]:1}")
+  [ "${#RAISE_WIN[@]}" -ge "${RAISE_READINGS}" ] || return 0
+  low=${RAISE_WIN[0]}
+  for v in "${RAISE_WIN[@]}"; do [ "${v}" -lt "${low}" ] && low=${v}; done
+  level=$(ocv_level "${low}") || return 0
+  least=$((2 * level - 100))
+  cap=$((now * 100 / full))
+  [ $((least - cap)) -ge "${RAISE_GAP}" ] || return 0
+  target=$((full / 100 * least))
+  RAISE_WIN=()
+  if echo "${target}" >"${BATTERY}/charge_now" 2>/dev/null; then
+    say "counter left low: ${low} uV at ${cur} uA reads ${level}%, the pack has ${least}% or more against the counter's ${cap}%: ${now} -> ${target} uAh"
+    # No charge the pack took: kept out of the counter's drop.
+    [ -n "${ANCHOR}" ] && JUMPED=$((JUMPED + now - target))
+    LAST=${target}
+  else
+    say "the gauge refused the counter ${target} uAh"
+  fi
+}
+
+# One reading: a finished charge starts a cycle, the current adds up.
 step() {
-  local status now full current fall v
+  local status now full current volt fall v
   status=$(cat "${BATTERY}/status" 2>/dev/null)
   now=$(read_int charge_now)
   full=$(read_int charge_full)
   current=$(read_int current_avg)
-  # A fall the current does not explain: the counter was set down.
-  if [ -n "${ANCHOR}" ] && [ -n "${now}" ] && [ -n "${LAST}" ] && [ -n "${current}" ] &&
+  volt=$(read_int voltage_avg)
+  # A fall the current does not explain: the counter was set down (the
+  # kernel near empty, or at a rested voltage). No raise after it in this
+  # discharge: the kernel saw the pack lower.
+  if [ -n "${now}" ] && [ -n "${LAST}" ] && [ -n "${current}" ] &&
      [ -n "${GAP}" ] && [ "${GAP}" -gt 0 ] && [ "${GAP}" -le "${MAX_GAP}" ]; then
     fall=$((LAST - now + current * GAP / 3600))
     if [ "${fall}" -gt "${DRIFT}" ]; then
-      JUMPED=$((JUMPED + fall))
-      say "the counter was set down by ${fall} uAh (${LAST} -> ${now}): not counted as given"
+      [ "${status}" = Discharging ] && LOWERED=1
+      if [ -n "${ANCHOR}" ]; then
+        JUMPED=$((JUMPED + fall))
+        say "the counter was set down by ${fall} uAh (${LAST} -> ${now}): not counted as given"
+      fi
     fi
   fi
   [ -n "${now}" ] && LAST=${now}
   v=$(rest_v)
   [ -n "${v}" ] && LASTV=${v}
-  # Full: the counter at the full charge, on a charger.
+  if [ "${status}" = Discharging ]; then
+    raise "${LAST}" "${full}" "${current}" "${volt}"
+  else
+    CHARGER_AT=${T} LOWERED="" RAISE_WIN=()
+  fi
+  # Full: the counter at the full charge, on a charger, the charge finished.
   if [ "${status}" != Discharging ] && [ -n "${now}" ] && [ -n "${full}" ] &&
-     [ "${now}" -ge $((full - full / 100)) ]; then
+     [ "${now}" -ge $((full - full / 100)) ] && finished "${status}" "${volt}" "${current}"; then
     [ -z "${ANCHOR}" ] && say "full charge: cycle started at ${now} uAh"
     ANCHOR=${now} USED=0 JUMPED=0
     return 0
@@ -174,32 +407,48 @@ step() {
   return 0
 }
 
-mean() {
-  local sum=0 n=0 v
-  for v in $1; do sum=$((sum + v)); n=$((n + 1)); done
-  [ "${n}" -gt 0 ] && echo $((sum / n))
+# A cycle's capacity ($1) into the learned one: 0 when the capacity was
+# taken again, 1 when the cycle is held.
+learn() {
+  local given=$1 keep
+  if [ -z "${FCC}" ] || [ -n "${STALE}" ]; then
+    [ -n "${STALE}" ] && say "empty: the pack measured again after the gauge started over: ${given} uAh replaces ${FCC} uAh"
+    HISTORY=${given} PENDING="" STALE=""
+  elif close_to "${given}" "${FCC}" "${AGREE_PCT}"; then
+    # shellcheck disable=SC2086
+    keep=$(printf '%s\n' ${HISTORY} "${given}" | tail -n "${SAMPLES}" | tr '\n' ' ')
+    HISTORY=${keep% } PENDING=""
+  elif [ -n "${PENDING}" ] && close_to "${given}" "${PENDING}" "${CONFIRM_PCT}"; then
+    say "empty: a second cycle (${PENDING}, ${given} uAh) away from the capacity ${FCC} uAh: another pack"
+    HISTORY="${PENDING} ${given}" PENDING=""
+  else
+    PENDING=${given}
+    say "empty: the pack gave ${given} uAh, over ${AGREE_PCT}% from the capacity ${FCC} uAh: held, the capacity kept (a second cycle like it replaces it)"
+    return 1
+  fi
+  FCC=$(median "${HISTORY}")
+  return 0
 }
 
 # The low battery power off: the cycle's capacity, and the counter to 0.
 empty() {
-  local now design dropped given keep
+  local now design dropped given
   load
   check_boot
+  sanitize
   now=$(read_int charge_now)
   design=$(read_int charge_full_design)
   if [ -n "${ANCHOR}" ] && [ -n "${now}" ] && [ -n "${design}" ]; then
     dropped=$((ANCHOR - now - JUMPED))
     given=${dropped}
     [ "${USED}" -gt "${given}" ] && given=${USED}
-    if [ "${given}" -ge "${MIN_UAH}" ] && [ "${given}" -le $((design * 2)) ]; then
-      # shellcheck disable=SC2086
-      keep=$(printf '%s\n' ${HISTORY} "${given}" | tail -n "${SAMPLES}" | tr '\n' ' ')
-      HISTORY=${keep% }
-      FCC=$(mean "${HISTORY}")
-      say "empty: the pack gave ${given} uAh (counter ${dropped}, current ${USED}, set down ${JUMPED}); capacity ${FCC} uAh (${HISTORY})"
-      apply
+    if plausible "${given}" "${design}"; then
+      if learn "${given}"; then
+        say "empty: the pack gave ${given} uAh (counter ${dropped}, current ${USED}, set down ${JUMPED}); capacity ${FCC} uAh (${HISTORY})"
+        apply
+      fi
     else
-      say "empty: ${given} uAh is no measure (counter ${dropped}, current ${USED}); capacity kept"
+      say "empty: ${given} uAh is no measure (counter ${dropped}, current ${USED}; ${LOW_PCT}-${HIGH_PCT}% of ${design} uAh); capacity kept"
     fi
   else
     say "empty: no full charge before it; capacity kept"
@@ -223,8 +472,11 @@ if [ "$1" = empty ]; then
   exit 0
 fi
 
+load_dt
 load
 check_boot
+sanitize
+check_reset
 apply
 save
 ROUND=0 THEN="" SAVED=0
