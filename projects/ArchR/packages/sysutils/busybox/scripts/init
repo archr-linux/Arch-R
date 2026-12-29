@@ -586,6 +586,9 @@ charger_power_on() {
   local cache="${CHARGE_CACHE:-/storage/.cache}" regmap="${CHARGE_REGMAP:-/sys/kernel/debug/regmap}"
   local n on d mounted v
   [ -x "${CHARGE_SCREEN:-/sysroot/usr/bin/archr-charge}" ] || return 1
+  # RK3562: the eMMC loader shows its own charging screen; booting the card
+  # means POWER was pressed (archr-charge-boot boots too).
+  grep -qs 'rockchip,rk3562' "${CHARGE_COMPAT:-/proc/device-tree/compatible}" && return 1
   [ -e "${cache}/archr-charge-boot.reboot" ] && return 1
   n="$(cat "${cache}/archr-charge-boot" 2>/dev/null)"
   case "${n}" in ''|*[!0-9]*) n=0 ;; esac
