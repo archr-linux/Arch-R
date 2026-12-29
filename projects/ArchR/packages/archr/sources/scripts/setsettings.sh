@@ -425,6 +425,14 @@ function set_ra_videodriver() {
         opengl)
             add_setting "none" "video_driver" "gl"
         ;;
+        *)
+            # Nothing set: a 32-bit core stays on gl all the same. RetroArch
+            # saves the appended video_driver on exit, so after a Vulkan game
+            # (Azahar, Archer Ultra 64, a vulkan backend) retroarch.cfg reads
+            # vulkan, which the 32-bit RetroArch cannot open (the game quit
+            # at once).
+            ra32_core && add_setting "none" "video_driver" "gl"
+        ;;
     esac
 }
 

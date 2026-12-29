@@ -349,6 +349,14 @@ for override in '' 'global.graphics_backend=opengl' '3ds.graphics_backend=opengl
 done
 CORE_UNDER_TEST=mgba azahar
 check "other cores: driver left to RetroArch" "! grep -q '^video_driver = ' '${A}'"
+USER_RA_KEEP=${USER_RA}
+USER_RA='video_driver = "vulkan"'
+CORE_UNDER_TEST=gpsp azahar
+check "a 32-bit core over a saved vulkan driver: gl" \
+  "has 'video_driver = \"gl\"' '${A}' && [ \$(grep -c '^video_driver = ' '${A}') = 1 ]"
+CORE_UNDER_TEST=mgba azahar
+check "a 64-bit core over a saved vulkan driver: left to RetroArch" "! grep -q '^video_driver = ' '${A}'"
+USER_RA=${USER_RA_KEEP}
 CORE_UNDER_TEST=mgba azahar "3ds.graphics_backend=vulkan"
 check "other cores on libmali: Vulkan still needs panfrost" \
   "[ -d /sys/module/panfrost ] || has 'video_driver = \"gl\"' '${A}'"
