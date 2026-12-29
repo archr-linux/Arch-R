@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="203"
+PKG_REV="204"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -461,7 +461,8 @@ EOF
   enable_service archr-boot-trace.service
 
   ### Off and on the charger, plugging the cable turns the console on: the
-  ### PMIC says so (ON_SOURCE), and it goes back off (archr-charge-boot).
+  ### PMIC says so (ON_SOURCE), and archr-charge-boot shows the charging
+  ### screen (archr-charge, archr-splash) or goes back off.
   enable_service archr-charge-boot.service
 
   ### Launcher modules with network never reach this device's own

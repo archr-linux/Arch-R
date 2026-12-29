@@ -1,7 +1,7 @@
 [Unit]
-Description=Power off again when only the charger turned the console on
-# Early: the console should go back off before the screen and the
-# launcher come up. It needs the PMIC registers (debugfs) and /storage
+Description=Charging screen when only the charger turned the console on
+# Early: the charging screen (or the power-off) comes before the
+# launcher. It needs the PMIC registers (debugfs) and /storage
 # for the counter that keeps a stuck register from blocking every boot.
 DefaultDependencies=no
 RequiresMountsFor=/storage
@@ -13,6 +13,9 @@ ConditionPathIsDirectory=/sys/kernel/debug/regmap
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/archr-charge-boot
+# The charging screen runs as long as the charge does (hours): no timeout,
+# or systemd would kill it after 90 s and boot the system.
+TimeoutStartSec=infinity
 # Stays "active" so that its stop runs on the way down, while /storage is
 # still mounted: it marks a reboot for the next boot.
 RemainAfterExit=yes

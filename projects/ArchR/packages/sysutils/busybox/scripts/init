@@ -578,10 +578,41 @@ hdmi_con() {
   fi
 }
 
+charger_power_on() {
+  # The charger alone turned the console on (PMIC ON_SOURCE 0xf5: bit 6
+  # without bit 7) and archr-charge-boot will show the charging screen:
+  # the same checks it makes (no reboot mark, fewer than 3 in a row, the
+  # screen installed). Any doubt: no (the boot screen plays).
+  local cache="${CHARGE_CACHE:-/storage/.cache}" regmap="${CHARGE_REGMAP:-/sys/kernel/debug/regmap}"
+  local n on d mounted v
+  [ -x "${CHARGE_SCREEN:-/sysroot/usr/bin/archr-charge}" ] || return 1
+  [ -e "${cache}/archr-charge-boot.reboot" ] && return 1
+  n="$(cat "${cache}/archr-charge-boot" 2>/dev/null)"
+  case "${n}" in ''|*[!0-9]*) n=0 ;; esac
+  [ "${n}" -ge 3 ] && return 1
+  if [ ! -d "${regmap}" ] && [ -z "${CHARGE_REGMAP}" ]; then
+    mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null && mounted=1
+  fi
+  on=
+  for d in "${regmap}"/*-0020; do
+    [ -r "${d}/registers" ] || continue
+    grep -qs '^rk8' "${d}/name" || grep -qs '^rk8' "/sys/bus/i2c/devices/${d##*/}/name" || continue
+    on="$(sed -n 's/^f5: \([0-9a-f][0-9a-f]\)$/\1/p' "${d}/registers")"
+    [ -n "${on}" ] && break
+  done
+  [ -n "${mounted}" ] && umount /sys/kernel/debug 2>/dev/null
+  [ -n "${on}" ] || return 1
+  v=$((0x${on}))
+  [ $((v & 0x40)) -ne 0 ] && [ $((v & 0x80)) -eq 0 ]
+}
+
 load_splash() {
   # Pixel Odyssey: plays until sway takes the display; the boot steps reach
   # it through progress() and, after switch_root, tocon. Its animations live
   # on the system partition. Without it the boot goes on as text.
+  # Not when the charging screen comes next (archr-charge-boot): it would
+  # play a few seconds and stop.
+  charger_power_on && return 0
   if /usr/bin/archr-splash start --data /sysroot/usr/share/archr-splash; then
     if [ -f "/storage/.configured" ]; then
       /usr/bin/archr-splash msg "Loading, please wait..."
