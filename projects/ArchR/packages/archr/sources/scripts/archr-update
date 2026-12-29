@@ -554,9 +554,13 @@ list_targets() {
 }
 
 # The release's changelog.txt: the version it brings, then the notes.
+# Only its head is read (the newest update is on top): the file grows with
+# every update, and past 64 KiB a whole-file limit failed the download, so
+# NEW_VERSION stayed empty and no update was recorded (RK3326, 20261228).
+# A server that ignores the range sends it all, still bounded.
 fetch_notes() {
     local notes
-    notes="$(curl -fsSL --max-time 10 --max-filesize 65536 \
+    notes="$(curl -fsSL --max-time 20 --range 0-32767 --max-filesize 1048576 \
         "${REPO}/${TAG}/changelog.txt" 2>/dev/null)" || notes=""
     NEW_VERSION="$(printf '%s\n' "${notes}" | sed -n '1s/^[[:space:]]*\([^[:space:]]*\)[[:space:]]*$/\1/p')"
     case "${NEW_VERSION}" in
