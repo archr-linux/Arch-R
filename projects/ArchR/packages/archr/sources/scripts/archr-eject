@@ -1,0 +1,175 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2025-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# Ejects what can be pulled out: the second card (automount, at
+# /storage/games-external) or a USB drive (udevil, at /var/media/<label>).
+# The launcher's Storage page and its Start menu run it.
+#
+#   archr-eject eject MOUNT     write what is pending and unmount MOUNT
+#   archr-eject holders MOUNT   who has files open there (always exit 0)
+#
+# eject exits 0 when it is done, 1 when something still uses the drive (it
+# stays mounted), 2 when nothing removable is mounted at MOUNT, 3 on any
+# other failure. Busy, or asked for holders, it prints who uses the drive,
+# one word a line, each once, in this order: player (Archer Player), game
+# (a game or an emulator), share (the PC's access: Samba, the web share,
+# SFTP, MTP), other. Nothing is ever killed: the player is told what to
+# close and tries again.
+#
+# Paths can be redirected for the host test (tests/archr_eject_test.sh).
+
+PROC="${EJECT_PROC:-/proc}"
+MOUNTS="${EJECT_MOUNTS:-${PROC}/mounts}"
+STORAGE="${EJECT_STORAGE:-/storage}"
+MEDIA="${EJECT_MEDIA:-/var/media}"
+EXTERNAL="${STORAGE}/games-external"
+
+usage() {
+  echo "usage: ${0##*/} eject|holders /storage/games-external|/var/media/NAME" >&2
+  exit 3
+}
+
+# Only the two places a removable drive is mounted, never a path that
+# merely leads there (/var/media/x/.., a folder on the card).
+removable() {
+  case ${1} in
+    "${EXTERNAL}") return 0 ;;
+    "${MEDIA}"/*)
+      local name=${1#"${MEDIA}"/}
+      case ${name} in "" | . | .. | */*) return 1 ;; esac
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# The device mounted at $1, from the mount table (octal escapes decoded:
+# udevil names the folder after the label, which may hold spaces).
+device_at() {
+  P="$1" awk '
+    function unescape(s,  out, i, c) {
+      out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\\" && substr(s, i + 1, 3) ~ /^[0-7][0-7][0-7]$/) {
+          out = out sprintf("%c", (substr(s, i + 1, 1) * 64) + (substr(s, i + 2, 1) * 8) + substr(s, i + 3, 1))
+          i += 3
+        } else out = out c
+      }
+      return out
+    }
+    BEGIN { p = ENVIRON["P"] }
+    unescape($2) == p { d = unescape($1) } END { print d }' "${MOUNTS}"
+}
+
+# True when the path is the mount or lies under it.
+inside() {
+  case ${1} in "${MOUNT}" | "${MOUNT}"/*) return 0 ;; esac
+  return 1
+}
+
+# Whether process $1 has anything on the mount: its folder, its root, its
+# program, an open file, or a mapped one (a library run from the drive).
+# One ls a process, not a readlink a link: the scan runs over every process
+# on a slow console while the player waits.
+holds() {
+  local dir="${PROC}/${1}" line target
+  while IFS= read -r line; do
+    target=${line#* -> }
+    [ "${target}" != "${line}" ] && inside "${target}" && return 0
+  done < <(ls -l "${dir}/cwd" "${dir}/root" "${dir}/exe" "${dir}/fd/" 2>/dev/null)
+  grep -qF " ${MOUNT}/" "${dir}/maps" 2>/dev/null
+}
+
+# What kind of user process $1 is, by its name and its parents': Archer
+# Player, the PC's access, or a game (RetroArch, or anything runemu.sh
+# started: standalone emulators and ports have names of their own).
+kind() {
+  local pid=${1} comm steps=0
+  while [ -n "${pid}" ] && [ "${pid}" -gt 1 ] 2>/dev/null && [ "${steps}" -lt 32 ]; do
+    comm=$(cat "${PROC}/${pid}/comm" 2>/dev/null)
+    case ${comm} in
+      archr-player*) echo player; return ;;
+      # comm holds at most 15 characters: simple-http-server is cut.
+      smbd* | simple-http-ser* | sftp-server | vsftpd | umtprd) echo share; return ;;
+      retroarch* | runemu.sh) echo game; return ;;
+    esac
+    if tr '\0' ' ' <"${PROC}/${pid}/cmdline" 2>/dev/null | grep -q runemu; then
+      echo game
+      return
+    fi
+    pid=$(awk '/^PPid:/ { print $2 }' "${PROC}/${pid}/status" 2>/dev/null)
+    steps=$((steps + 1))
+  done
+  echo other
+}
+
+# Every kind that holds the mount, each once, in the fixed order. The
+# unified storage's mergerfs is not a user: automount eject takes the union
+# down first, and a file still open through it makes that eject say busy.
+holders() {
+  local dir pid found=
+  for dir in "${PROC}"/[0-9]*; do
+    pid=${dir##*/}
+    [ "${pid}" = "$$" ] || [ "${pid}" = "${BASHPID}" ] && continue
+    [ "$(cat "${dir}/comm" 2>/dev/null)" = mergerfs ] && continue
+    holds "${pid}" && found+=" $(kind "${pid}")"
+  done
+  for k in player game share other; do
+    case " ${found} " in *" ${k} "*) echo "${k}" ;; esac
+  done
+}
+
+# Unmounting failed although no process was seen (a kernel user, a race):
+# still busy, said as plainly as we can.
+busy() {
+  local who
+  who=$(holders)
+  echo "${who:-other}"
+  exit 1
+}
+
+[ $# -eq 2 ] || usage
+ACTION=${1}
+MOUNT=${2%/}
+case ${ACTION} in eject | holders) ;; *) usage ;; esac
+removable "${MOUNT}" || exit 2
+DEVICE=$(device_at "${MOUNT}")
+[ -n "${DEVICE}" ] || exit 2
+
+if [ "${ACTION}" = holders ]; then
+  holders
+  exit 0
+fi
+
+WHO=$(holders)
+if [ -n "${WHO}" ]; then
+  echo "${WHO}"
+  exit 1
+fi
+sync
+
+if [ "${MOUNT}" = "${EXTERNAL}" ]; then
+  # automount owns the card: unified storage and the PortMaster binds go
+  # with it, and come back if the card turns out busy.
+  automount eject >/dev/null 2>&1
+  case $? in
+    0) exit 0 ;;
+    1) busy ;;
+    2) exit 2 ;;
+    *) exit 3 ;;
+  esac
+fi
+
+# udevil mounted the drive and may unmount it; plain umount if udevil is
+# not there or refuses (we run as root). Gone either way counts.
+if ! udevil umount "${MOUNT}" >/dev/null 2>&1 && ! umount "${MOUNT}" >/dev/null 2>&1 &&
+  [ -n "$(device_at "${MOUNT}")" ]; then
+  busy
+fi
+# The unit that mounted it stops too: its ExecStopPost takes the share off
+# Samba, and the next plug starts it again.
+systemctl --no-block stop "udevil-mount@${DEVICE}.service" >/dev/null 2>&1
+rmdir "${MOUNT}" 2>/dev/null
+exit 0

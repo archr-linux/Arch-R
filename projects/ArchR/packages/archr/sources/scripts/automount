@@ -4,6 +4,7 @@
 # Copyright (C) 2025-present ArchR (https://github.com/archr-linux/Arch-R)
 #
 # Second microSD (SD2). The card is mounted at /storage/games-external only.
+# USB drives are never taken for it: udevil mounts them at /var/media.
 # Its ROM folder, <card>/roms when it exists, else the card root (dArkOS
 # layout), is published as the symlink /run/archr/roms2, which the launcher
 # lists next to /storage/roms.
@@ -74,6 +75,16 @@ disk_of() {
 }
 system_disk() {
   disk_of "$(mounted_at "${STORAGE}")"
+}
+# A USB disk (a pendrive, a card reader) is udevil's, at /var/media, with
+# its own Eject: never the second card. Plugged in at boot it was tried
+# first (sort -r puts /dev/sd* before mmcblk) and became "Second card".
+# /sys/class/block/<disk> leads through the USB bus (.../usb1/1-1/...).
+usb_disk() {
+  case "/$(readlink "${SYS_BLOCK}/$(disk_of "${1}")" 2>/dev/null)/" in
+    */usb[0-9]*/*) return 0 ;;
+  esac
+  return 1
 }
 
 # System folders (named as on SD1) with something in them, under $1.
@@ -341,6 +352,11 @@ find_games() {
     then
       continue
     fi
+    if usb_disk "${dev}"
+    then
+      log $0 "${dev} is a USB drive, left to udevil."
+      continue
+    fi
     if [ -L "${SYS_BLOCK}/$(disk_of "${dev}")boot0" ]
     then
       log $0 "Device ${dev} might be Android, ignoring."
@@ -408,6 +424,11 @@ fi
 
 load_modules
 GAMES_DEVICE=$(get_setting system.gamesdevice)
+if [ -e "${GAMES_DEVICE}" ] && usb_disk "${GAMES_DEVICE}"
+then
+  log $0 "${GAMES_DEVICE} is a USB drive, left to udevil."
+  GAMES_DEVICE=
+fi
 if { [ -e "${GAMES_DEVICE}" ] && mount_games "${GAMES_DEVICE}"; } || find_games
 then
   create_game_dirs
