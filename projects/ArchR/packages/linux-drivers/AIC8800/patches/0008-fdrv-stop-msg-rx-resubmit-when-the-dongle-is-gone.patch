@@ -1,0 +1,37 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] aic8800 fdrv: stop resubmitting the message rx URBs once the dongle is gone
+
+After a USB reset or an unplug, usb_submit_urb() on the message IN
+endpoint fails with -ENODEV. aicwf_usb_submit_msg_rx_urb() returned 0
+anyway, after mdelay(100), so aicwf_usb_msg_rx_submit_all_urb() took
+the buffer back and tried again forever: "usb submit msg rx urb
+fail:-19" ten times a second on the console, until a power off. Return
+the error for -ENODEV and -ESHUTDOWN and stop the refill, as the data
+rx path already does.
+---
+--- a/aic8800_fdrv/aicwf_usb.c
++++ b/aic8800_fdrv/aicwf_usb.c
+@@ -913,6 +913,10 @@
+         usb_buf->skb = NULL;
+         aicwf_usb_msg_rx_buf_put(usb_dev, usb_buf);
+ 
++        /* The dongle is gone (reset, unplugged): stop, as the data path
++         * does; retrying here looped forever, every 100 ms. */
++        if (ret == -ENODEV || ret == -ESHUTDOWN)
++            return ret;
+         mdelay(100);
+     }
+     return 0;
+@@ -929,8 +933,11 @@
+     }
+ 
+     while((usb_buf = aicwf_usb_msg_rx_buf_get(usb_dev)) != NULL) {
+-        if (aicwf_usb_submit_msg_rx_urb(usb_dev, usb_buf)) {
++        int err = aicwf_usb_submit_msg_rx_urb(usb_dev, usb_buf);
++        if (err) {
+             AICWFDBG(LOGERROR, "usb msg rx refill fail\n");
++            if (err == -ENODEV || err == -ESHUTDOWN)
++                return;
+             if (usb_dev->state != USB_UP_ST)
+                 return;
+         }
