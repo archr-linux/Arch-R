@@ -1,0 +1,111 @@
+From 1cff375201adce3f23282cfc7027e862916d0e3a Mon Sep 17 00:00:00 2001
+From: ArchR <noreply@arch-r.io>
+Date: Mon, 28 Dec 2026 14:24:51 -0300
+Subject: [PATCH] cpuidle: psci: keep the PX30 cluster power-down state off by
+ default
+
+Since pstore reports started, RK3326 consoles (R36S, clones, Soy Sauce,
+RGB10X) panic with a CPU just out of idle through the broadcast timer:
+tick_handle_oneshot_broadcast or tick_receive_broadcast calls
+hrtimer_interrupt, and it faults or BUGs at once. 84 reports from 34
+consoles, kernels built from 25 Nov to 23 Dec, CPU at 1008 to 1850 MHz,
+DDR at 528 or 666 MHz, libmali and panfrost alike.
+
+The oopses show words executed that are not in the image. At
+hrtimer_interrupt+0x34 the image has b9401661 (ldr w1, [x19, #0x14]);
+three reports dump a9046b61 there, and two that dump the right word
+faulted at x27 + 0x40, which only the stp x1, x26, [x27, #0x40] of
+a9046b61 explains. At +0x54 91003279 (add x25, x19, #0xc) turns into
+f9000c79 (str x25, [x3, #0x18]), the NULL + 0x20 faults, and leaves x25
+unset, the ktime_get_update_offsets_now faults. In the three bad words
+that were dumped, some bytes repeat the word 16 bytes before them, and
+the same bad word turns up on different consoles. Data read in that window is just as wrong: the
+hrtimer_bases lock word (queued_spin_lock_slowpath with a garbage tail),
+the broadcast device pointer, the irq_desc of the timer. One report has
+all four CPUs fault on the same bad word in the same 60 us: the copy
+was shared, in L2 or DRAM.
+
+The timer code is the first thing a CPU runs after it leaves a deep
+idle state; if the cluster was powered down, its L2 is cold and those
+fetches all go to DRAM. Why they come back wrong is not settled (DDR
+read timing at the DMC rates, or the cluster power-up in BL31); every
+report has the CPU leaving deep idle. Keeping the cluster out of power-down
+leaves the hot timer path in L2. The per-CPU power-down state (and the
+broadcast timer it needs) stays.
+
+The state is marked CPUIDLE_FLAG_OFF, not dropped: it is still listed
+and "echo 0 > /sys/devices/system/cpu/cpuN/cpuidle/state2/disable"
+turns it back on, so one kernel can test both ways. No exported symbol
+or structure changes, so out-of-tree modules keep loading.
+
+Rockchip's BL31 uses the original PSCI power_state format, where bits
+25:24 give the affinity level the state powers down (0x0010000 is the
+CPU, 0x1010000 the cluster in px30.dtsi and the vendor DTBs). This is
+done in the driver, not in px30.dtsi, because consoles running
+generated DTBs carry the vendor idle-states too.
+---
+ drivers/cpuidle/cpuidle-psci.c | 34 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/drivers/cpuidle/cpuidle-psci.c b/drivers/cpuidle/cpuidle-psci.c
+index 4ad8d614a..0abb51f3f 100644
+--- a/drivers/cpuidle/cpuidle-psci.c
++++ b/drivers/cpuidle/cpuidle-psci.c
+@@ -18,6 +18,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/psci.h>
++#include <uapi/linux/psci.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/slab.h>
+@@ -320,6 +321,37 @@ static int psci_cpu_init_idle(struct device *dev, struct cpuidle_driver *drv,
+ 	return ret;
+ }
+ 
++/*
++ * PX30/RK3326: right after the cluster leaves its power-down state, the first
++ * instruction and data fetches can return corrupted words (in the field:
++ * hrtimer_interrupt executing words that are not in the kernel image, and
++ * garbage hrtimer_bases/irq_desc fields, always on a CPU just out of idle
++ * through the broadcast timer). Keep the cluster states off by default; the
++ * per-CPU idle state stays. "echo 0 > .../cpuidle/stateN/disable" turns a
++ * state back on for testing.
++ *
++ * Rockchip's BL31 uses the original power_state format, where bits 25:24
++ * carry the affinity level the state powers down (0x0010000 is a CPU,
++ * 0x1010000 the cluster in the px30 idle-states).
++ */
++static void psci_idle_px30_cluster_off(struct cpuidle_driver *drv, int cpu)
++{
++	struct psci_cpuidle_data *data = per_cpu_ptr(&psci_cpuidle_data, cpu);
++	int i;
++
++	if (!of_machine_is_compatible("rockchip,px30") &&
++	    !of_machine_is_compatible("rockchip,rk3326"))
++		return;
++
++	for (i = 1; i < drv->state_count; i++) {
++		if (!(data->psci_states[i] & PSCI_0_2_POWER_STATE_AFFL_MASK))
++			continue;
++		drv->states[i].flags |= CPUIDLE_FLAG_OFF;
++		pr_info_once("PX30: cluster power-down idle state %s off by default\n",
++			     drv->states[i].name);
++	}
++}
++
+ static void psci_cpu_deinit_idle(int cpu)
+ {
+ 	struct psci_cpuidle_data *data = per_cpu_ptr(&psci_cpuidle_data, cpu);
+@@ -390,6 +422,8 @@ static int psci_idle_init_cpu(struct device *dev, int cpu)
+ 		return ret;
+ 	}
+ 
++	psci_idle_px30_cluster_off(drv, cpu);
++
+ 	ret = cpuidle_register(drv, NULL);
+ 	if (ret)
+ 		goto deinit;
+-- 
+2.56.1
+
