@@ -32,6 +32,7 @@
 : "${CHARGE_SCREEN:=/usr/bin/archr-charge}"
 : "${SPLASH:=/usr/bin/archr-splash}"
 : "${SYSFS:=/sys}"
+: "${DT_COMPAT:=/proc/device-tree/compatible}"
 COUNT=${CACHE}/archr-charge-boot
 LOG=${CACHE}/archr-charge-boot.log
 MARK=${CACHE}/archr-charge-boot.reboot
@@ -69,6 +70,16 @@ done
 v=$((0x${on}))
 if [ $((v & 0x40)) -eq 0 ] || [ $((v & 0x80)) -ne 0 ]; then
   rm -f "${COUNT}"
+  exit 0
+fi
+
+# An RK3562 (AISLPC) keeps its maker's loader on the eMMC: plugged in while
+# off, that loader shows its own charging screen and starts the card only
+# when POWER is pressed. So a charger power-on that reaches us is the user
+# asking to boot (2026-12-29: our screen came up after theirs).
+if grep -qs 'rockchip,rk3562' "${DT_COMPAT}"; then
+  rm -f "${COUNT}"
+  log "on=0x${on}: RK3562, the eMMC loader already showed its charging screen: booting"
   exit 0
 fi
 

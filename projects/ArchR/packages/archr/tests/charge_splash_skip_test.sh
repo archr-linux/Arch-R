@@ -19,7 +19,8 @@ check() {
 
 sed -n '/^charger_power_on() {/,/^}/p' "${INIT}" >"${T}/fn.sh"
 [ -s "${T}/fn.sh" ] || { echo "FAIL charger_power_on not found in ${INIT}"; exit 1; }
-export CHARGE_CACHE="${T}/cache" CHARGE_REGMAP="${T}/regmap" CHARGE_SCREEN="${T}/archr-charge"
+export CHARGE_CACHE="${T}/cache" CHARGE_REGMAP="${T}/regmap" CHARGE_SCREEN="${T}/archr-charge" CHARGE_COMPAT="${T}/compatible"
+printf 'gameconsole,r36s\0rockchip,rk3326\0' >"${T}/compatible"
 mkdir -p "${CHARGE_CACHE}" "${CHARGE_REGMAP}/0-0020"
 echo rk817 >"${CHARGE_REGMAP}/0-0020/name"
 printf '#!/bin/sh\n' >"${CHARGE_SCREEN}"
@@ -29,6 +30,9 @@ skip() { sh -c ". '${T}/fn.sh'; charger_power_on" && echo skip || echo play; }
 
 on 40
 check "the charger alone: no boot screen" "$(skip)" "skip"
+printf 'aislpc,rg43v-pro\0rockchip,rk3562\0' >"${T}/compatible"
+check "RK3562, the charger alone: boot screen (the eMMC loader charged)" "$(skip)" "play"
+printf 'gameconsole,r36s\0rockchip,rk3326\0' >"${T}/compatible"
 on 80
 check "the power button: boot screen" "$(skip)" "play"
 on c0

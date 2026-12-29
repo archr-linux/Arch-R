@@ -16,7 +16,8 @@ check() {
   if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; FAILED=1; fi
 }
 
-export REGMAP="${TMP}/regmap" CACHE="${TMP}/cache" SYSFS="${TMP}/sys"
+export REGMAP="${TMP}/regmap" CACHE="${TMP}/cache" SYSFS="${TMP}/sys" DT_COMPAT="${TMP}/compatible"
+printf 'gameconsole,r36s\0rockchip,rk3326\0' >"${TMP}/compatible"
 # No charging screen until the tests below install one: today's behaviour.
 export CHARGE_SCREEN="${TMP}/bin/archr-charge" SPLASH="${TMP}/bin/archr-splash"
 mkdir -p "${REGMAP}/0-0020" "${TMP}/bin"
@@ -37,6 +38,11 @@ boot() { rm -f "${TMP}/powered-off"; sh "${SCRIPT}"; [ -e "${TMP}/powered-off" ]
 
 on 80
 check "the power button: boots" "$(boot)" "up"
+on 40
+printf 'aislpc,rg43v-pro\0rockchip,rk3562\0' >"${TMP}/compatible"
+check "RK3562, the charger alone: boots (the eMMC loader showed its screen)" "$(boot)" "up"
+check "  and leaves no count" "$([ -e "${CACHE}/archr-charge-boot" ] && echo yes || echo no)" "no"
+printf 'gameconsole,r36s\0rockchip,rk3326\0' >"${TMP}/compatible"
 on 40
 check "the charger alone: goes off again" "$(boot)" "off"
 
