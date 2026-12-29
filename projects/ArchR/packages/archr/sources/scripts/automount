@@ -423,12 +423,9 @@ then
 fi
 
 load_modules
+# A device set by hand (system.gamesdevice, nothing writes it) is taken as
+# set, a USB drive too: only the automatic scan leaves USB drives alone.
 GAMES_DEVICE=$(get_setting system.gamesdevice)
-if [ -e "${GAMES_DEVICE}" ] && usb_disk "${GAMES_DEVICE}"
-then
-  log $0 "${GAMES_DEVICE} is a USB drive, left to udevil."
-  GAMES_DEVICE=
-fi
 if { [ -e "${GAMES_DEVICE}" ] && mount_games "${GAMES_DEVICE}"; } || find_games
 then
   create_game_dirs
