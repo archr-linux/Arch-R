@@ -1,65 +1,432 @@
-#!/bin/sh
+#!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
 #
-# RK3326: the DDR boots at 528 MHz and px30_dmc caps it there. This lifts
-# the cap to 666 MHz (about 15% more memory bandwidth) once the board has
-# shown it takes it. A boot at 666 that dies before it is confirmed counts
-# against it: after two in a row the console stays at 528 for good, with no
-# new image. "archr-ddr-speed safe" / "archr-ddr-speed fast" pick by hand.
+# archr-ddr-speed: the speed of the RAM. On the RK3326 the DDR boots at
+# 528 MHz and px30_dmc caps it there; this lifts the cap to the user's
+# choice, system.ddr.mhz, once the system runs, and on every change at
+# once, without a reboot:
+#
+#   450   Economia       every board
+#   528   Seguro         every board (the speed before 02/12)
+#   666   Padrão         every board, the default ("auto" or unset)
+#   786   Experimental   only boards whose stock tree ran it (the original
+#                        R36S and the Soy Sauce, not the clones), only on
+#                        LPDDR3/LPDDR4 (786 is out of spec for DDR3-1333,
+#                        and the loader leaves the type, not the bin), and
+#                        only after its memory test passed
+#
+# A speed over 528 is confirmed after 180 s up. Two boots in a row that
+# end before that drop it one step (786 to 666, 666 to 528) with a toast,
+# and so does a switch the kernel does not make; a crash in the first
+# 180 s after a change counts as the second. Only one change at a time:
+# no change and no test while a CPU voltage step is in test or in trial
+# (archr-boot-tuning), and the other way round.
+#
+#   archr-ddr-speed                  at boot (archr-ddr-speed.service)
+#   archr-ddr-speed stop             at a clean shutdown
+#   archr-ddr-speed status           JSON: speeds offered, in force, test
+#   archr-ddr-speed set <MHz|auto>   save and apply now
+#   archr-ddr-speed test [786]       start the memory test (background)
+#   archr-ddr-speed confirm          180 s after a change (a timer)
+#   archr-ddr-speed safe | fast      528 | auto, as before
+#
+# On the RK3562 the loader in the eMMC trains the DDR and nothing here
+# changes it: status reads its real speed (the DFI cycles, or the SCMI
+# clock) and every change is refused.
 
-PARAM=/sys/module/px30_dmc/parameters/max_mhz
-STATE=/storage/.config/archr-ddr
-PENDING=${STATE}/pending	# boots at 666 not confirmed yet
-SAFE=${STATE}/safe		# stay at 528
-FAST_MHZ=666
-CONFIRM_S=180
+R=${ARCHR_DDR_ROOT:-}	# tests: a scratch root
+PARAMS=${R}/sys/module/px30_dmc/parameters
+PARAM=${PARAMS}/max_mhz
+DEVFREQ=${R}/sys/class/devfreq/dmc
+STATE=${R}/storage/.config/archr-ddr
+PENDING=${STATE}/pending	# boots (or a change) at > 528 not confirmed yet
+SAFE=${STATE}/safe		# before 3.3.2: stay at 528
+CONFIRMED=${STATE}/confirmed	# the speed the last confirmation saw
+TRIAL=${STATE}/trial		# a changed speed, not confirmed yet
+TESTED=${STATE}/tested786	# 786 passed its test
+TESTING=${STATE}/testing	# a test runs (left by a crash: it failed)
+RESULT=${STATE}/test.json	# the last test's end
+CPU_STATE=${R}/storage/.config/archr-tuning
+DT=${R}/proc/device-tree
+MEMINFO=${R}/proc/meminfo
+CONFIRM_S=${ARCHR_DDR_CONFIRM_S:-180}
+SWITCH_S=${ARCHR_DDR_SWITCH_S:-60}	# at boot the screen may come late
+LEVELS="450 528 666 786"
+DEFAULT=666
+TOP=786
+
+# shellcheck source=/dev/null
+. "${ARCHR_DDR_PROFILE:-/etc/profile}"
 
 log() { echo "archr-ddr-speed: $*"; }
 
+json_out() { printf '%s\n' "$1"; }
+fail() { json_out "{\"ok\":false,\"error\":\"$1\"}"; exit "${2:-1}"; }
+
+available() {
+  tr ' ' '\n' <"${DEVFREQ}/available_frequencies" 2>/dev/null | grep -E '^[0-9]+$'
+}
+
+has_rate() { available | grep -qx "$1000000"; }
+
+ddr_type() { cat "${PARAMS}/ddr_type" 2>/dev/null || echo unknown; }
+
+# The stock tree of the original R36S and the Soy Sauce runs 786; the
+# clones' (G80C-MB, G80CA-MB, R36S-V12 clone) has it disabled.
+board_786() {
+  local compat model
+  compat=$(tr '\0' '\n' <"${DT}/compatible" 2>/dev/null)
+  model=$(tr -d '\0' <"${DT}/model" 2>/dev/null)
+  grep -qx 'gameconsole,eeclone' <<<"${compat}" && return 1
+  case "${model}" in *[Cc]lone*) return 1 ;; esac
+  grep -qxE 'gameconsole,(r36s|soysauce)' <<<"${compat}"
+}
+
+type_786() {
+  case "$(ddr_type)" in lpddr3 | lpddr4 | lpddr4x) return 0 ;; esac
+  return 1
+}
+
+# The speeds this board offers, in MHz.
+levels() {
+  local mhz
+  for mhz in ${LEVELS}; do
+    has_rate "${mhz}" || continue
+    if [ "${mhz}" = "${TOP}" ]; then board_786 && type_786 || continue; fi
+    echo "${mhz}"
+  done
+}
+
+offered() { levels | grep -qx "$1"; }
+
+lower() {
+  case "$1" in 786) echo 666 ;; 666) echo 528 ;; *) echo 528 ;; esac
+}
+
+# The saved choice: a speed, or "auto" (666).
+setting() {
+  local v
+  v=$(get_setting system.ddr.mhz 2>/dev/null)
+  case "${v}" in
+    450 | 528 | 666 | 786) echo "${v}" ;;
+    *)
+      # Before 3.3.2 "safe" kept 528 for good.
+      if [ -e "${SAFE}" ]; then echo 528; else echo auto; fi
+      ;;
+  esac
+}
+
+# The speed to run: the choice, where the board offers it.
+target() {
+  local v
+  v=$(setting)
+  [ "${v}" = auto ] && v=${DEFAULT}
+  if [ "${v}" = "${TOP}" ] && { ! offered "${TOP}" || [ ! -e "${TESTED}" ]; }; then
+    v=${DEFAULT}
+  fi
+  offered "${v}" || v=528
+  echo "${v}"
+}
+
+cur_mhz() {
+  local f
+  f=$(cat "${DEVFREQ}/cur_freq" 2>/dev/null)
+  [[ "${f}" =~ ^[0-9]+$ ]] && echo $((f / 1000000))
+}
+
+language() {
+  local l
+  l=$(get_setting system.language 2>/dev/null)
+  echo "${l:0:2}"
+}
+
+toast() {
+  local kind=$1 key=$2 mhz=$3 title detail
+  case "$(language):${key}" in
+    pt:dropped) title="Memória baixada para ${mhz} MHz"; detail="O console não confirmou a velocidade escolhida" ;;
+    es:dropped) title="Memoria bajada a ${mhz} MHz"; detail="La consola no confirmó la velocidad elegida" ;;
+    ru:dropped) title="Память снижена до ${mhz} МГц"; detail="Консоль не подтвердила выбранную частоту" ;;
+    de:dropped) title="Speicher auf ${mhz} MHz gesenkt"; detail="Die Konsole hat die gewählte Geschwindigkeit nicht bestätigt" ;;
+    zh:dropped) title="内存已降至 ${mhz} MHz"; detail="主机未能确认所选速度" ;;
+    *:dropped) title="RAM lowered to ${mhz} MHz"; detail="The console did not confirm the chosen speed" ;;
+    pt:failed) title="Teste da memória a ${mhz} MHz falhou"; detail="A memória continua na velocidade anterior" ;;
+    es:failed) title="La prueba de memoria a ${mhz} MHz falló"; detail="La memoria sigue en la velocidad anterior" ;;
+    ru:failed) title="Тест памяти на ${mhz} МГц не пройден"; detail="Память осталась на прежней частоте" ;;
+    de:failed) title="Speichertest bei ${mhz} MHz fehlgeschlagen"; detail="Der Speicher bleibt bei der vorherigen Geschwindigkeit" ;;
+    zh:failed) title="内存 ${mhz} MHz 测试失败"; detail="内存保持原来的速度" ;;
+    *:failed) title="RAM test at ${mhz} MHz failed"; detail="The RAM stays at its previous speed" ;;
+    pt:passed) title="Memória a ${mhz} MHz aprovada"; detail="A nova velocidade já está em uso" ;;
+    es:passed) title="Memoria a ${mhz} MHz aprobada"; detail="La nueva velocidad ya está en uso" ;;
+    ru:passed) title="Память на ${mhz} МГц прошла тест"; detail="Новая частота уже используется" ;;
+    de:passed) title="Speicher bei ${mhz} MHz bestanden"; detail="Die neue Geschwindigkeit ist aktiv" ;;
+    zh:passed) title="内存 ${mhz} MHz 测试通过"; detail="新速度已生效" ;;
+    *:passed) title="RAM at ${mhz} MHz passed"; detail="The new speed is in use" ;;
+  esac
+  ${ARCHR_DDR_TOAST:-archr-toast} "${kind}" errors "${title}" "${detail}" >/dev/null 2>&1 || :
+}
+
+# A CPU voltage step in test or in trial (archr-boot-tuning).
+cpu_busy() { [ -e "${CPU_STATE}/testing" ] || [ -e "${CPU_STATE}/trial" ]; }
+ddr_busy() { [ -e "${TESTING}" ] || [ -e "${TRIAL}" ]; }
+
+# Cap the DDR at $1 and wait up to $2 s for devfreq to get there.
+switch() {
+  local mhz=$1 wait=$2 i=0
+  echo "${mhz}" >"${PARAM}" 2>/dev/null || return 1
+  [ -n "${ARCHR_DDR_KERNEL}" ] && ${ARCHR_DDR_KERNEL} "${mhz}"	# tests
+  while [ "$(cur_mhz)" != "${mhz}" ]; do
+    [ "${i}" -ge $((wait * 4)) ] && return 1
+    sleep 0.25
+    i=$((i + 1))
+  done
+  return 0
+}
+
+# The choice drops to $1 (a speed that failed, or failed twice).
+drop_to() {
+  local mhz=$1
+  if [ "${mhz}" = "${DEFAULT}" ]; then
+    set_setting system.ddr.mhz auto
+  else
+    set_setting system.ddr.mhz "${mhz}"
+  fi
+  rm -f "${PENDING}" "${TRIAL}"
+  sync
+  toast error dropped "${mhz}"
+  log "dropped to ${mhz} MHz"
+}
+
+# Run at $1, guarded: dropped one step while the kernel does not make it.
+run_at() {
+  local mhz=$1 wait=$2 next
+  while ! switch "${mhz}" "${wait}"; do
+    next=$(lower "${mhz}")
+    log "the DDR did not switch to ${mhz} MHz"
+    drop_to "${next}"
+    mhz=${next}
+    [ "${mhz}" -le 528 ] && { switch "${mhz}" "${wait}" || :; return 1; }
+  done
+  return 0
+}
+
+arm_confirm() {
+  if [ -n "${ARCHR_DDR_ROOT}" ]; then return 0; fi
+  # A newer change restarts the 180 s.
+  systemctl stop archr-ddr-confirm.timer >/dev/null 2>&1 || :
+  systemd-run --quiet --collect --unit=archr-ddr-confirm --on-active="${CONFIRM_S}" \
+    /usr/bin/archr-ddr-speed confirm >/dev/null 2>&1 || :
+}
+
+confirm() {
+  local mhz
+  mhz=$(cur_mhz)
+  rm -f "${PENDING}" "${TRIAL}"
+  [ -n "${mhz}" ] && echo "${mhz}" >"${CONFIRMED}"
+  sync
+  log "${mhz} MHz confirmed"
+}
+
+boot() {
+  local mhz strikes=0
+  [ -w "${PARAM}" ] || exit 0
+  mkdir -p "${STATE}"
+
+  # A test the console did not survive failed.
+  if [ -e "${TESTING}" ]; then
+    mhz=$(cat "${TESTING}" 2>/dev/null)
+    rm -f "${TESTING}" "${TESTED}"
+    echo "{\"state\":\"failed\",\"mhz\":${mhz:-786},\"reason\":\"crash\"}" >"${RESULT}"
+    sync
+    toast error failed "${mhz:-786}"
+    log "the test at ${mhz:-786} MHz ended with the console"
+  fi
+
+  mhz=$(target)
+  if [ "${mhz}" -le 528 ]; then
+    rm -f "${PENDING}" "${TRIAL}"
+    switch "${mhz}" "${SWITCH_S}" || log "the DDR did not switch to ${mhz} MHz"
+    log "DDR at ${mhz} MHz"
+    exit 0
+  fi
+
+  [ -s "${PENDING}" ] && strikes=$(cat "${PENDING}" 2>/dev/null)
+  case "${strikes}" in '' | *[!0-9]*) strikes=1 ;; esac
+  if [ -e "${PENDING}" ]; then
+    strikes=$((strikes + 1))
+    log "the last boot at ${mhz} MHz ended before it was confirmed (${strikes})"
+    if [ "${strikes}" -ge 2 ]; then
+      mhz=$(lower "${mhz}")
+      drop_to "${mhz}"
+      strikes=0
+      if [ "${mhz}" -le 528 ]; then
+        switch "${mhz}" "${SWITCH_S}" || :
+        exit 0
+      fi
+    fi
+  fi
+
+  echo "${strikes}" >"${PENDING}"
+  sync
+  run_at "${mhz}" "${SWITCH_S}" || exit 0
+  log "DDR cap lifted to ${mhz} MHz"
+  sleep "${CONFIRM_S}"
+  confirm
+}
+
+set_speed() {
+  local want=$1 mhz
+  [ -w "${PARAM}" ] || fail unsupported
+  case "${want}" in auto | 0) want=auto ;; 450 | 528 | 666 | 786) ;; *) fail bad_value 2 ;; esac
+  if [ "${want}" != auto ] && ! offered "${want}"; then fail not_offered 2; fi
+  [ "${want}" = "${TOP}" ] && [ ! -e "${TESTED}" ] && fail needs_test 2
+  [ -e "${TESTING}" ] && fail testing
+  cpu_busy && fail cpu_busy
+  mkdir -p "${STATE}"
+  set_setting system.ddr.mhz "${want}"
+  rm -f "${SAFE}"
+  mhz=$(target)
+  if [ "${mhz}" -gt 528 ] && [ "$(cat "${CONFIRMED}" 2>/dev/null)" != "${mhz}" ]; then
+    echo 1 >"${PENDING}"
+    echo "${mhz}" >"${TRIAL}"
+  else
+    rm -f "${PENDING}" "${TRIAL}"
+  fi
+  sync
+  if ! run_at "${mhz}" 10; then
+    json_out "{\"ok\":false,\"error\":\"switch\",\"mhz\":$(cur_mhz || echo 0)}"
+    exit 1
+  fi
+  [ -e "${TRIAL}" ] && arm_confirm
+  json_out "{\"ok\":true,\"mhz\":${mhz}}"
+}
+
+# Memory for memtester: what is free less a margin, at most 300 MB.
+test_mb() {
+  local kb mb
+  kb=$(sed -n 's/^MemAvailable: *\([0-9]*\) kB/\1/p' "${MEMINFO}" 2>/dev/null)
+  mb=$(((${kb:-0} / 1024) - 150))
+  [ "${mb}" -gt 300 ] && mb=300
+  echo "${mb}"
+}
+
+test_start() {
+  local mhz=${1:-${TOP}} mb
+  [ -w "${PARAM}" ] || fail unsupported
+  [ "${mhz}" = "${TOP}" ] || fail bad_value 2
+  offered "${mhz}" || fail not_offered 2
+  [ -e "${TESTING}" ] && fail testing
+  cpu_busy && fail cpu_busy
+  mb=$(test_mb)
+  [ "${mb}" -ge 64 ] || fail no_memory
+  if [ -n "${ARCHR_DDR_ROOT}" ]; then
+    test_run "${mhz}" >/dev/null
+  else
+    systemd-run --quiet --collect --unit=archr-ddr-test \
+      /usr/bin/archr-ddr-speed test-run "${mhz}" >/dev/null 2>&1 || fail start
+  fi
+  json_out "{\"ok\":true,\"started\":true,\"mhz\":${mhz},\"mb\":${mb}}"
+}
+
+# memtester while the DDR switches between 666 and the speed under test
+# every half second (the switch is the risky moment), then at that speed.
+test_run() {
+  local mhz=$1 mb prev ok=1 reason="" tog toggler
+  mb=$(test_mb)
+  mkdir -p "${STATE}"
+  echo "${mhz}" >"${TESTING}"
+  rm -f "${RESULT}"
+  echo "{\"state\":\"running\",\"mhz\":${mhz},\"mb\":${mb},\"since\":$(date +%s)}" >"${RESULT}"
+  sync
+  prev=$(cat "${PARAM}" 2>/dev/null)
+  if ! switch "${mhz}" 10; then
+    ok=0 reason=switch
+  else
+    (
+      tog=${DEFAULT}
+      while :; do
+        echo "${tog}" >"${PARAM}" 2>/dev/null
+        if [ "${tog}" = "${mhz}" ]; then tog=${DEFAULT}; else tog=${mhz}; fi
+        sleep 0.5
+      done
+    ) &
+    toggler=$!
+    ${ARCHR_DDR_MEMTESTER:-memtester} "${mb}M" 1 >"${STATE}/memtester.log" 2>&1 || { ok=0 reason=memtester; }
+    kill "${toggler}" 2>/dev/null
+    wait "${toggler}" 2>/dev/null
+    if [ "${ok}" = 1 ]; then
+      switch "${mhz}" 10 || { ok=0 reason=switch; }
+    fi
+    if [ "${ok}" = 1 ]; then
+      ${ARCHR_DDR_MEMTESTER:-memtester} 64M 1 >>"${STATE}/memtester.log" 2>&1 || { ok=0 reason=memtester; }
+    fi
+  fi
+  if [ "${ok}" = 1 ]; then
+    date +%s >"${TESTED}"
+    set_setting system.ddr.mhz "${mhz}"
+    echo 1 >"${PENDING}"
+    echo "${mhz}" >"${TRIAL}"
+    echo "{\"state\":\"passed\",\"mhz\":${mhz},\"mb\":${mb}}" >"${RESULT}"
+    rm -f "${TESTING}"
+    sync
+    arm_confirm
+    toast done passed "${mhz}"
+    log "${mhz} MHz passed its test"
+  else
+    rm -f "${TESTED}"
+    [[ "${prev}" =~ ^[0-9]+$ ]] || prev=$(target)
+    [ "${prev}" = "${mhz}" ] && prev=${DEFAULT}
+    switch "${prev}" 10 || :
+    echo "{\"state\":\"failed\",\"mhz\":${mhz},\"reason\":\"${reason}\"}" >"${RESULT}"
+    rm -f "${TESTING}"
+    sync
+    toast error failed "${mhz}"
+    log "${mhz} MHz failed its test (${reason})"
+  fi
+}
+
+# RK3562: DDR cycles from the DFI over half a second (perf; patch 023
+# scales the count to the clock), or the SCMI clock.
+real_mhz() {
+  local n
+  n=$(perf stat -a -x, -e rockchip_ddr/cycles/ sleep 0.5 2>&1 >/dev/null | cut -d, -f1 | grep -E '^[0-9]+$')
+  if [ -n "${n}" ]; then
+    echo $((n * 2 / 1000000))
+    return
+  fi
+  n=$(cat "${R}/sys/kernel/debug/clk/scmi_clk_ddr/clk_rate" 2>/dev/null)
+  [[ "${n}" =~ ^[0-9]+$ ]] && echo $((n / 1000000))
+}
+
+status() {
+  local list="" mhz tests="null" busy=null pending=false tested=false
+  if [ ! -w "${PARAM}" ]; then
+    mhz=$(real_mhz)
+    json_out "{\"supported\":false,\"mhz\":${mhz:-null}}"
+    return
+  fi
+  for m in $(levels); do list="${list:+${list},}${m}"; done
+  [ -s "${RESULT}" ] && tests=$(head -n 1 "${RESULT}")
+  [ -e "${TESTING}" ] || tests=${tests/\"state\":\"running\"/\"state\":\"failed\"}
+  [ -e "${TRIAL}" ] && pending=true
+  [ -e "${TESTED}" ] && tested=true
+  if cpu_busy; then busy='"cpu"'; elif ddr_busy; then busy='"ddr"'; fi
+  json_out "{\"supported\":true,\"mhz\":$(cur_mhz || echo null),\"target\":$(target),\"setting\":\"$(setting)\",\"levels\":[${list}],\"default\":${DEFAULT},\"ddr_type\":\"$(ddr_type)\",\"tested\":${tested},\"pending\":${pending},\"busy\":${busy},\"test\":${tests}}"
+}
+
 case "$1" in
+  '' | boot) boot ;;
   stop)
     # A clean shutdown is not a failed boot
     rm -f "${PENDING}"
     exit 0
     ;;
-  safe)
-    mkdir -p "${STATE}" && touch "${SAFE}" && rm -f "${PENDING}"
-    [ -w "${PARAM}" ] && echo 528 > "${PARAM}"
-    sync; log "staying at 528 MHz"; exit 0
-    ;;
-  fast)
-    rm -f "${SAFE}" "${PENDING}"; sync
-    log "666 MHz from the next boot on"; exit 0
-    ;;
+  status) status ;;
+  set) set_speed "$2" ;;
+  test) test_start "$2" ;;
+  test-run) test_run "${2:-${TOP}}" ;;
+  confirm) confirm ;;
+  safe) set_speed 528 ;;
+  fast) set_speed auto ;;
+  *) fail usage 2 ;;
 esac
-
-[ -w "${PARAM}" ] || exit 0
-grep -qw "${FAST_MHZ}000000" /sys/class/devfreq/dmc/available_frequencies 2>/dev/null || exit 0
-mkdir -p "${STATE}"
-
-if [ -e "${SAFE}" ]; then
-  log "safe mode: DDR stays at 528 MHz"
-  exit 0
-fi
-
-strikes=0
-[ -s "${PENDING}" ] && strikes=$(cat "${PENDING}" 2>/dev/null)
-case "${strikes}" in ''|*[!0-9]*) strikes=1 ;; esac
-if [ -e "${PENDING}" ]; then
-  strikes=$((strikes + 1))
-  log "the last boot at ${FAST_MHZ} MHz ended before it was confirmed (${strikes})"
-  if [ "${strikes}" -ge 2 ]; then
-    touch "${SAFE}"; rm -f "${PENDING}"; sync
-    log "this board stays at 528 MHz"
-    exit 0
-  fi
-fi
-
-echo "${strikes}" > "${PENDING}"; sync
-echo "${FAST_MHZ}" > "${PARAM}" || { rm -f "${PENDING}"; exit 1; }
-log "DDR cap lifted to ${FAST_MHZ} MHz"
-
-sleep "${CONFIRM_S}"
-rm -f "${PENDING}"; sync
-log "${FAST_MHZ} MHz confirmed"

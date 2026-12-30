@@ -20,6 +20,8 @@
 #   archr-boot-tuning clean                  at a clean shutdown: trial to 0
 #   archr-boot-tuning dtbs-changed           archr-flash-sync put new DTBs in
 #                                            /flash: the neutral overlay
+#   archr-boot-tuning test cpu <uV>          the ~10 min test of a CPU offset
+#                                            (in the background)
 #
 # Changes take effect at the next boot. Voltages go in the regulators'
 # 12.5 mV steps. A CPU step from 50 mV under its stock voltage to 25 over;
@@ -28,12 +30,30 @@
 # them; the GPU only down to 1.1 V, the floor of vdd_logic, which it
 # shares with the DDR (patch 035: lower corrupts the memory), and never
 # over its stock voltage, the rail's ceiling.
+#
+# With px30_cpu_volt in the kernel (RK3326, linux 48) the CPU steps move at
+# runtime instead: the overlay leaves them alone, every boot starts at the
+# stock voltages and "boot" moves them once the system runs, a change
+# applies at once. A hang under load is then reset by the watchdog into a
+# boot at stock voltages, and the CPU may go further, in a ladder:
+#   0 to -50 mV          free, as before; two unclean boots in a row with
+#                        it in place bring the stock voltages back
+#   -62.5 to -100 mV     "advanced": a step is tested (test cpu, ~10 min:
+#   -112.5 to -150 mV    "extreme"   4 cores at the top step with checked
+#                        results, then the other steps, a small memtester)
+#                        only once the step above it passed; a pass saves
+#                        that step + 12.5 mV, in trial for 5 clean boots or
+#                        3 h, and any unclean boot in the trial goes back
+#                        to the voltages before it at once.
+# One change at a time: no CPU change while the RAM speed is in test or in
+# trial (archr-ddr-speed), and the other way round.
 import json
 import os
 import re
 import struct
 import subprocess
 import sys
+import time
 
 ROOT = os.environ.get("ARCHR_TUNING_ROOT", "")  # tests: a scratch root
 FLASH = ROOT + "/flash"
@@ -51,7 +71,23 @@ DT = ROOT + "/proc/device-tree"
 CFG = ROOT + "/storage/.config/system/configs/system.cfg"
 TABLES = {"cpu": "opp-table-0", "gpu": "opp-table-1"}
 STEP_UV = 12500
-CPU_RANGE_UV = (-50000, 25000)  # around the stock voltage; -50 hangs some R36S
+CPU_RANGE_UV = (-150000, 25000)  # around the stock voltage, the ladder's end
+FREE_UV = -50000  # without a test; -50 hangs some R36S, the overlay's floor
+# Runtime CPU voltages (px30_cpu_volt) and their state in /storage
+VOLTS = ROOT + "/sys/module/px30_cpu_volt/parameters/volts"
+RSTATE = ROOT + "/storage/.config/archr-tuning"
+APPLIED = RSTATE + "/applied"  # an undervolt runs: left by a crash
+STRIKES = RSTATE + "/strikes"  # unclean boots in a row with one
+TESTING = RSTATE + "/testing"  # a step test runs: left by a crash
+TRIAL_MARK = RSTATE + "/trial"  # a step in trial (archr-ddr-speed reads it)
+RESULT = RSTATE + "/test.json"
+DDR_STATE = ROOT + "/storage/.config/archr-ddr"
+CPUFREQ = ROOT + "/sys/devices/system/cpu/cpufreq/policy0"
+THERMAL = ROOT + "/sys/class/thermal/thermal_zone0/temp"
+TEST_S = int(os.environ.get("ARCHR_TUNING_TEST_S", "600"))
+TRIAL_BOOTS = 5
+TRIAL_SECONDS = 3 * 3600
+HOT_MC = 90000  # a test stops (not failed) over 90 °C
 CPU_NEW_MHZ = (1200, 1296)
 GPU_FLOOR_UV = 1100000
 RAIL_UV = (850000, 1450000)
@@ -226,14 +262,17 @@ def neighbours(cpu, mhz):
     return (under[-1] if under else None), (over[0] if over else None)
 
 
-def steps(st):
+def steps(st, floor=None):
     """table -> [(MHz, stock µV or 0, low µV, high µV, base µV)] of what may
-    change; base is where a uniform offset starts."""
+    change; base is where a uniform offset starts. floor: how far under its
+    stock voltage a CPU step may go now (the ladder's, by default)."""
+    if floor is None:
+        floor = cpu_floor()
     found = {"cpu": [], "gpu": []}
     cpu = st["cpu"]
     for k, e in cpu.items():
         s = e["uv"][0]
-        found["cpu"].append((int(k), s, max(RAIL_UV[0], s + CPU_RANGE_UV[0]),
+        found["cpu"].append((int(k), s, max(RAIL_UV[0], s + floor),
                              min(RAIL_UV[1], s + CPU_RANGE_UV[1]), s))
     for mhz in CPU_NEW_MHZ:
         if str(mhz) in cpu:
@@ -263,6 +302,8 @@ def overlay(st, settings):
             uv = chosen[k]
             stock_entry = st[t].get(k)
             name = "opp-%d" % (int(k) * 1000000)
+            if stock_entry and t == "cpu" and runtime():
+                continue  # moved at runtime (apply_runtime)
             if stock_entry:
                 cells = stock_entry["uv"]
                 new = [uv] if len(cells) == 1 else [uv, uv, max(cells[-1], uv)]
@@ -294,7 +335,9 @@ def check(st, table, mhz, uv):
 
 
 def save(st, settings):
-    """Writes the overlay for these settings; the next boot runs it."""
+    """Writes the overlay for these settings; the next boot runs it. With
+    runtime CPU voltages only a changed overlay waits for a boot, and the
+    CPU steps move at once."""
     flash_rw()
     try:
         os.makedirs(OVERLAYS, exist_ok=True)
@@ -303,24 +346,173 @@ def save(st, settings):
         neutral = overlay(st, {})
         if not os.path.exists(NEUTRAL):
             write(NEUTRAL, neutral)
-        write(ACTIVE, overlay(st, settings))
-        if not ensure_extlinux():
-            write(ACTIVE, neutral)
-            out({"ok": False, "error": "no_extlinux"}, 1)
-        for stale in (TRIAL, REVERTED, REVERTED_SEEN):
-            if os.path.exists(stale):
-                os.remove(stale)
-        settings["pending_reboot"] = True
+        new = overlay(st, settings)
+        try:
+            with open(ACTIVE, "rb") as f:
+                active = f.read()
+        except OSError:
+            active = None  # no overlay: the boot runs the neutral one
+        reboot = not runtime() or new != (neutral if active is None else active)
+        if reboot or active is None:
+            write(ACTIVE, new)
+            if not ensure_extlinux():
+                write(ACTIVE, neutral)
+                out({"ok": False, "error": "no_extlinux"}, 1)
+            for stale in (TRIAL, REVERTED, REVERTED_SEEN):
+                if os.path.exists(stale):
+                    os.remove(stale)
+        old = load(SETTINGS, {})
+        settings["pending_reboot"] = bool(reboot or old.get("pending_reboot"))
         write(SETTINGS, json.dumps(settings))
     finally:
         flash_ro()
-    return {"ok": True, "reboot": True}
+    if runtime() and not apply_runtime(st, settings):
+        return {"ok": False, "error": "kernel"}
+    return {"ok": True, "reboot": reboot}
 
 
 def current():
     settings = load(SETTINGS, {})
-    return {t: {k: v for k, v in settings.get(t, {}).items() if isinstance(v, int)}
-            for t in TABLES} | {"pending_reboot": bool(settings.get("pending_reboot"))}
+    found = {t: {k: v for k, v in settings.get(t, {}).items() if isinstance(v, int)}
+             for t in TABLES} | {"pending_reboot": bool(settings.get("pending_reboot"))}
+    ladder = settings.get("ladder")
+    if isinstance(ladder, dict):
+        found["ladder"] = ladder
+    return found
+
+
+# --- runtime CPU voltages and the ladder ------------------------------------
+
+def runtime():
+    return os.path.exists(VOLTS)
+
+
+def ladder(settings=None):
+    """{"passed": the deepest offset whose test passed (0: none), "trial":
+    {"offset", "prev", "prev_passed", "boots", "seconds"} or None}."""
+    lad = (settings if settings is not None else current()).get("ladder") or {}
+    passed = lad.get("passed", 0)
+    trial = lad.get("trial")
+    return {"passed": passed if isinstance(passed, int) and passed <= 0 else 0,
+            "trial": trial if isinstance(trial, dict) else None}
+
+
+def cpu_floor(settings=None):
+    """How far under stock a CPU step may go now: -50 mV, or 12.5 mV over
+    the deepest step whose test passed."""
+    if not runtime():
+        return FREE_UV
+    passed = ladder(settings)["passed"]
+    return max(CPU_RANGE_UV[0], min(FREE_UV, passed + STEP_UV))
+
+
+def testable(offset, settings=None):
+    """Down to the first advanced step any time; each deeper one once the
+    one above it passed."""
+    if offset % STEP_UV or not CPU_RANGE_UV[0] <= offset < 0:
+        return False
+    return offset >= FREE_UV - STEP_UV or ladder(settings)["passed"] <= offset + STEP_UV
+
+
+def running_volts():
+    """MHz -> µV in force in the kernel (its stock for a step not listed)."""
+    try:
+        with open(VOLTS) as f:
+            pairs = [p.split("=", 1) for p in f.read().split() if "=" in p]
+        return kernel_steps() | {k: int(v) for k, v in pairs}
+    except (OSError, ValueError):
+        return None
+
+
+def runtime_volts(st, cpu):
+    """MHz -> µV for every CPU step the kernel moves: chosen or stock."""
+    known = kernel_steps()
+    return {k: cpu.get(k, e["uv"][0]) for k, e in st["cpu"].items() if k in known}
+
+
+def kernel_steps():
+    """MHz -> stock µV of the steps px30_cpu_volt has (a step the supply
+    cannot give, the RK3326's 1512 MHz at 1.4 V, is not one)."""
+    try:
+        with open(os.path.join(os.path.dirname(VOLTS), "stock")) as f:
+            return {k: int(v) for k, v in (p.split("=", 1) for p in f.read().split())}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_volts(volts):
+    """Into px30_cpu_volt: steps at their stock voltage are left out."""
+    known = kernel_steps()
+    text = " ".join("%s=%d" % (k, v) for k, v in sorted(volts.items(), key=lambda i: int(i[0]))
+                    if str(k) in known and v != known[str(k)])
+    try:
+        with open(VOLTS, "w") as f:
+            f.write(text or "0")
+        return True
+    except OSError:
+        return False
+
+
+def mkstate():
+    os.makedirs(RSTATE, exist_ok=True)
+
+
+def mark(path, data=None):
+    mkstate()
+    write(path, json.dumps(data) if data is not None else "1\n")
+
+
+def unmark(*paths):
+    for path in paths:
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def under(st, cpu):
+    return any(v < st["cpu"][k]["uv"][0] for k, v in cpu.items() if k in st["cpu"])
+
+
+def apply_runtime(st, settings):
+    """The chosen CPU voltages into the kernel; while one is under stock,
+    APPLIED says so to the next boot (a clean shutdown takes it away)."""
+    cpu = {k: v for k, v in settings.get("cpu", {}).items() if k in st["cpu"]}
+    want = runtime_volts(st, cpu)
+    if running_volts() != want and not write_volts(want):
+        return False
+    if under(st, cpu):
+        mark(APPLIED, {"at": int(time.time())})
+    else:
+        unmark(APPLIED)
+    return True
+
+
+def stock_running(st):
+    """The CPU table the kernel booted is the stock one (no old overlay)."""
+    run = read_table(TABLES["cpu"])
+    return all(run.get(k, {}).get("uv") == e["uv"] for k, e in st["cpu"].items())
+
+
+def offset_cpu(st, settings, offset, floor):
+    """Every CPU step moved by offset from its stock voltage."""
+    cpu = {}
+    for m, s, low, high, base in steps(st, floor)["cpu"]:
+        if s == 0 and str(m) not in settings["cpu"]:
+            continue  # a new step stays off
+        uv = max(low, min(high, base + offset))
+        if s == 0 or uv != s:
+            cpu[str(m)] = uv
+    return cpu
+
+
+def uniform(st, cpu):
+    """The offset every stock step has, or None."""
+    offsets = {cpu.get(k, e["uv"][0]) - e["uv"][0] for k, e in st["cpu"].items()
+               if e["uv"][0] + CPU_RANGE_UV[0] >= RAIL_UV[0]}
+    return offsets.pop() if len(offsets) == 1 else None
+
+
+def ddr_busy():
+    return any(os.path.exists(os.path.join(DDR_STATE, n)) for n in ("testing", "trial"))
 
 
 def reverted_count():
@@ -336,7 +528,7 @@ def reverted_count():
 def status():
     st = stock()
     trial = load(TRIAL, 0)
-    return {
+    found = {
         "neutral": is_neutral(),
         "settings": current(),
         "stock": st,
@@ -344,6 +536,54 @@ def status():
         "trial": trial if isinstance(trial, int) else 0,
         "reverted": reverted_count(),
     }
+    if runtime():
+        found["runtime"] = {"volts": running_volts(), "ladder": ladder(),
+                            "test": test_state(), "applied": os.path.exists(APPLIED)}
+    return found
+
+
+def test_state():
+    """The last step test: running (with the seconds left), passed, failed."""
+    result = load(RESULT, None)
+    if not isinstance(result, dict):
+        return None
+    if result.get("state") == "running":
+        if not os.path.exists(TESTING):
+            return result | {"state": "failed", "reason": "crash"}
+        left = result.get("since", 0) + result.get("seconds", TEST_S) - int(time.time())
+        return result | {"left": max(0, left)}
+    return result
+
+
+def ladder_brief(st, settings):
+    """The ladder in mV for a module: the offset in force, the deepest
+    passed step, the next one to test, the trial and the test."""
+    lad = ladder(settings)
+    nxt = None
+    for off in range(FREE_UV - STEP_UV, CPU_RANGE_UV[0] - 1, -STEP_UV):
+        if off < lad["passed"] and testable(off, settings):
+            nxt = mv(off)
+            break
+    trial = lad["trial"]
+    if trial:
+        elapsed = trial.get("seconds", 0)
+        try:
+            with open(APPLIED) as f:
+                elapsed += int(time.time()) - json.load(f).get("at", int(time.time()))
+        except (OSError, ValueError, AttributeError):
+            pass
+        trial = {"offset": mv(trial.get("offset", 0)),
+                 "boots": max(0, TRIAL_BOOTS - trial.get("boots", 0)),
+                 "min": max(0, (TRIAL_SECONDS - elapsed) // 60)}
+    test = test_state()
+    if test:
+        test = {k: (mv(v) if k == "offset" else v) for k, v in test.items()
+                if k in ("state", "offset", "left", "reason")}
+    off = uniform(st, settings["cpu"])
+    busy = "ddr" if ddr_busy() else ("cpu" if os.path.exists(TESTING) or lad["trial"] else None)
+    return {"runtime": True, "offset": mv(off) if off is not None else None,
+            "free": mv(FREE_UV), "passed": mv(lad["passed"]), "next": nxt,
+            "trial": trial, "test": test, "busy": busy}
 
 
 def brief():
@@ -356,8 +596,9 @@ def brief():
     found = steps(st)
     rows = {t: [[m, mv(settings[t].get(str(m), 0)), mv(s), mv(lo), mv(hi)]
                 for m, s, lo, hi, _ in found[t]] for t in found}
+    extra = ladder_brief(st, settings) if runtime() else {}
     return rows | {"pending": settings["pending_reboot"],
-                   "reverted": reverted_count() is not None, "supported": True}
+                   "reverted": reverted_count() is not None, "supported": True} | extra
 
 
 TOAST = {
@@ -389,6 +630,46 @@ TOAST_RESET = {
     "en": ("Voltage tuning undone by the update",
            "The processor table changed; tune it again in Performance and chip"),
 }
+
+
+TOAST_TRIAL = {
+    "pt": ("Undervolt desfeito: o console reiniciou durante o teste",
+           "As tensões de antes do teste voltaram"),
+    "es": ("Undervolt deshecho: la consola se reinició durante la prueba",
+           "Se restauraron los voltajes de antes de la prueba"),
+    "ru": ("Андервольт отменён: консоль перезагрузилась во время проверки",
+           "Восстановлены напряжения до проверки"),
+    "de": ("Undervolt zurückgenommen: die Konsole startete im Test neu",
+           "Die Spannungen von vor dem Test sind zurück"),
+    "zh": ("降压已撤销：测试期间主机重启", "已恢复测试前的电压"),
+    "en": ("Undervolt undone: the console restarted during its trial",
+           "The voltages from before the trial are back"),
+}
+
+TOAST_TEST = {
+    "failed": {
+        "pt": ("Teste de tensão em {mv} mV falhou", "As tensões anteriores continuam"),
+        "es": ("La prueba de voltaje a {mv} mV falló", "Siguen los voltajes anteriores"),
+        "ru": ("Проверка напряжения {mv} мВ не пройдена", "Остались прежние напряжения"),
+        "de": ("Spannungstest bei {mv} mV fehlgeschlagen", "Die vorherigen Spannungen bleiben"),
+        "zh": ("{mv} mV 电压测试失败", "保持原来的电压"),
+        "en": ("Voltage test at {mv} mV failed", "The previous voltages stay"),
+    },
+    "passed": {
+        "pt": ("Teste de tensão em {mv} mV aprovado", "Em uso com margem: {use} mV"),
+        "es": ("Prueba de voltaje a {mv} mV aprobada", "En uso con margen: {use} mV"),
+        "ru": ("Проверка напряжения {mv} мВ пройдена", "Используется с запасом: {use} мВ"),
+        "de": ("Spannungstest bei {mv} mV bestanden", "Mit Reserve aktiv: {use} mV"),
+        "zh": ("{mv} mV 电压测试通过", "留有余量使用：{use} mV"),
+        "en": ("Voltage test at {mv} mV passed", "In use with a margin: {use} mV"),
+    },
+}
+
+
+def toast(kind, category, texts, **values):
+    title, detail = texts.get(language(), texts["en"])
+    subprocess.run(["archr-toast", kind, category, title.format(**values),
+                    detail.format(**values)], capture_output=True)
 
 
 def language():
@@ -434,7 +715,330 @@ def boot():
                 os.remove(RESET)
         finally:
             flash_ro()
-    return {"ok": True, "reverted": reverted, "reset": reset}
+    found = {"ok": True, "reverted": reverted, "reset": reset}
+    if runtime():
+        found |= boot_runtime()
+    return found
+
+
+def boot_runtime():
+    """The boot after one that crashed with an undervolt in place, or in a
+    test, gives it up; then the chosen CPU voltages go in."""
+    settings = load(SETTINGS, {})
+    lad = ladder(settings)
+    undone = None
+    if os.path.exists(TESTING):
+        # The test did not survive: it failed; the settings never changed.
+        result = load(RESULT, {}) or {}
+        write_result(result | {"state": "failed", "reason": "crash"})
+        unmark(TESTING)
+        toast("error", "errors", TOAST_TEST["failed"], mv=mv(result.get("offset", 0)))
+        undone = "test"
+    crashed = os.path.exists(APPLIED)
+    if crashed and lad["trial"]:
+        # In trial: back at once to what ran before it.
+        trial = lad["trial"]
+        settings["cpu"] = trial.get("prev", {})
+        settings["ladder"] = {"passed": trial.get("prev_passed", 0), "trial": None}
+        save_settings(settings)
+        unmark(TRIAL_MARK, STRIKES)
+        toast("error", "errors", TOAST_TRIAL)
+        undone = "trial"
+    elif crashed:
+        try:
+            with open(STRIKES) as f:
+                strikes = int(f.read().strip() or 0) + 1
+        except (OSError, ValueError):
+            strikes = 1
+        if strikes >= 2:
+            settings["cpu"] = {}
+            save_settings(settings)
+            unmark(STRIKES)
+            toast("error", "errors", TOAST)
+            undone = "stock"
+        else:
+            mark(STRIKES, strikes)
+    else:
+        unmark(STRIKES)
+    unmark(APPLIED)
+    st = stock()
+    applied = False
+    if st and stock_running(st):
+        applied = apply_runtime(st, settings)
+    elif st:
+        migrate(st, settings)
+    return {"undone": undone, "applied": applied}
+
+
+def migrate(st, settings):
+    """An overlay from before linux 48 still moves the CPU steps at boot:
+    it loses them, the next boot starts at stock and they move at runtime."""
+    try:
+        with open(ACTIVE, "rb") as f:
+            active = f.read()
+    except OSError:
+        return
+    new = overlay(st, settings)
+    if active == new:
+        return
+    flash_rw()
+    try:
+        write(ACTIVE, new)
+    finally:
+        flash_ro()
+
+
+def save_settings(settings):
+    flash_rw()
+    try:
+        write(SETTINGS, json.dumps(settings))
+    finally:
+        flash_ro()
+
+
+def write_result(result):
+    mkstate()
+    write(RESULT, json.dumps(result))
+
+
+def clean_runtime():
+    """A clean shutdown: the undervolt held this boot; a trial counts it."""
+    settings = load(SETTINGS, {})
+    lad = ladder(settings)
+    trial = lad["trial"]
+    if trial and os.path.exists(APPLIED):
+        try:
+            with open(APPLIED) as f:
+                at = json.load(f).get("at", int(time.time()))
+        except (OSError, ValueError, AttributeError):
+            at = int(time.time())
+        trial["boots"] = trial.get("boots", 0) + 1
+        trial["seconds"] = trial.get("seconds", 0) + max(0, int(time.time()) - at)
+        if trial["boots"] >= TRIAL_BOOTS or trial["seconds"] >= TRIAL_SECONDS:
+            trial = None
+            unmark(TRIAL_MARK)
+        settings["ladder"] = {"passed": lad["passed"], "trial": trial}
+        save_settings(settings)
+    unmark(APPLIED, STRIKES)
+
+
+# --- the step test ----------------------------------------------------------
+
+# Work every core repeats with a known answer (sha256 of the result, the
+# same on any machine): SHA-256 chains, zlib both ways, big integers.
+WORKER = r'''
+import hashlib, sys, time, zlib
+def work():
+    h = hashlib.sha256()
+    block = b"".join(hashlib.sha256(b"archr%d" % i).digest() for i in range(8192))
+    h.update(block)
+    if zlib.decompress(zlib.compress(block, 6)) != block:
+        return "zlib"
+    x = pow(3, 20011) * pow(7, 9001) + pow(5, 7001)
+    h.update(x.to_bytes((x.bit_length() + 7) // 8, "little"))
+    return h.hexdigest()
+if sys.argv[2] == "answer":
+    print(work())
+    sys.exit(0)
+end = time.time() + float(sys.argv[1])
+n = 0
+while time.time() < end:
+    if work() != sys.argv[2]:
+        sys.exit(4)
+    n += 1
+sys.exit(0 if n else 5)
+'''
+
+
+def worker_answer():
+    r = subprocess.run([sys.executable, "-I", "-c", WORKER, "0", "answer"],
+                       capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def cpu_files():
+    names = ("scaling_governor", "scaling_min_freq", "scaling_max_freq")
+    saved = {}
+    for n in names:
+        try:
+            with open(os.path.join(CPUFREQ, n)) as f:
+                saved[n] = f.read().strip()
+        except OSError:
+            pass
+    return saved
+
+
+def cpu_write(name, value):
+    try:
+        with open(os.path.join(CPUFREQ, name), "w") as f:
+            f.write(str(value))
+    except OSError:
+        pass
+
+
+def cpu_steps_khz():
+    found = set()
+    for n in ("scaling_available_frequencies", "scaling_boost_frequencies"):
+        try:
+            with open(os.path.join(CPUFREQ, n)) as f:
+                found |= {int(v) for v in f.read().split() if v.isdigit()}
+        except OSError:
+            pass
+    try:
+        with open(os.path.join(CPUFREQ, "../boost")) as f:
+            boost = f.read().strip() == "1"
+    except OSError:
+        boost = False
+    if not boost:
+        try:
+            with open(os.path.join(CPUFREQ, "scaling_boost_frequencies")) as f:
+                found -= {int(v) for v in f.read().split() if v.isdigit()}
+        except OSError:
+            pass
+    return sorted(found)
+
+
+def pin(khz):
+    """The CPU at one step: going up the ceiling first, down the floor."""
+    try:
+        top = int(cpu_files().get("scaling_max_freq", "0"))
+    except ValueError:
+        top = 0
+    order = ("scaling_max_freq", "scaling_min_freq") if khz >= top else \
+        ("scaling_min_freq", "scaling_max_freq")
+    for name in order:
+        cpu_write(name, khz)
+
+
+def too_hot():
+    try:
+        with open(THERMAL) as f:
+            return int(f.read().strip()) >= HOT_MC
+    except (OSError, ValueError):
+        return False
+
+
+def run_workers(seconds, want):
+    """4 checked workers for this long; None if all agreed, else a reason."""
+    procs = [subprocess.Popen([sys.executable, "-I", "-c", WORKER, str(seconds), want],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+             for _ in range(4)]
+    reason = None
+    deadline = time.time() + seconds + 120
+    while any(p.poll() is None for p in procs):
+        if too_hot():
+            reason = "too_hot"
+            break
+        if time.time() > deadline:
+            reason = "stuck"
+            break
+        time.sleep(1)
+    for p in procs:
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+        if reason is None and p.returncode != 0:
+            reason = "mismatch"
+    return reason
+
+
+def test_run(offset):
+    """The test of one CPU offset; on a pass the ladder moves."""
+    st = stock()
+    settings = load(SETTINGS, {})
+    if not st:
+        return {"ok": False, "error": "no_stock"}
+    want = worker_answer()  # at the voltages in force, before the test's
+    mark(TESTING, {"offset": offset})
+    write_result({"state": "running", "offset": offset, "since": int(time.time()),
+                  "seconds": TEST_S})
+    os.sync()
+    saved = cpu_files()
+    volts = {k: max(RAIL_UV[0], e["uv"][0] + offset) for k, e in st["cpu"].items()}
+    reason = None
+    memtest = None
+    if not write_volts(volts):
+        reason = "kernel"
+    else:
+        khz = cpu_steps_khz()
+        top = khz[-1] if khz else None
+        cpu_write("scaling_governor", "performance")
+        memtest = subprocess.Popen([os.environ.get("ARCHR_TUNING_MEMTESTER", "memtester"), "64M", "1"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # 70% at the top step, the rest shared by the others, top down.
+        plan = [(top, TEST_S * 0.7)] if top else []
+        rest = [k for k in reversed(khz[:-1])]
+        for k in rest:
+            plan.append((k, TEST_S * 0.3 / len(rest)))
+        for k, seconds in plan:
+            if k:
+                pin(k)
+            reason = run_workers(max(1, int(seconds)), want)
+            if reason:
+                break
+        if memtest.wait() != 0 and not reason:
+            reason = "memtester"
+    if memtest and memtest.poll() is None:
+        memtest.kill()
+    # Back to what ran before the test.
+    for name in ("scaling_max_freq", "scaling_min_freq", "scaling_max_freq", "scaling_governor"):
+        if name in saved:
+            cpu_write(name, saved[name])
+    settings = load(SETTINGS, {})
+    apply_runtime(st, settings)
+    if reason == "too_hot":
+        write_result({"state": "stopped", "offset": offset, "reason": reason})
+        unmark(TESTING)
+        return {"ok": False, "error": reason}
+    if reason:
+        write_result({"state": "failed", "offset": offset, "reason": reason})
+        unmark(TESTING)
+        toast("error", "errors", TOAST_TEST["failed"], mv=mv(offset))
+        return {"ok": False, "error": reason}
+    lad = ladder(settings)
+    use = None
+    settings.setdefault("cpu", {})
+    new = {"passed": min(lad["passed"], offset), "trial": lad["trial"]}
+    if offset < FREE_UV:
+        # Saved one step above the step that passed, in trial.
+        use = offset + STEP_UV
+        prev = dict(settings.get("cpu", {}))
+        settings["cpu"] = offset_cpu(st, settings, use, CPU_RANGE_UV[0])
+        new["trial"] = {"offset": use, "prev": prev, "prev_passed": lad["passed"],
+                        "boots": 0, "seconds": 0}
+        mark(TRIAL_MARK, {"offset": use})
+    settings["ladder"] = new
+    save_settings(settings)
+    apply_runtime(st, settings)
+    write_result({"state": "passed", "offset": offset})
+    unmark(TESTING)
+    toast("done", "errors", TOAST_TEST["passed"], mv=mv(offset), use=mv(use if use is not None else offset))
+    return {"ok": True, "passed": True, "use": use}
+
+
+def test_start(offset):
+    if not runtime():
+        return {"ok": False, "error": "no_runtime"}
+    if not stock():
+        return {"ok": False, "error": "no_stock"}
+    if not testable(offset):
+        return {"ok": False, "error": "locked" if offset % STEP_UV == 0 and
+                CPU_RANGE_UV[0] <= offset < 0 else "out_of_range"}
+    if os.path.exists(TESTING):
+        return {"ok": False, "error": "testing"}
+    if ladder()["trial"]:
+        return {"ok": False, "error": "trial"}
+    if ddr_busy():
+        return {"ok": False, "error": "ddr_busy"}
+    if ROOT:
+        test_run(offset)
+    else:
+        r = subprocess.run(["systemd-run", "--quiet", "--collect", "--unit=archr-uv-test",
+                            "/usr/bin/archr-boot-tuning", "test-run", "cpu", str(offset)],
+                           capture_output=True)
+        if r.returncode:
+            return {"ok": False, "error": "start"}
+    return {"ok": True, "started": True, "offset": offset, "seconds": TEST_S}
 
 
 def dtbs_changed():
@@ -493,20 +1097,37 @@ def main(argv):
                 write(TRIAL, "0\n")
             finally:
                 flash_ro()
+        if runtime():
+            clean_runtime()
         out({"ok": True})
+    if cmd == "test" and len(argv) == 4 and argv[2] == "cpu":
+        result = test_start(number(argv[3]))
+        out(result, 0 if result.get("ok") else 2)
+    if cmd == "test-run" and len(argv) == 4 and argv[2] == "cpu":
+        out(test_run(number(argv[3])))
     if cmd not in ("set", "offset", "reset"):
         out({"ok": False, "error": "usage"}, 2)
     st = stock()
     if not st:
         out({"ok": False, "error": "no_stock"}, 1)
     settings = current()
+    if runtime() and os.path.exists(TESTING):
+        out({"ok": False, "error": "testing"}, 2)
+    if runtime() and ddr_busy() and cmd != "reset":
+        out({"ok": False, "error": "ddr_busy"}, 2)
     if cmd == "reset" and len(argv) == 2:
-        out(save(st, {}))
+        # Stock voltages; what the ladder learnt about the chip stays.
+        lad = ladder(settings)
+        unmark(TRIAL_MARK)
+        out(save(st, {"ladder": {"passed": lad["passed"], "trial": None}}
+                 if runtime() else {}))
     if cmd == "set" and len(argv) == 5 and argv[2] in TABLES:
         table, mhz, uv = argv[2], number(argv[3]), number(argv[4])
         error = check(st, table, mhz, uv)
         if error:
             out({"ok": False, "error": error}, 2)
+        if table == "cpu" and runtime() and ladder(settings)["trial"]:
+            out({"ok": False, "error": "trial"}, 2)
         if uv == 0:
             settings[table].pop(str(mhz), None)
         else:
@@ -514,16 +1135,20 @@ def main(argv):
         out(save(st, settings))
     if cmd == "offset" and len(argv) == 4 and argv[2] == "cpu":
         offset = number(argv[3])
+        floor = cpu_floor(settings)
         if offset % STEP_UV or not CPU_RANGE_UV[0] <= offset <= CPU_RANGE_UV[1]:
             out({"ok": False, "error": "out_of_range"}, 2)
-        cpu = {}
-        for m, s, low, high, base in steps(st)["cpu"]:
-            if s == 0 and str(m) not in settings["cpu"]:
-                continue  # a new step stays off
-            uv = max(low, min(high, base + offset))
-            if s == 0 or uv != s:
-                cpu[str(m)] = uv
-        settings["cpu"] = cpu
+        trial = ladder(settings)["trial"] if runtime() else None
+        if trial and offset < trial.get("offset", 0):
+            out({"ok": False, "error": "trial"}, 2)
+        if offset < floor:
+            # Deeper than the ladder reached: a test first.
+            out({"ok": False, "error": "locked" if runtime() else "out_of_range"}, 2)
+        if trial:
+            # Shallower: the trial goes on with the safer voltages.
+            trial["offset"] = offset
+            mark(TRIAL_MARK, {"offset": offset})
+        settings["cpu"] = offset_cpu(st, settings, offset, floor)
         out(save(st, settings))
     out({"ok": False, "error": "usage"}, 2)
 

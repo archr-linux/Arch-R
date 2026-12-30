@@ -166,7 +166,19 @@ set_cpu_min_freq() {
 
 set_dmc_gov() {
   if [ -e "${DMC_FREQ}/governor" ]; then
-    for governor in $1 dmc_$1 simple_$1; do
+    local want=$1
+    # px30_dmc (RK3326) measures no load: anything but powersave runs the
+    # DDR at the user's speed (px30_dmc.max_mhz). Its simple_ondemand
+    # failed every update before linux 48 and left the DDR where it was
+    # (528 after a sleep), and the sleep hook passes CPU governor names
+    # such as schedutil, which no devfreq has.
+    if [ -e "${PX30_DMC_PARAMS:-/sys/module/px30_dmc/parameters}/max_mhz" ]; then
+      case ${want} in
+        powersave) ;;
+        *) want=performance ;;
+      esac
+    fi
+    for governor in ${want} dmc_${want} simple_${want}; do
       echo ${governor} >${DMC_FREQ}/governor 2>/dev/null
       if [ "$?" = 0 ]; then
         return
