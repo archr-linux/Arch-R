@@ -62,7 +62,9 @@ TOP=786
 log() { echo "archr-ddr-speed: $*"; }
 
 json_out() { printf '%s\n' "$1"; }
-fail() { json_out "{\"ok\":false,\"error\":\"$1\"}"; exit "${2:-1}"; }
+# The launcher hands a module the line only when the script exits 0: a
+# refusal says why in JSON.
+fail() { json_out "{\"ok\":false,\"error\":\"$1\"}"; exit 0; }
 
 available() {
   tr ' ' '\n' <"${DEVFREQ}/available_frequencies" 2>/dev/null | grep -E '^[0-9]+$'
@@ -277,9 +279,9 @@ boot() {
 set_speed() {
   local want=$1 mhz
   [ -w "${PARAM}" ] || fail unsupported
-  case "${want}" in auto | 0) want=auto ;; 450 | 528 | 666 | 786) ;; *) fail bad_value 2 ;; esac
-  if [ "${want}" != auto ] && ! offered "${want}"; then fail not_offered 2; fi
-  [ "${want}" = "${TOP}" ] && [ ! -e "${TESTED}" ] && fail needs_test 2
+  case "${want}" in auto | 0) want=auto ;; 450 | 528 | 666 | 786) ;; *) fail bad_value ;; esac
+  if [ "${want}" != auto ] && ! offered "${want}"; then fail not_offered; fi
+  [ "${want}" = "${TOP}" ] && [ ! -e "${TESTED}" ] && fail needs_test
   [ -e "${TESTING}" ] && fail testing
   cpu_busy && fail cpu_busy
   mkdir -p "${STATE}"
@@ -293,9 +295,10 @@ set_speed() {
     rm -f "${PENDING}" "${TRIAL}"
   fi
   sync
-  if ! run_at "${mhz}" 10; then
+  # The launcher waits 15 s: up to 4 s for each step down.
+  if ! run_at "${mhz}" 4; then
     json_out "{\"ok\":false,\"error\":\"switch\",\"mhz\":$(cur_mhz || echo 0)}"
-    exit 1
+    exit 0
   fi
   [ -e "${TRIAL}" ] && arm_confirm
   json_out "{\"ok\":true,\"mhz\":${mhz}}"
@@ -313,8 +316,8 @@ test_mb() {
 test_start() {
   local mhz=${1:-${TOP}} mb
   [ -w "${PARAM}" ] || fail unsupported
-  [ "${mhz}" = "${TOP}" ] || fail bad_value 2
-  offered "${mhz}" || fail not_offered 2
+  [ "${mhz}" = "${TOP}" ] || fail bad_value
+  offered "${mhz}" || fail not_offered
   [ -e "${TESTING}" ] && fail testing
   cpu_busy && fail cpu_busy
   mb=$(test_mb)
@@ -428,5 +431,5 @@ case "$1" in
   confirm) confirm ;;
   safe) set_speed 528 ;;
   fast) set_speed auto ;;
-  *) fail usage 2 ;;
+  *) json_out '{"ok":false,"error":"usage"}'; exit 2 ;;
 esac
