@@ -58,6 +58,18 @@ if ! sed -n '/^\[Pad1\]/,/^\[/p' "${CONF_FILE}" | grep -q '^Type *='; then
   sed -i '/^\[Pad1\]/a Type = AnalogController' "${CONF_FILE}"
 fi
 
+# DuckStation's own updater offers a download over half the screen at the
+# first game with network (a user's R36S, 2026-12-30); the AppImage is the
+# one this release ships and cannot replace itself. No check, also for a
+# settings.ini written before this.
+if sed -n '/^\[AutoUpdater\]/,/^\[/p' "${CONF_FILE}" | grep -q '^CheckAtStartup *='; then
+  sed -i '/^\[AutoUpdater\]/,/^\[/ s/^CheckAtStartup *=.*/CheckAtStartup = false/' "${CONF_FILE}"
+elif grep -q '^\[AutoUpdater\]' "${CONF_FILE}"; then
+  sed -i '/^\[AutoUpdater\]/a CheckAtStartup = false' "${CONF_FILE}"
+else
+  printf '\n[AutoUpdater]\nCheckAtStartup = false\n' >> "${CONF_FILE}"
+fi
+
 #Emulation Station Features
 GAME=$(echo "${1}"| sed "s#^/.*/##")
 PLATFORM=$(echo "${2}"| sed "s#^/.*/##")
