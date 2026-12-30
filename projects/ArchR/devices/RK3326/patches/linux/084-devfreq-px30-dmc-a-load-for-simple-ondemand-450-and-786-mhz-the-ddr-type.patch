@@ -1,0 +1,302 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] devfreq: px30-dmc: a load for simple_ondemand, 450 and 786
+ MHz behind the cap, the DDR type
+
+The driver has no get_dev_status, so simple_ondemand, which the freq
+scripts pick for the balanced profiles and the sleep hook restores after
+a resume, fails every update with -EINVAL and leaves the DDR where it
+was: at 528 after a sleep, and deaf to a new max_mhz. The DFI stays off,
+so there is no load to measure: the driver reports the DDR always busy
+and polls once a second, and simple_ondemand runs it at the cap like
+performance. A poll at the rate in force no longer calls into BL31.
+
+For the user's choice of speed, two more rates behind the same cap:
+450 MHz at the 528 entry's voltage, and 786 MHz, the top of the vendor
+table, at the 1.1 V vdd_logic already holds for the GPU (patch 035), so
+no voltage is new. max_mhz takes up to 786. A minimum request at 528
+keeps powersave (the sleep hook) at 528 as before; a cap under it wins.
+
+786 MHz is in spec for LPDDR3-1600 and DDR3-1600 but not DDR3-1333.
+The loader leaves the DDR type it trained in PMUGRF_OS_REG2[15:13] (high
+bits in OS_REG3 from version 3), as on the RK3399: px30_dmc.ddr_type
+says it, read only, for userspace to decide (lpddr3 on the R36S clone
+.22: OS_REG2 0xc280).
+---
+--- a/drivers/devfreq/px30_dmc.c	2026-12-29 22:55:51.053061934 -0300
++++ b/drivers/devfreq/px30_dmc.c	2026-12-29 22:56:48.993826642 -0300
+@@ -16,9 +16,15 @@
+  *
+  * The rate BL31 reports after a switch is checked against the one asked for,
+  * and a probe that fails leaves the DDR at the rate the bootloader set.
++ *
++ * Nothing here measures the load (the DFI stays off), so a load-driven
++ * governor sees the DDR always busy: simple_ondemand, which the freq
++ * scripts and the sleep hooks may pick, runs it at the ceiling like
++ * performance instead of failing every update and leaving it where it was.
+  */
+ 
+ #include <linux/arm-smccc.h>
++#include <linux/bitfield.h>
+ #include <linux/cleanup.h>
+ #include <linux/completion.h>
+ #include <linux/cpu.h>
+@@ -27,12 +33,14 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/irq.h>
++#include <linux/mfd/syscon.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/moduleparam.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
+ #include <linux/pm_qos.h>
++#include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/rockchip/cpu.h>
+ #include <linux/sizes.h>
+@@ -45,6 +53,7 @@
+ 
+ #include <soc/rockchip/pm_domains.h>
+ #include <soc/rockchip/px30_dmc.h>
++#include <soc/rockchip/rockchip_grf.h>
+ #include <soc/rockchip/rockchip_sip.h>
+ 
+ /* Five 60 Hz frames, as long as the vendor driver waits */
+@@ -63,6 +72,25 @@
+ #define PX30_DMC_FAST_HZ	666000000UL
+ #define PX30_DMC_FAST_UV	1100000
+ #define PX30_DMC_SAFE_HZ	528000000UL
++/*
++ * Two more rates for the user's choice, behind the same cap: 450 MHz to
++ * save power, at the 528 entry's voltage, and 786 MHz, the top of the
++ * vendor table, at the 1.1 V vdd_logic already holds for the GPU (patch
++ * 035). 786 is within LPDDR3-1600 and DDR3-1600 but not DDR3-1333, and
++ * the type is all the loader leaves (ddr_type below): userspace offers it
++ * only where the stock tree had it and after a memory test.
++ */
++#define PX30_DMC_ECO_HZ		450000000UL
++#define PX30_DMC_TOP_HZ		786000000UL
++/* Load-driven governors re-read the (constant) load this often */
++#define PX30_DMC_POLL_MS	1000
++
++/* PMUGRF_OS_REG2/3: the DDR type the loader trained, as on the RK3399 */
++#define PX30_PMUGRF_OS_REG2	0x208
++#define PX30_PMUGRF_OS_REG3	0x20c
++#define PX30_OS_REG2_DDRTYPE	GENMASK(15, 13)
++#define PX30_OS_REG3_DDRTYPE	GENMASK(13, 12)	/* high bits, version 3 on */
++#define PX30_OS_REG3_VERSION	GENMASK(31, 28)
+ /* A board with a VOP that shows nothing this long after probe has no screen */
+ #define PX30_DMC_SCREEN_WAIT_MS	30000
+ 
+@@ -159,6 +187,8 @@
+ 	bool screen_due;	/* the board has a VOP: wait for its screen */
+ 	bool deferred;
+ 	struct dev_pm_qos_request cap;	/* max_mhz below */
++	struct dev_pm_qos_request floor;	/* 528, unless the cap is lower */
++	bool floor_on;
+ };
+ 
+ /* Held across VOP mode sets and DDR switches */
+@@ -179,7 +209,7 @@
+ 	ret = kstrtouint(val, 0, &mhz);
+ 	if (ret)
+ 		return ret;
+-	if (mhz < 100 || mhz > PX30_DMC_FAST_HZ / HZ_PER_MHZ)
++	if (mhz < 100 || mhz > PX30_DMC_TOP_HZ / HZ_PER_MHZ)
+ 		return -EINVAL;
+ 	px30_dmc_max_mhz = mhz;
+ 	if (px30_dmc_capped)
+@@ -201,24 +231,106 @@
+ 
+ 	px30_dmc_capped = NULL;
+ 	dev_pm_qos_remove_request(&dmc->cap);
++	if (dmc->floor_on)
++		dev_pm_qos_remove_request(&dmc->floor);
++}
++
++/* The DDR type the loader trained (px30_dmc.ddr_type), read only */
++static const char *px30_dmc_type = "unknown";
++
++static int px30_dmc_get_type(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "%s\n", px30_dmc_type);
++}
++
++static int px30_dmc_set_type(const char *val, const struct kernel_param *kp)
++{
++	return -EPERM;
++}
++
++static const struct kernel_param_ops px30_dmc_type_ops = {
++	.set = px30_dmc_set_type,
++	.get = px30_dmc_get_type,
++};
++module_param_cb(ddr_type, &px30_dmc_type_ops, NULL, 0444);
++MODULE_PARM_DESC(ddr_type, "DDR type the loader trained: ddr3, lpddr3, ...");
++
++static void px30_dmc_read_type(struct px30_dmc *dmc)
++{
++	struct regmap *pmugrf;
++	u32 reg2, reg3, type;
++
++	pmugrf = syscon_regmap_lookup_by_compatible("rockchip,px30-pmugrf");
++	if (IS_ERR(pmugrf) || regmap_read(pmugrf, PX30_PMUGRF_OS_REG2, &reg2) ||
++	    regmap_read(pmugrf, PX30_PMUGRF_OS_REG3, &reg3))
++		return;
++
++	type = FIELD_GET(PX30_OS_REG2_DDRTYPE, reg2);
++	if (FIELD_GET(PX30_OS_REG3_VERSION, reg3) >= 3)
++		type |= FIELD_GET(PX30_OS_REG3_DDRTYPE, reg3) << 3;
++
++	switch (type) {
++	case 0:
++		px30_dmc_type = "ddr4";
++		break;
++	case 2:
++		px30_dmc_type = "ddr2";
++		break;
++	case ROCKCHIP_DDRTYPE_DDR3:
++		px30_dmc_type = "ddr3";
++		break;
++	case ROCKCHIP_DDRTYPE_LPDDR2:
++		px30_dmc_type = "lpddr2";
++		break;
++	case ROCKCHIP_DDRTYPE_LPDDR3:
++		px30_dmc_type = "lpddr3";
++		break;
++	case ROCKCHIP_DDRTYPE_LPDDR4:
++		px30_dmc_type = "lpddr4";
++		break;
++	case ROCKCHIP_DDRTYPE_LPDDR4X:
++		px30_dmc_type = "lpddr4x";
++		break;
++	}
++	dev_info(dmc->dev, "DDR type %s (%#x)\n", px30_dmc_type, type);
+ }
+ 
+-/* Add 666 MHz when the tree tops out at 528 */
+-static void px30_dmc_add_fast_opp(struct px30_dmc *dmc)
++static void px30_dmc_add_opp(struct px30_dmc *dmc, unsigned long hz,
++			     unsigned long uv)
+ {
+-	unsigned long freq = ULONG_MAX;
++	int ret = dev_pm_opp_add(dmc->dev, hz, uv);
++
++	if (ret)
++		dev_warn(dmc->dev, "cannot add %lu Hz: %d\n", hz, ret);
++}
++
++/*
++ * When the tree tops out at 528: 450, 666 and 786 MHz. True when it did,
++ * and the floor at 528 then keeps powersave (the sleep hooks) where it
++ * went before 450 was there.
++ */
++static bool px30_dmc_add_fast_opp(struct px30_dmc *dmc)
++{
++	unsigned long freq = ULONG_MAX, uv;
+ 	struct dev_pm_opp *opp;
+-	int ret;
+ 
+ 	opp = dev_pm_opp_find_freq_floor(dmc->dev, &freq);
+ 	if (IS_ERR(opp))
+-		return;
++		return false;
++	uv = dev_pm_opp_get_voltage(opp);
+ 	dev_pm_opp_put(opp);
+ 	if (freq != PX30_DMC_SAFE_HZ)
+-		return;
+-	ret = dev_pm_opp_add(dmc->dev, PX30_DMC_FAST_HZ, PX30_DMC_FAST_UV);
+-	if (ret)
+-		dev_warn(dmc->dev, "cannot add %lu Hz: %d\n", PX30_DMC_FAST_HZ, ret);
++		return false;
++
++	freq = PX30_DMC_ECO_HZ;
++	opp = dev_pm_opp_find_freq_exact(dmc->dev, freq, true);
++	if (IS_ERR(opp))
++		px30_dmc_add_opp(dmc, PX30_DMC_ECO_HZ, uv);
++	else
++		dev_pm_opp_put(opp);
++	px30_dmc_add_opp(dmc, PX30_DMC_FAST_HZ, PX30_DMC_FAST_UV);
++	px30_dmc_add_opp(dmc, PX30_DMC_TOP_HZ, PX30_DMC_FAST_UV);
++	return true;
+ }
+ 
+ void px30_dmc_display_lock(void)
+@@ -478,6 +590,12 @@
+ 	}
+ 	dmc->deferred = false;
+ 
++	/* A governor polling at the same rate: no call into BL31 */
++	if (rate == dmc->rate) {
++		*freq = rate;
++		return 0;
++	}
++
+ 	/* vdd_logic also feeds the GPU: only ask for a minimum */
+ 	if (volt > dmc->volt) {
+ 		ret = regulator_set_voltage(dmc->vdd, volt, INT_MAX);
+@@ -548,6 +666,18 @@
+ 	return 0;
+ }
+ 
++/* No load counters: always fully busy, so the ceiling always wins */
++static int px30_dmc_get_dev_status(struct device *dev,
++				   struct devfreq_dev_status *stat)
++{
++	struct px30_dmc *dmc = dev_get_drvdata(dev);
++
++	stat->busy_time = 1;
++	stat->total_time = 1;
++	stat->current_frequency = dmc->rate;
++	return 0;
++}
++
+ static int px30_dmc_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -556,6 +686,7 @@
+ 	void __iomem *share;
+ 	struct px30_dmc *dmc;
+ 	unsigned long freq;
++	bool extended;
+ 	int irq, ret;
+ 
+ 	/* PX30S needs a DDR FSP setup that only the vendor kernel does */
+@@ -576,7 +707,8 @@
+ 	ret = devm_pm_opp_of_add_table(dev);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "no operating points\n");
+-	px30_dmc_add_fast_opp(dmc);
++	extended = px30_dmc_add_fast_opp(dmc);
++	px30_dmc_read_type(dmc);
+ 
+ 	irq = platform_get_irq_byname(pdev, "complete_irq");
+ 	if (irq < 0)
+@@ -641,7 +773,9 @@
+ 
+ 	dmc->profile = (struct devfreq_dev_profile) {
+ 		.initial_freq	= freq,
++		.polling_ms	= PX30_DMC_POLL_MS,
+ 		.target		= px30_dmc_target,
++		.get_dev_status	= px30_dmc_get_dev_status,
+ 		.get_cur_freq	= px30_dmc_get_cur_freq,
+ 	};
+ 
+@@ -655,6 +789,16 @@
+ 				     px30_dmc_max_mhz * (HZ_PER_MHZ / HZ_PER_KHZ));
+ 	if (ret < 0)
+ 		return ret;
++	if (extended) {
++		ret = dev_pm_qos_add_request(dev, &dmc->floor,
++					     DEV_PM_QOS_MIN_FREQUENCY,
++					     PX30_DMC_SAFE_HZ / HZ_PER_KHZ);
++		if (ret < 0) {
++			dev_pm_qos_remove_request(&dmc->cap);
++			return ret;
++		}
++		dmc->floor_on = true;
++	}
+ 	ret = devm_add_action_or_reset(dev, px30_dmc_drop_cap, dmc);
+ 	if (ret)
+ 		return ret;

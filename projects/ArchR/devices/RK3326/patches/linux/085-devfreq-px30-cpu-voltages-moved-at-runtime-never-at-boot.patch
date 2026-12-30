@@ -1,0 +1,309 @@
+From: ArchR <noreply@arch-r.io>
+Subject: [PATCH] devfreq: px30: CPU voltages moved at runtime, never at boot
+
+A tuning overlay with lower CPU voltages is in force from the first
+frequency change of cpufreq-dt, before the initramfs: a chip that cannot
+take them hangs where nothing counts the boot, and keeps hanging until
+the overlay leaves the card. px30_cpu_volt.volts moves the CPU steps
+once the system runs ("<MHz>=<uV> ...", each step from 150 mV under the
+tree's voltage to 25 mV over, in 12.5 mV, only to voltages the CPU
+supply takes) with dev_pm_opp_adjust_voltage, then changes the frequency
+down and back so the step in use takes its voltage at once. Every boot
+starts at the tree's voltages (px30_cpu_volt.stock), so a hang under
+load is reset by the watchdog into a boot that works. Built with the
+DMC driver: no new config symbol, no exported symbol.
+---
+--- a/drivers/devfreq/Makefile	2026-12-29 22:55:51.053456863 -0300
++++ b/drivers/devfreq/Makefile	2026-12-29 22:57:38.275129694 -0300
+@@ -12,7 +12,7 @@
+ obj-$(CONFIG_ARM_IMX_BUS_DEVFREQ)	+= imx-bus.o
+ obj-$(CONFIG_ARM_IMX8M_DDRC_DEVFREQ)	+= imx8m-ddrc.o
+ obj-$(CONFIG_ARM_MEDIATEK_CCI_DEVFREQ)	+= mtk-cci-devfreq.o
+-obj-$(CONFIG_ARM_PX30_DMC_DEVFREQ)	+= px30_dmc.o
++obj-$(CONFIG_ARM_PX30_DMC_DEVFREQ)	+= px30_dmc.o px30_cpu_volt.o
+ obj-$(CONFIG_ARM_RK3399_DMC_DEVFREQ)	+= rk3399_dmc.o
+ obj-$(CONFIG_ARM_SUN8I_A33_MBUS_DEVFREQ)	+= sun8i-a33-mbus.o
+ obj-$(CONFIG_ARM_TEGRA_DEVFREQ)		+= tegra30-devfreq.o
+--- a/drivers/devfreq/px30_cpu_volt.c	1969-12-31 21:00:00.000000000 -0300
++++ b/drivers/devfreq/px30_cpu_volt.c	1969-12-31 21:00:00.000000000 -0300
+@@ -0,0 +1,280 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PX30/RK3326 CPU voltages moved at runtime, never at boot.
++ *
++ * A device tree overlay with lower CPU voltages is in force from the first
++ * frequency change cpufreq-dt makes, before the initramfs: a chip that
++ * cannot take them hangs there, where nothing counts the boot, and keeps
++ * hanging until the overlay leaves the card. Here every boot starts at the
++ * tree's voltages and userspace moves them once the system runs, through
++ * px30_cpu_volt.volts: a hang from then on is reset by the watchdog into
++ * a boot at the tree's voltages again (archr-boot-tuning).
++ *
++ *   px30_cpu_volt.volts   "<MHz>=<uV> ..." for the steps to move; a write
++ *                         sets every step it leaves out back to the tree's
++ *                         voltage, "" (or "0") all of them
++ *   px30_cpu_volt.stock   the tree's voltages, "<MHz>=<uV> ...", read only
++ *
++ * A step moves in the regulators' 12.5 mV, from 150 mV under the tree's
++ * voltage to 25 mV over, and only to a voltage the CPU supply takes. The
++ * steps change together, and the CPU then changes frequency twice, down
++ * and back, so the step it runs at gets its new voltage at once.
++ */
++
++#include <linux/cpu.h>
++#include <linux/cpufreq.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/pm_opp.h>
++#include <linux/regulator/consumer.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/units.h>
++
++#define PX30_CPU_STEPS		16
++#define PX30_CPU_STEP_UV	12500
++#define PX30_CPU_UNDER_UV	150000
++#define PX30_CPU_OVER_UV	25000
++
++struct px30_cpu_step {
++	unsigned long hz;
++	unsigned long uv[3];	/* the tree's target, min, max */
++	unsigned long now;	/* target in force */
++};
++
++static DEFINE_MUTEX(px30_cpu_lock);
++static struct px30_cpu_step px30_cpu_steps[PX30_CPU_STEPS];
++static unsigned int px30_cpu_count;
++static bool px30_cpu_ready;
++
++/* The tree's table, read once, before anything moved it */
++static int px30_cpu_load(struct device *cpu)
++{
++	unsigned long freq = 0;
++	struct dev_pm_opp *opp;
++	unsigned int n = 0;
++
++	if (px30_cpu_ready)
++		return 0;
++
++	for (;;) {
++		struct dev_pm_opp_supply supply;
++
++		opp = dev_pm_opp_find_freq_ceil(cpu, &freq);
++		if (IS_ERR(opp))
++			break;
++		if (n < PX30_CPU_STEPS &&
++		    !dev_pm_opp_get_supplies(opp, &supply)) {
++			px30_cpu_steps[n] = (struct px30_cpu_step) {
++				.hz = freq,
++				.uv = { supply.u_volt, supply.u_volt_min,
++					supply.u_volt_max },
++				.now = supply.u_volt,
++			};
++			n++;
++		}
++		dev_pm_opp_put(opp);
++		freq++;
++	}
++	if (!n)
++		return -ENODEV;
++
++	px30_cpu_count = n;
++	px30_cpu_ready = true;
++	return 0;
++}
++
++static struct px30_cpu_step *px30_cpu_find(unsigned long mhz)
++{
++	unsigned int i;
++
++	for (i = 0; i < px30_cpu_count; i++)
++		if (px30_cpu_steps[i].hz == mhz * HZ_PER_MHZ)
++			return &px30_cpu_steps[i];
++	return NULL;
++}
++
++/* A frequency change down and back: the current step takes its voltage */
++static void px30_cpu_reapply(void)
++{
++	struct cpufreq_policy *policy = cpufreq_cpu_get(0);
++	unsigned int cur, other;
++
++	if (!policy)
++		return;
++
++	cur = policy->cur;
++	other = cur != policy->min ? policy->min : policy->max;
++	if (other != cur) {
++		cpufreq_driver_target(policy, other, CPUFREQ_RELATION_L);
++		cpufreq_driver_target(policy, cur, CPUFREQ_RELATION_L);
++	} else {
++		pr_info("px30_cpu_volt: CPU held at %u kHz, voltages apply at its next change\n",
++			cur);
++	}
++	cpufreq_cpu_put(policy);
++}
++
++static int px30_cpu_set_volts(const char *val, const struct kernel_param *kp)
++{
++	unsigned long want[PX30_CPU_STEPS];
++	struct regulator *supply;
++	struct device *cpu;
++	char *buf, *cur, *tok;
++	unsigned int i;
++	int ret;
++
++	if (!of_machine_is_compatible("rockchip,px30") &&
++	    !of_machine_is_compatible("rockchip,rk3326"))
++		return -ENODEV;
++
++	cpu = get_cpu_device(0);
++	if (!cpu)
++		return -ENODEV;
++
++	buf = kstrdup(val, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	guard(mutex)(&px30_cpu_lock);
++
++	ret = px30_cpu_load(cpu);
++	if (ret)
++		goto out;
++
++	for (i = 0; i < px30_cpu_count; i++)
++		want[i] = px30_cpu_steps[i].uv[0];
++
++	/* "<MHz>=<uV>" pairs; "0" alone: the tree's voltages */
++	cur = strim(buf);
++	if (!strcmp(cur, "0"))
++		cur = "";
++	while ((tok = strsep(&cur, " ,")) != NULL) {
++		struct px30_cpu_step *step;
++		unsigned long mhz, uv, base;
++		char *eq;
++
++		if (!*tok)
++			continue;
++		eq = strchr(tok, '=');
++		if (!eq) {
++			ret = -EINVAL;
++			goto out;
++		}
++		*eq = '\0';
++		if (kstrtoul(tok, 10, &mhz) || kstrtoul(eq + 1, 10, &uv)) {
++			ret = -EINVAL;
++			goto out;
++		}
++		step = px30_cpu_find(mhz);
++		if (!step) {
++			ret = -ENOENT;
++			goto out;
++		}
++		base = step->uv[0];
++		if (uv == 0)
++			uv = base;
++		if (uv % PX30_CPU_STEP_UV || uv + PX30_CPU_UNDER_UV < base ||
++		    uv > base + PX30_CPU_OVER_UV) {
++			ret = -ERANGE;
++			goto out;
++		}
++		want[step - px30_cpu_steps] = uv;
++	}
++
++	/* Only voltages the CPU supply can give */
++	supply = regulator_get_optional(cpu, "cpu");
++	if (IS_ERR(supply)) {
++		ret = PTR_ERR(supply);
++		goto out;
++	}
++	for (i = 0; i < px30_cpu_count && !ret; i++) {
++		if (want[i] != px30_cpu_steps[i].uv[0] &&
++		    regulator_is_supported_voltage(supply, want[i], want[i]) <= 0)
++			ret = -ERANGE;
++	}
++	regulator_put(supply);
++	if (ret)
++		goto out;
++
++	for (i = 0; i < px30_cpu_count; i++) {
++		struct px30_cpu_step *step = &px30_cpu_steps[i];
++		unsigned long uv = want[i], min, max;
++		int err;
++
++		if (uv == step->now)
++			continue;
++		/* The tree's own triplet back, or this voltage as the floor */
++		if (uv == step->uv[0]) {
++			min = step->uv[1];
++			max = step->uv[2];
++		} else {
++			min = uv;
++			max = max(step->uv[2], uv);
++		}
++		err = dev_pm_opp_adjust_voltage(cpu, step->hz, uv, min, max);
++		if (err) {
++			pr_err("px30_cpu_volt: %lu MHz to %lu uV failed: %d\n",
++			       step->hz / HZ_PER_MHZ, uv, err);
++			ret = err;
++			continue;
++		}
++		step->now = uv;
++	}
++
++	pr_info("px30_cpu_volt: CPU voltages set (%s)\n", val);
++	px30_cpu_reapply();
++out:
++	kfree(buf);
++	return ret;
++}
++
++static int px30_cpu_show(char *buf, bool stock)
++{
++	struct device *cpu = get_cpu_device(0);
++	unsigned int i;
++	int len = 0;
++
++	guard(mutex)(&px30_cpu_lock);
++	if (cpu && !px30_cpu_load(cpu)) {
++		for (i = 0; i < px30_cpu_count; i++)
++			len += sysfs_emit_at(buf, len, "%s%lu=%lu", i ? " " : "",
++					     px30_cpu_steps[i].hz / HZ_PER_MHZ,
++					     stock ? px30_cpu_steps[i].uv[0] :
++						     px30_cpu_steps[i].now);
++	}
++	len += sysfs_emit_at(buf, len, "\n");
++	return len;
++}
++
++static int px30_cpu_get_volts(char *buf, const struct kernel_param *kp)
++{
++	return px30_cpu_show(buf, false);
++}
++
++static int px30_cpu_get_stock(char *buf, const struct kernel_param *kp)
++{
++	return px30_cpu_show(buf, true);
++}
++
++static int px30_cpu_set_stock(const char *val, const struct kernel_param *kp)
++{
++	return -EPERM;
++}
++
++static const struct kernel_param_ops px30_cpu_volts_ops = {
++	.set = px30_cpu_set_volts,
++	.get = px30_cpu_get_volts,
++};
++module_param_cb(volts, &px30_cpu_volts_ops, NULL, 0644);
++MODULE_PARM_DESC(volts, "CPU step voltages, \"<MHz>=<uV> ...\" (the tree's for steps left out)");
++
++static const struct kernel_param_ops px30_cpu_stock_ops = {
++	.set = px30_cpu_set_stock,
++	.get = px30_cpu_get_stock,
++};
++module_param_cb(stock, &px30_cpu_stock_ops, NULL, 0444);
++MODULE_PARM_DESC(stock, "CPU step voltages of the device tree, read only");
