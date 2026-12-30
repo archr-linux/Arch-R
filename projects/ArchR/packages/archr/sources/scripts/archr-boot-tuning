@@ -93,9 +93,14 @@ GPU_FLOOR_UV = 1100000
 RAIL_UV = (850000, 1450000)
 
 
+# The launcher hands a module the script's line only when it exits 0: a
+# refusal of a module's call (set, offset, reset, test) says why in JSON.
+REPLY = False
+
+
 def out(obj, code=0):
     print(json.dumps(obj, separators=(",", ":")))
-    sys.exit(code)
+    sys.exit(0 if REPLY else code)
 
 
 def load(path, default):
@@ -1081,7 +1086,9 @@ def number(text):
 
 
 def main(argv):
+    global REPLY
     cmd = argv[1] if len(argv) > 1 else "status"
+    REPLY = cmd in ("set", "offset", "reset", "test")
     if cmd == "status":
         out(status())
     if cmd == "brief":
@@ -1101,8 +1108,7 @@ def main(argv):
             clean_runtime()
         out({"ok": True})
     if cmd == "test" and len(argv) == 4 and argv[2] == "cpu":
-        result = test_start(number(argv[3]))
-        out(result, 0 if result.get("ok") else 2)
+        out(test_start(number(argv[3])))
     if cmd == "test-run" and len(argv) == 4 and argv[2] == "cpu":
         out(test_run(number(argv[3])))
     if cmd not in ("set", "offset", "reset"):
