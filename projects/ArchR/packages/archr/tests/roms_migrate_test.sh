@@ -74,11 +74,15 @@ case "$*" in
   *exfat*) dst=${!#}; rmdir "${dst}" 2>/dev/null; ln -sfn "$T/exfat" "${dst}"; echo "/dev/mmcblk0p4 ${dst} exfat rw 0 0" >>"$T/proc/mounts" ;;
   *) echo "/dev/mmcblk0p3 $T/storage ext4 rw 0 0" >>"$T/proc/mounts" ;;
 esac'
+# roms/themes bound (automount): what it showed goes back to bound-themes,
+# the folder under it (under-themes) shows again.
 tool umount '
 echo "umount $*" >>"$T/calls"
 [ -f "$T/umount-busy" ] && exit 1
-awk -v p="$1" "\$2 != p" "$T/proc/mounts" >"$T/m"; mv "$T/m" "$T/proc/mounts"
-[ -L "$1" ] && rm -f "$1"; exit 0'
+d=${!#}
+case ${d} in */roms/themes) [ -d "$T/under-themes" ] && mv "${d}" "$T/bound-themes" && mv "$T/under-themes" "${d}" ;; esac
+awk -v p="${d}" "\$2 != p" "$T/proc/mounts" >"$T/m"; mv "$T/m" "$T/proc/mounts"
+[ -L "${d}" ] && rm -f "${d}"; exit 0'
 tool mountpoint 'grep -q " ${!#} " "$T/proc/mounts"'
 
 # A lib that skips the wait for a /dev node (none here).
@@ -95,6 +99,7 @@ migrate() { bash "${SCRIPT}" "$@"; }
 
 setup() {
   rm -rf "${TMP:?}/storage" "${TMP:?}/exfat" "${TMP:?}/work" "${TMP:?}/dev" "${TMP}/power" "${TMP}/calls" \
+    "${TMP:?}/under-themes" "${TMP:?}/bound-themes" \
     "${TMP}/fsck-exfat-rc" "${TMP}/umount-busy" "${TMP}/parted-fail"
   mkdir -p "${TMP}/storage/.cache" "${TMP}/dev" "${TMP}/proc" "${TMP}/power/battery" \
     "${R}/nes" "${R}/snes/media/covers" "${R}/bios/dc" "${R}/savestates/nes" "${R}/dreamcast"
@@ -276,5 +281,20 @@ touch "${TMP}/parted-fail"
 migrate run >/dev/null 2>&1
 check "parted fails: gives up, no partition 4, ROMs untouched" '[ ! -e "${TMP}/storage/.roms-migrate" ] && ! grep -q "^4 " "${TMP}/table" && [ -f "${R}/nes/Zelda.nes" ]'
 check "parted fails: STORAGE grown back" '[ "$(grep -c "^resize2fs /dev/mmcblk0p3$" "${TMP}/calls")" = 1 ]'
+
+### 10. roms/themes showing the launcher's themes (automount's bind).
+setup
+OUT=$(migrate check)
+FILES0=$(grep ^ROMS_FILES= <<<"${OUT}")
+mkdir -p "${R}/themes/neon" "${TMP}/under-themes"
+head -c 4000 /dev/urandom >"${R}/themes/neon/theme.toml"
+head -c 100 /dev/urandom >"${R}/themes/neon/bad:name.svg"
+echo "/dev/mmcblk0p3 ${R}/themes ext4 rw 0 0" >>"${TMP}/proc/mounts"
+OUT=$(migrate check)
+check "themes bind: no file counted, renamed or listed" 'grep -qx "${FILES0}" <<<"${OUT}" && grep -qx RENAMES=4 <<<"${OUT}" && ! grep -q themes <<<"${OUT}"'
+migrate start >/dev/null
+migrate run >/dev/null 2>&1; RC=$?
+check "themes bind: taken away before the copy, every theme intact, none copied" \
+  '[ ${RC} = 0 ] && grep -q "^umount -l ${R}/themes$" "${TMP}/calls" && [ -f "${TMP}/bound-themes/neon/theme.toml" ] && [ -f "${TMP}/bound-themes/neon/bad:name.svg" ] && [ ! -e "${TMP}/exfat/themes/neon" ] && [ -f "${TMP}/exfat/nes/Zelda.nes" ]'
 
 exit ${FAILED}

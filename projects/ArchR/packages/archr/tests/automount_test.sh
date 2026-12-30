@@ -49,12 +49,23 @@ case " $* " in
      type=$(cat "$src.type"); echo "$src $dst $type rw 0 0" >>"$T/proc/mounts"
      cp -r "$src.card/." "$dst/" ;;
 esac'
+# As the kernel: the top mount at a path goes; one with mounts on top of it
+# (inside it, mounted later) is busy, unless lazy (-l), which takes them too.
 tool umount '
 echo "umount $*" >>"$T/calls"
 dst=${!#}
+lazy=; case " $* " in *" -l "*) lazy=1 ;; esac
 [ "$(cat "$T/busy" 2>/dev/null)" = "$dst" ] && exit 32
-grep -q " $dst " "$T/proc/mounts" || exit 1
-awk -v p="$dst" "\$2 != p" "$T/proc/mounts" >"$T/m" && mv "$T/m" "$T/proc/mounts"
+: >"$T/m"
+awk -v p="$dst" -v lazy="$lazy" -v out="$T/m" "
+  { l[NR] = \$0; m[NR] = \$2; if (\$2 == p) last = NR }
+  END {
+    if (!last) exit 1
+    for (i = last + 1; i <= NR; i++) if (index(m[i], p \"/\") == 1) { if (!lazy) exit 32; gone[i] = 1 }
+    gone[last] = 1
+    for (i = 1; i <= NR; i++) if (!gone[i]) print l[i] > out
+  }" "$T/proc/mounts" || exit $?
+mv "$T/m" "$T/proc/mounts"
 case $dst in */games-external) find "$dst" -mindepth 1 -delete ;; esac'
 tool mergerfs '
 echo "mergerfs $*" >>"$T/calls"
@@ -69,6 +80,9 @@ export PATH="${BIN}:${PATH}"
 STORAGE="${AUTOMOUNT_STORAGE}"
 EXT="${STORAGE}/games-external"
 LINK="${AUTOMOUNT_RUN}/roms2"
+# The launcher's themes, shown as roms/themes.
+THEMES="${STORAGE}/.config/archr-launcher/themes"
+THEMES_AT="${STORAGE}/roms/themes"
 SD1="${TMP}/dev/mmcblk1p3"
 SD2="${TMP}/dev/mmcblk0p1"
 
@@ -104,13 +118,23 @@ setting() { grep -x "system.merged.storage=$1" "${TMP}/system.cfg" >/dev/null; }
 # Every file on both cards with its size: what must never change.
 files() { (cd "${TMP}" && find storage/roms "${SD2#${TMP}/}.card" "${EXT#${TMP}/}" -type f ! -name .tmp-archr -printf '%p %s\n' | sort); }
 call_line() { grep -n -- "$1" "${TMP}/calls" | head -1 | cut -d: -f1; }
+# Calls other than the themes bind.
+not_themes() { grep -vF -- "mount --bind ${THEMES} ${THEMES_AT}" "${TMP}/calls" 2>/dev/null; }
+binds() { not_themes | grep -- "--bind"; }
+# Themes binds in the table; whether the last one is above what /storage/roms shows.
+themes_binds() { grep -c "^${THEMES} ${THEMES_AT} " "${TMP}/proc/mounts"; }
+themes_shown() {
+  awk -v r="${STORAGE}/roms" -v t="${THEMES_AT}" -v s="${THEMES}" \
+    '$2 == r { u = NR } $2 == t { b = NR; src = $1 } END { exit !(b > u && src == s) }' "${TMP}/proc/mounts"
+}
+
 
 bash -n "${SCRIPT}" && echo "ok   bash -n" || { echo "FAIL bash -n"; FAILED=1; }
 
 # Only the system card.
 setup
 run
-check "no second card: nothing mounted" '! [ -e "${TMP}/calls" ] && ! [ -e "${LINK}" ]'
+check "no second card: nothing mounted but the themes" '! not_themes && ! [ -e "${LINK}" ]'
 check "no second card: /storage/roms untouched" '! mounted "${STORAGE}/roms" && [ -f "${STORAGE}/roms/snes/Internal.sfc" ]'
 check "no second card: no roms/ made in games-external" '! [ -e "${EXT}/roms" ]'
 
@@ -119,7 +143,7 @@ setup exfat 62000000 "snes/Mario (Ü).sfc" "gb/Tetris.gb"
 run
 check "exfat: mounted on games-external only" 'mounted "${EXT}" && ! mounted "${STORAGE}/roms"'
 check "exfat: uid/gid and utf8 options" 'called "mount -t exfat -o noatime,uid=0,gid=0,fmask=0022,dmask=0022,iocharset=utf8 ${SD2} ${EXT}"'
-check "exfat: never bound over /storage/roms" '! called -- "--bind"'
+check "exfat: never bound over /storage/roms" '! binds'
 check "exfat: ROMs at the card root are published" '[ "$(readlink "${LINK}")" = "${EXT}" ]'
 check "exfat: no empty roms/ created on the card" '! [ -e "${EXT}/roms" ]'
 check "exfat: SD1 still visible" '[ -f "${STORAGE}/roms/snes/Internal.sfc" ]'
@@ -332,5 +356,108 @@ echo "system.gamesdevice=${USB}" >>"${TMP}/system.cfg"
 run
 check "a pendrive set by hand as the games device: taken as set" '[ "$(awk -v p="${EXT}" "\$2 == p {print \$1}" "${TMP}/proc/mounts")" = "${USB}" ]'
 rm -rf "${TMP}/sys/sda" "${USB}"*
+
+# The launcher's themes shown as roms/themes, in every mode; the folder is
+# made when missing (setup starts without it).
+setup
+run
+check "themes, no card: the folder made and bound onto roms/themes" '[ -d "${THEMES}" ] && called "mount --bind ${THEMES} ${THEMES_AT}" && themes_shown'
+run
+run themes
+check "themes, no card: bound once (restart, automount themes)" '[ "$(themes_binds)" -eq 1 ]'
+# SD1's roms is usually its own exFAT partition.
+exfat_sd1() { echo "${TMP}/dev/mmcblk1p4 ${STORAGE}/roms exfat rw 0 0" >>"${TMP}/proc/mounts"; }
+setup
+exfat_sd1
+run
+check "themes on SD1's exFAT roms partition: bound on it" 'themes_shown && [ "$(themes_binds)" -eq 1 ]'
+setup
+echo "system.automount=0" >>"${TMP}/system.cfg"
+run
+check "themes, automount off: still shown" 'themes_shown'
+
+# A second card, two folders: SD1's only, never on the card; eject not held.
+setup exfat 62000000 "snes/A.sfc" "themes/es-carbon/theme.xml"
+exfat_sd1
+run
+check "themes, two folders: shown once, from SD1, the card's own left alone" 'themes_shown && [ "$(themes_binds)" -eq 1 ] && ! grep -q " ${EXT}/themes " "${TMP}/proc/mounts" && [ -f "${EXT}/themes/es-carbon/theme.xml" ]'
+run eject
+RC=$?
+check "themes, two folders: eject done, themes still shown" '[ ${RC} -eq 0 ] && ! mounted "${EXT}" && themes_shown'
+
+# Unified: once more on top of the union; its SD1 branch never holds it.
+MERGED=1 setup exfat 62000000 "snes/A.sfc"
+exfat_sd1
+run
+check "themes, unified: on top of the union, SD1's under it" 'themes_shown && [ "$(themes_binds)" -eq 2 ] && [ "$(fstype "${STORAGE}/roms")" = fuse.mergerfs ]'
+check "themes, unified: SD1's bound before the union, nothing through the branch or the card" '[ "$(call_line "mount --bind ${THEMES}")" -lt "$(call_line mergerfs)" ] && ! grep -q " ${BRANCH}/themes " "${TMP}/proc/mounts" && ! called "${THEMES} ${EXT}" && ! [ -e "${EXT}/themes" ]'
+: >"${TMP}/calls"
+run
+check "themes, unified restart: nothing bound again" '! [ -s "${TMP}/calls" ]'
+run unify 0
+RC=$?
+check "themes, unify 0: the union goes with its bind, SD1's shows, none added" '[ ${RC} -eq 0 ] && themes_shown && [ "$(themes_binds)" -eq 1 ] && ! mounted "${BRANCH}"'
+run unify 1
+check "themes, unify 1: on top of the union again" 'themes_shown && [ "$(themes_binds)" -eq 2 ]'
+echo "${EXT}" >"${TMP}/busy"
+run eject
+RC=$?
+rm "${TMP}/busy"
+check "themes, eject busy unified: union and both binds back" '[ ${RC} -eq 1 ] && [ "$(fstype "${STORAGE}/roms")" = fuse.mergerfs ] && themes_shown && [ "$(themes_binds)" -eq 2 ]'
+run eject
+RC=$?
+check "themes, eject unified: done, not held, SD1's shown" '[ ${RC} -eq 0 ] && ! mounted "${EXT}" && [ "$(fstype "${STORAGE}/roms")" = exfat ] && themes_shown && [ "$(themes_binds)" -eq 1 ]'
+run
+check "themes, card back unified: on top of the union again" '[ "$(fstype "${STORAGE}/roms")" = fuse.mergerfs ] && themes_shown && [ "$(themes_binds)" -eq 2 ]'
+run remove "${SD2}"
+check "themes, card pulled unified: SD1's shown" '! mounted "${EXT}" && themes_shown && [ "$(themes_binds)" -eq 1 ]'
+# The union up without SD1's bind (a system from before it): made at separate.
+MERGED=1 setup exfat 62000000 "snes/A.sfc"
+exfat_sd1
+run
+awk -v t="${THEMES_AT}" '$2 == t && !n { n = 1; next } { print }' "${TMP}/proc/mounts" >"${TMP}/m" && mv "${TMP}/m" "${TMP}/proc/mounts"
+run unify 0
+check "themes, separate without SD1's bind: made then" 'themes_shown && [ "$(themes_binds)" -eq 1 ]'
+# No roms/themes while unified: made on SD1 (its branch), never on the card.
+MERGED=1 setup exfat 62000000 "snes/A.sfc"
+run
+grep -v " ${THEMES_AT} " "${TMP}/proc/mounts" >"${TMP}/m" && mv "${TMP}/m" "${TMP}/proc/mounts"
+rmdir "${THEMES_AT}"
+run themes
+check "themes, unified, no folder: made in SD1's branch, not on the card" '[ -d "${BRANCH}/themes" ] && ! [ -e "${EXT}/themes" ] && themes_shown'
+
+# A roms/themes that already holds something is never covered.
+setup
+mkdir -p "${THEMES_AT}/es-carbon"
+touch "${THEMES_AT}/es-carbon/theme.xml"
+run
+check "themes: a roms/themes with files of its own is left as it is, logged" '! themes_shown && [ -f "${THEMES_AT}/es-carbon/theme.xml" ] && grep -q "holds files of its own" "${TMP}/log"'
+setup
+mkdir -p "${THEMES_AT}"
+touch "${THEMES_AT}/.DS_Store" "${THEMES_AT}/Thumbs.db" "${THEMES_AT}/._x"
+run
+check "themes: what file browsers leave does not count" 'themes_shown'
+setup
+touch "${THEMES_AT}"
+run
+check "themes: a file named themes is left alone" '! themes_shown && [ -f "${THEMES_AT}" ] && grep -q "is not a folder" "${TMP}/log"'
+setup
+ln -s "${THEMES}" "${THEMES_AT}"
+run
+check "themes: a link named themes is left alone" '! themes_shown && [ -L "${THEMES_AT}" ]'
+# Never while archr-roms-migrate moves roms/ (it copies and deletes).
+setup
+touch "${STORAGE}/.roms-migrate"
+run
+check "themes: not while the ROMs are being moved" '! themes_shown && grep -q "being moved" "${TMP}/log"'
+# The 0777 line for roms/themes would reach the launcher's folder.
+setup
+export AUTOMOUNT_DIRS_CONF="${TMP}/system-dirs.conf"
+echo 'd /storage/roms/themes 0777 root root - -' >"${AUTOMOUNT_DIRS_CONF}"
+tool systemd-tmpfiles 'chmod 0777 "$T/storage/roms/themes" "$T/storage/.config/archr-launcher/themes"'
+run
+check "themes: the launcher's folder stays 0755 after the game folders" '[ "$(stat -c %a "${THEMES}")" = 755 ]'
+tool systemd-tmpfiles ':'
+unset AUTOMOUNT_DIRS_CONF
 
 exit ${FAILED}

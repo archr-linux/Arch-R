@@ -117,6 +117,7 @@ FILES=(
   storage/roms/snes/UPPER.SRM
 )
 # BIOS and firmware images next to the save images stay out: no generic *.bin.
+# Nor roms/themes, the launcher's themes (automount binds them there).
 ROMS=(storage/roms/snes/Game.sfc storage/roms/nds/Game.nds storage/roms/psp/Game.iso
   storage/roms/psx/Game.bin storage/roms/atarist/Game.st storage/roms/atarist/Game.stx
   storage/roms/fds/Game.fds
@@ -125,7 +126,8 @@ ROMS=(storage/roms/snes/Game.sfc storage/roms/nds/Game.nds storage/roms/psp/Game
   storage/roms/bios/dsi_firmware.bin storage/roms/bios/firmware.bin
   storage/roms/bios/GC/USA/IPL.bin storage/.config/dolphin-emu/Wii/title/00010001/app.bin
   storage/roms/psp/Extracted/PSP_GAME/PARAM.SFO storage/roms/snes/gamelist.xml
-  storage/roms/psp/ULUS77777/Disc.iso storage/roms/psp/ULUS88888/PSP_GAME/PARAM.SFO)
+  storage/roms/psp/ULUS77777/Disc.iso storage/roms/psp/ULUS88888/PSP_GAME/PARAM.SFO
+  storage/roms/themes/neon/sounds/hit.sav)
 put storage/.config/system/configs/system.cfg
 printf 'wifi.ssid=private\nwifi.key=secret\nsystem.language=pt_BR\n' >"${ROOT}/storage/.config/system/configs/system.cfg"
 put storage/.config/retroarch/retroarch.cfg

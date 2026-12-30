@@ -20,6 +20,8 @@
 #   automount eject        unmount the card now; 0 done, 1 busy, 2 no card
 #   automount remove DEV   udev: DEV was pulled out, lazy unmount
 #   automount unify 0|1    save unified storage and apply it now; 1 failed
+#   automount themes       show the launcher's themes as roms/themes now
+#                          (each run above does it as well)
 #
 # Paths and the profile can be redirected for the host test (tests/).
 
@@ -117,6 +119,66 @@ publish() {
   log $0 "Second card ROMs at $(card_roms)"
 }
 
+# The launcher's own themes (THEMES, on STORAGE) shown as roms/themes, where
+# a PC (the games-roms share), the Files app or a cable already looks. A
+# bind: /storage/roms is usually exFAT, which has no links. It sits on
+# whatever /storage/roms shows: on SD1 itself, and while unified once more
+# on top of the union, which covers the first. The union's SD1 branch is a
+# non-recursive bind and never holds it, so nothing loops and no theme is
+# written on the second card. Taking the union down (lazily) takes the top
+# one with it and shows SD1's again; neither is on the card, so neither
+# holds an eject. A roms/themes with files of its own (themes of another
+# system, on SD1 or on a unified card) is never covered: the log says why,
+# and the files stay where they are. Not while the ROMs move to their exFAT
+# partition (archr-roms-migrate copies roms/ and deletes what it copied).
+THEMES="${STORAGE}/.config/archr-launcher/themes"
+THEMES_AT="${MS_PATH}/themes"
+# Whether roms/themes shows THEMES now: bound after what /storage/roms
+# shows (a union mounted later covers it), or the same folder.
+themes_bound() {
+  local at src
+  awk -v r="${MS_PATH}" -v t="${THEMES_AT}" '$2 == r { u = NR } $2 == t { b = NR }
+    END { exit !(b > u) }' "${PROC}/mounts" && return 0
+  at=$(stat -L -c %d:%i "${THEMES_AT}" 2>/dev/null) || return 1
+  src=$(stat -L -c %d:%i "${THEMES}" 2>/dev/null) || return 1
+  [ "${at}" = "${src}" ]
+}
+# Anything in $1 but what file browsers leave behind.
+own_files() {
+  local f
+  for f in "${1}"/* "${1}"/.[!.]* "${1}"/..?*; do
+    [ -e "${f}" ] || [ -L "${f}" ] || continue
+    case ${f##*/} in
+      .DS_Store | ._* | Thumbs.db | desktop.ini | .Trashes | .fseventsd | .Spotlight-V100) ;;
+      *) return 0 ;;
+    esac
+  done
+  return 1
+}
+bind_themes() {
+  themes_bound && return 0
+  if [ -e "${STORAGE}/.roms-migrate" ]; then
+    log $0 "The ROMs are being moved: ${THEMES_AT} waits."
+    return 0
+  fi
+  mkdir -p "${THEMES}" 2>/dev/null || return 0
+  if [ -L "${THEMES_AT}" ] || { [ -e "${THEMES_AT}" ] && [ ! -d "${THEMES_AT}" ]; }; then
+    log $0 "${THEMES_AT} is not a folder: the launcher's themes are not shown there."
+    return 0
+  elif [ -d "${THEMES_AT}" ]; then
+    if own_files "${THEMES_AT}"; then
+      log $0 "${THEMES_AT} holds files of its own: left as it is, without the launcher's themes."
+      return 0
+    fi
+  # While unified the folder is made on SD1, never on the card.
+  elif unified; then
+    mkdir -p "${SD1_BRANCH}/themes" 2>/dev/null || return 0
+  else
+    mkdir -p "${THEMES_AT}" 2>/dev/null || return 0
+  fi
+  mount --bind "${THEMES}" "${THEMES_AT}" && log $0 "The launcher's themes are shown at ${THEMES_AT}."
+}
+
 # Unified storage was an overlay (ext4/btrfs only) before mergerfs. Its files
 # are plain files on either card and stay where they are; only its bookkeeping
 # goes: the work dir and the whiteouts (0:0 character devices standing for
@@ -189,6 +251,8 @@ separate() {
   umount "${SD1_BRANCH}" 2>/dev/null
   umount "${STORAGE}/.games-internal-bind/roms" 2>/dev/null
   log $0 "${MS_PATH} is SD1 alone again."
+  # SD1's own themes bind shows again; made now if it was never there.
+  bind_themes
 }
 
 # The card is mounted: unified or two folders, as the setting says.
@@ -197,7 +261,7 @@ apply() {
   ln -sfn "$(card_roms)" "${CARD2}"
   if [ "$(get_setting system.merged.storage)" = 1 ]
   then
-    unify && return 0
+    unify && { bind_themes; return 0; }
     publish
     return 1
   fi
@@ -222,6 +286,7 @@ start_ms() {
     ln -sf ${MS_PATH} ${STORAGE}/games-internal/roms
   fi
 
+  bind_themes
   [ "${1}" = "external" ] || return 0
   # A failed union still leaves both cards listed: never a failed mount.
   apply || :
@@ -285,13 +350,17 @@ game_dirs_key() {
 
 create_game_dirs() {
   ### We don't want systemd to manage this or the directories could be created in the wrong location.
-  local conf=/usr/config/system-dirs.conf key
+  local conf="${AUTOMOUNT_DIRS_CONF:-/usr/config/system-dirs.conf}" key
   [ -e "${conf}" ] || return 0
   key=$(game_dirs_key "${conf}")
   [ "$(cat "${GAME_DIRS_MARK}" 2>/dev/null)" = "${key}" ] && return 0
   log $0 "Creating game directories."
-  systemd-tmpfiles --create "${conf}" >/dev/null 2>&1 &&
-    mkdir -p "${GAME_DIRS_MARK%/*}" && echo "${key}" >"${GAME_DIRS_MARK}"
+  systemd-tmpfiles --create "${conf}" >/dev/null 2>&1
+  local rc=$?
+  # roms/themes is a 0777 line: through the bind it would open the
+  # launcher's themes to a module's user (granted the ROMs folder).
+  themes_bound && chmod 0755 "${THEMES}" 2>/dev/null
+  [ "${rc}" = 0 ] && mkdir -p "${GAME_DIRS_MARK%/*}" && echo "${key}" >"${GAME_DIRS_MARK}"
 }
 
 mount_card() {
@@ -392,6 +461,10 @@ case "${1}" in
   unify)
     set_unified "${2}"
     exit $?
+  ;;
+  themes)
+    bind_themes
+    exit 0
   ;;
 esac
 

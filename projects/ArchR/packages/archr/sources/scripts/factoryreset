@@ -75,6 +75,8 @@ case "${1}" in
   ;;
   "ALL")
     swapoff -a 2>/dev/null
+    # The launcher's themes bound there (automount) would hold it.
+    umount -l /storage/roms/themes 2>/dev/null
     umount /storage/roms 2>/dev/null ||:
     umount /storage/games-external 2>/dev/null ||:
     cd /
