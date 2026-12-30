@@ -192,7 +192,8 @@ collect_rom_saves() {
     [ -d /storage/roms ] || return 0
     # Do not use *.st*: .st and .stx are Atari ST disk images, not N64 states.
     # Large arbitrary trees (ROMs, ports, BIOS) are never added wholesale.
-    find /storage/roms -path "${BACKUPFOLDER}" -prune -o -type f \( \
+    # roms/themes shows the launcher's themes (automount): no saves there.
+    find /storage/roms \( -path "${BACKUPFOLDER}" -o -path /storage/roms/themes \) -prune -o -type f \( \
         -iname '*.srm' -o -iname '*.rtc' -o -iname '*.sav' -o -iname '*.dsv' -o \
         -iname '*.eep' -o -iname '*.sra' -o -iname '*.fla' -o -iname '*.mpk' -o \
         -iname '*.mcd' -o -iname '*.mcr' -o -iname '*.bkr' -o -iname '*.bcr' -o \

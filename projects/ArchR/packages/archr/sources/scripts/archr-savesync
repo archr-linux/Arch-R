@@ -52,6 +52,7 @@ SAVE_EXT = {
 SKIP = {
     "savestates", "bios", "backups", "bezels", "relatorios", "screenshots",
     "retroarch-import", "ports", "videos", "images", "manuals", "SaveSync",
+    "themes",
 }
 
 
