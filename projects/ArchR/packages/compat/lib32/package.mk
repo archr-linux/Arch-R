@@ -3,7 +3,7 @@
 
 PKG_NAME="lib32"
 PKG_VERSION="1.0"
-PKG_REV="8"
+PKG_REV="9"
 PKG_ARCH="aarch64"
 PKG_LICENSE="GPLv2"
 PKG_DEPENDS_TARGET="toolchain retroarch SDL2 libsndfile libmodplug"
@@ -34,4 +34,15 @@ makeinstall_target() {
 
   mkdir -p ${INSTALL}/usr/bin
   cp ${LIBROOT}/usr/bin/ldd ${INSTALL}/usr/bin/ldd32
+
+  # panvk for 32-bit programs: the arm image's manifest already says
+  # /usr/lib32 and library_arch 32 (Demon's Souls and God of War Collection,
+  # Vita ports, found no Vulkan driver under panfrost). gpudriver masks
+  # panfrost_icd.*.json under libmali.
+  for icd in "${LIBROOT}"/usr/share/vulkan/icd.d/panfrost_icd.*.json; do
+    [ -f "${icd}" ] && grep -q '"/usr/lib32/libvulkan_panfrost.so"' "${icd}" &&
+      [ -e "${INSTALL}/usr/lib32/libvulkan_panfrost.so" ] || continue
+    mkdir -p "${INSTALL}/usr/share/vulkan/icd.d"
+    cp "${icd}" "${INSTALL}/usr/share/vulkan/icd.d/"
+  done
 }
