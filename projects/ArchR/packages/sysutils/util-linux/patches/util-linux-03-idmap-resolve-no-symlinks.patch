@@ -1,0 +1,10 @@
+--- a/libmount/src/hook_idmap.c	2026-12-30 22:52:41.211636009 -0300
++++ b/libmount/src/hook_idmap.c	2026-12-30 22:52:41.213605242 -0300
+@@ -23,6 +23,7 @@
+ 
+ #include "strutils.h"
+ #include "all-io.h"
++#include "fileutils.h"
+ #include "namespace.h"
+ 
+ #include "mountP.h"
