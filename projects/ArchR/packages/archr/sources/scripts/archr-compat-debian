@@ -145,6 +145,8 @@ cmd_listed() {
 # (ports["X.sh"].compat=debian|native, ports.compat=off), then the mark an
 # earlier run left (no/, wanted/; a no/ older than the image does not
 # count), our list, and last a script that installs with apt-get/dpkg.
+# A 32-bit port only goes by system.cfg: the runtime has no armhf library of
+# its own, the ones it finds in here are Arch R's (host_arm32).
 cmd_would_use() {
   local script=$1 base=${1##*/} img
   [ -n "${base}" ] || return 1
@@ -154,6 +156,7 @@ cmd_would_use() {
   debian | on | 1) return 0 ;;
   native | off | 0) return 1 ;;
   esac
+  grep -qE '^([^#]*[;[:space:]])?PORT_32BIT=["'\'']?[Yy]' "${script}" 2>/dev/null && return 1
   # A mark older than the image installed now was left by an older image
   # (before drop_old forgot them): the port gets another try, and it goes.
   if [ -e "${STATE}/no/${base}" ]; then
@@ -204,7 +207,13 @@ enter() {
   mount -t tmpfs -o mode=0755 archr-host "${m}/.archr"
   host_tools "${m}/.archr"
   host_gl "${m}/.archr/gl"
+  # Where every Vulkan loader looks, a port's own included.
+  if host_vulkan "${m}/.archr/vulkan"; then
+    mkdir -p "${m}/usr/share/vulkan" 2>/dev/null &&
+      mount -o bind,ro "${m}/.archr/vulkan" "${m}/usr/share/vulkan"
+  fi
   host_profile "${m}"
+  host_arm32 "${m}"
   # Debian's ld.so finds its multiarch folders without a cache; ldconfig
   # adds the rest (pulseaudio's private libs) once, into the layer.
   [ -s "${m}/etc/ld.so.cache" ] || chroot "${m}" /usr/sbin/ldconfig 2>/dev/null
@@ -293,6 +302,39 @@ host_gl() {
   # needs only libc (GLIBC_2.17).
   link /usr/lib/libjpeg.so.8
   unset -f link
+}
+
+# The runtime has Debian's Vulkan loader and no driver ("doesn't implement
+# the VK_KHR_surface extension", God of War Collection PSP). Arch R's
+# manifests go to DEST by their /.host path: the driver in use (gpudriver
+# binds /dev/null over the other one's) and the layer that gives libmali its
+# Wayland surface, 64- and 32-bit. 1 when there is no driver.
+host_vulkan() { # DEST [SOURCE]
+  local dest=$1 src=${2:-/usr/share/vulkan} f found=1
+  for f in "${src}"/icd.d/*.json "${src}"/implicit_layer.d/VkLayer_window_system_integration*.json; do
+    [ -f "${f}" ] && [ -s "${f}" ] || continue
+    case "${f}" in */icd.d/*) found=0 ;; *) [ "${found}" = 0 ] || continue ;; esac
+    f=${f#"${src}/"}
+    mkdir -p "${dest}/${f%/*}"
+    sed 's#\("library_path"[[:space:]]*:[[:space:]]*"\)/usr/#\1/.host/usr/#' "${src}/${f}" >"${dest}/${f}"
+  done
+  return "${found}"
+}
+
+# 32-bit programs: the runtime is arm64 only ("cannot execute: required file
+# not found", the NextOS Vita ports), so they get Arch R's armhf loader and
+# lib32, with the GL and Vulkan drivers in use. That loader reads Arch R's
+# library cache (/storage/.cache/ld.so.cache), which names /usr/lib32.
+host_arm32() { # ROOT [LIB32]
+  local m=$1 lib32=${2:-/usr/lib32} link
+  [ -e "${lib32}/ld-linux-armhf.so.3" ] || return 0
+  for link in lib32 lib/arm-linux-gnueabihf lib/ld-linux-armhf.so.3; do
+    [ -e "${m}/usr/${link}" ] || [ -L "${m}/usr/${link}" ] && continue
+    case "${link}" in
+    *.so.3) ln -s /.host/usr/lib32/ld-linux-armhf.so.3 "${m}/usr/${link}" ;;
+    *) ln -s /.host/usr/lib32 "${m}/usr/${link}" ;;
+    esac 2>/dev/null
+  done
 }
 
 # /etc/profile: the runtime (a minimal Debian) has none, and scripts made on

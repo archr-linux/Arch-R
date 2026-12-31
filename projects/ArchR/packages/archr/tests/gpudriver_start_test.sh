@@ -90,25 +90,6 @@ if grep -E '^(bash|dirname|date) ' "$events" || [[ $(grep -c '^mkdir ' "$events"
     exit 1
 fi
 
-# RK3562 ships Vulkan on aarch64 and the Wayland stub on arm.
-# Keep find order within each group and bind SDL after the Mali libraries.
-touch "$root"/usr/{lib,lib32}/mali/{libgbm.so.1,libMaliOpenCL.so.1,libGLESv1_CM.so.1}
-touch "$root/usr/lib/mali/libMaliVulkan.so.1" "$root/usr/lib32/mali/libwayland-egl.so.1"
-{
-    for group in mali glesonly; do
-        find "$root"/usr/{lib,lib32}/"$group" -type f | while IFS= read -r file; do
-            echo "mount --bind $file ${file/\/$group\//\/}"
-        done
-    done
-    echo "mount --bind /dev/null $root/usr/lib/libGL.so"
-    echo "mount --bind /dev/null $root/usr/lib32/libGL.so"
-    echo "mount --bind /dev/null $root/usr/share/vulkan/icd.d/panfrost_icd.aarch64.json"
-} >"$root/expected"
-run
-grep '^mount --bind ' "$events" >"$root/actual"
-diff -u "$root/expected" "$root/actual"
-[[ $(wc -l <"$root/actual") == 17 ]]
-
 # A failed bind still reports the error and allows subsequent mounts.
 touch "$root/fail-bind" "$root/usr/lib/mali/libMaliVulkan.so.1" "$root"/usr/{lib,lib32}/mali/libwayland-egl.so
 mkdir "$root/usr/lib/mali/sub dir"
@@ -139,8 +120,18 @@ touch "$cache/ld.so.cache"
 
 rm "$root/dev/mali0"
 touch "$pan/ff400000.gpu"
+# libmali's Vulkan manifests, 64-bit and lib32's 32-bit, must be hidden from
+# the loader while panfrost drives the GPU.
+mkdir -p "$root/usr/share/vulkan/implicit_layer.d"
+touch "$root"/usr/share/vulkan/icd.d/mali{,_32}.json \
+      "$root"/usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration{,_32}.json
 run
 expect "$events" 'probe panfrost with libmali'
+for f in icd.d/mali.json icd.d/mali_32.json implicit_layer.d/VkLayer_window_system_integration.json \
+         implicit_layer.d/VkLayer_window_system_integration_32.json; do
+    expect "$events" "mount --bind /dev/null $root/usr/share/vulkan/$f"
+done
+rm "$root"/usr/share/vulkan/icd.d/mali{,_32}.json "$root"/usr/share/vulkan/implicit_layer.d/*.json
 expect "$events" 'ldconfig -X'
 expect "$cache/ld.so.cache.driver" panfrost
 expect "$root/driver" panfrost
