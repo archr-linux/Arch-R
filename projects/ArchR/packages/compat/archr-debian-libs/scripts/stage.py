@@ -10,7 +10,7 @@ SAMBA = ('samba-libs', 'libldb2', 'libwbclient0', 'libsmbclient0')
 dst = {'arm64': root + '/usr/lib/debian', 'armhf': root + '/usr/lib32/debian'}
 for d in dst.values():
     os.makedirs(d, exist_ok=True)
-doc = root + '/usr/share/doc/archr-debian-libs'
+doc = root + '/usr/share/licenses/archr-debian-libs'
 os.makedirs(doc, exist_ok=True)
 rows, missing = [], []
 for line in open(listing):

@@ -3,7 +3,7 @@
 # Moves the compatibility mode's learned marks aside (wanted -> wanted.native/),
 # once per library set: runemu.sh puts a mark back if a port still needs Debian.
 S=/storage/.cache/compat-debian
-stamp="${S}/.native-$(cat /usr/share/doc/archr-debian-libs/VERSION 2>/dev/null)-$(ldd --version 2>/dev/null | sed -n '1s/.* //p')"
+stamp="${S}/.native-$(cat /usr/share/licenses/archr-debian-libs/VERSION 2>/dev/null)-$(ldd --version 2>/dev/null | sed -n '1s/.* //p')"
 [ -d "${S}/wanted" ] || exit 0
 [ -e "${stamp}" ] && exit 0
 n=0
