@@ -26,6 +26,8 @@ set -o pipefail
 #   hotkey.exit=BTN_SELECT+BTN_START    modifier + both buttons: kill the
 #   hotkey.exit.enabled=1               running emulator (/tmp/.process-kill-data;
 #                                       "@port" closes a port, archr-port-stop);
+#                                       an app opened from the launcher
+#                                       closes without the modifier, app_exit);
 #                                       unset, the pair comes from the older
 #                                       key.hotkey.b / key.hotkey.c
 #
@@ -527,13 +529,18 @@ rescue_start() {
   RESCUE_TIMER=$!
 }
 
+# What runs now (set_kill, runemu.sh); the test sets its own.
+: "${KILL_DATA:=/tmp/.process-kill-data}"
+: "${CURRENT_GAME:=/run/archr/current-game}"
+: "${EXIT_SHORTCUT:=/run/archr/exit-shortcut}"
+
 ### Simple functions to execute button actions, including global kill.
 execute_kill() {
-  if [ -e "/tmp/.process-kill-data" ]; then
-    TO_KILL="$(cat /tmp/.process-kill-data)"
+  if [ -e "${KILL_DATA}" ]; then
+    TO_KILL="$(cat "${KILL_DATA}")"
     # Whose run this ends (runemu.sh's PID, the current game's 2nd line):
     # runemu.sh then counts the exit as the player's, not as an error.
-    sed -n 2p /run/archr/current-game >/run/archr/exit-shortcut 2>/dev/null
+    sed -n 2p "${CURRENT_GAME}" >"${EXIT_SHORTCUT}" 2>/dev/null
     if [ "${TO_KILL}" = "@port" ]; then
       # A port: its script and what it started (runemu.sh marks the run).
       ${DEBUG} && log $0 "Execute: archr-port-stop"
@@ -543,6 +550,22 @@ execute_kill() {
     ${DEBUG} && log $0 "Execute: killall ${TO_KILL}"
     killall ${TO_KILL} 2>/dev/null
   fi
+}
+
+# Whether Select + Start alone closes what runs: an app opened from the
+# launcher (ScummVM, PPSSPP's menu, Archer Player...), where people pressed
+# just the two and, stuck, reset the console. Never in a game or a port,
+# which may use the two buttons, nor in what is left out below: programs
+# that use them (Moonlight sends them to the PC, M8 plays with them, the
+# testers show them), those that already leave with them after saving
+# (RetroArch, Mednafen), and the installer.
+app_exit() {
+  [ -e "${KILL_DATA}" ] && [ ! -e "${CURRENT_GAME}" ] || return 1
+  case "$(cat "${KILL_DATA}")" in
+    ""|@port|archr-launcher|installer) return 1 ;;
+    moonlight|*m8c|gamepad-tester|*sdltouchtest) return 1 ;;
+    retroarch*|*mednafen) return 1 ;;
+  esac
 }
 
 execute_action() {
@@ -962,8 +985,9 @@ watch_inputs | grep --line-buffered "EV_KEY\|EV_SW\|error reading" | while next_
         if [[ "${line}" =~ ${PRESS} ]]; then
           ${DEBUG} && log $0 "${FUNCTION_HOTKEY_B_EVENT}: Pressed"
           HOTKEY_B_PRESSED=true
-          # Example: if A and C are also pressed => kill something
-          if [ "${HOTKEY_A_PRESSED}" = true ] && [ "${HOTKEY_C_PRESSED}" = true ] && ${HOTKEY_EXIT_ENABLED}; then
+          # A and C also pressed: close what runs (an app without A too).
+          if [ "${HOTKEY_C_PRESSED}" = true ] && ${HOTKEY_EXIT_ENABLED} &&
+             { [ "${HOTKEY_A_PRESSED}" = true ] || app_exit; }; then
             execute_kill
           fi
         elif [[ "${line}" =~ ${RELEASE} ]]; then
@@ -975,8 +999,9 @@ watch_inputs | grep --line-buffered "EV_KEY\|EV_SW\|error reading" | while next_
         if [[ "${line}" =~ ${PRESS} ]]; then
           ${DEBUG} && log $0 "${FUNCTION_HOTKEY_C_EVENT}: Pressed"
           HOTKEY_C_PRESSED=true
-          # Example: if A and B are also pressed => kill something
-          if [ "${HOTKEY_A_PRESSED}" = true ] && [ "${HOTKEY_B_PRESSED}" = true ] && ${HOTKEY_EXIT_ENABLED}; then
+          # A and B also pressed: close what runs (an app without A too).
+          if [ "${HOTKEY_B_PRESSED}" = true ] && ${HOTKEY_EXIT_ENABLED} &&
+             { [ "${HOTKEY_A_PRESSED}" = true ] || app_exit; }; then
             execute_kill
           fi
         elif [[ "${line}" =~ ${RELEASE} ]]; then
