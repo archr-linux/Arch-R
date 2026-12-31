@@ -61,24 +61,25 @@ ln -sf /storage/roms/savestates/nds /storage/.config/drastic/savestates
 rm -rf /storage/.config/drastic/backup
 ln -sf /storage/roms/nds /storage/.config/drastic/backup
 
-#Apply ES features to config
-if [ "${HIRES3D}" = "1" ]; then
-    sed -i 's/^hires_3d = .*/hires_3d = 1/' /storage/.config/drastic/config/drastic.cfg
-else
-    sed -i 's/^hires_3d = .*/hires_3d = 0/' /storage/.config/drastic/config/drastic.cfg
-fi
-
-if [ "${THREADED3D}" = "1" ]; then
-    sed -i 's/^threaded_3d = .*/threaded_3d = 1/' /storage/.config/drastic/config/drastic.cfg
-else
-    sed -i 's/^threaded_3d = .*/threaded_3d = 0/' /storage/.config/drastic/config/drastic.cfg
-fi
-
-if [ "${FOLLOW3D}" = "1" ]; then
-    sed -i 's/^fix_main_2d_screen = .*/fix_main_2d_screen = 1/' /storage/.config/drastic/config/drastic.cfg
-else
-    sed -i 's/^fix_main_2d_screen = .*/fix_main_2d_screen = 0/' /storage/.config/drastic/config/drastic.cfg
-fi
+#Apply the launcher's options to the config. One left alone in the launcher
+#stays as the player saved it in DraStic (#137); only the first start puts
+#it off, as every start did before.
+DRASTIC_CFG="/storage/.config/drastic/config/drastic.cfg"
+OPTIONS_MARK="/storage/.config/drastic/.archr-options-v1"
+drastic_option() {
+  value=${2}
+  [ -n "${value}" ] || [ -e "${OPTIONS_MARK}" ] || value=0
+  case "${value}" in
+    "") return ;;
+    1) ;;
+    *) value=0 ;;
+  esac
+  sed -i "s/^${1} = .*/${1} = ${value}/" "${DRASTIC_CFG}"
+}
+drastic_option hires_3d "${HIRES3D}"
+drastic_option threaded_3d "${THREADED3D}"
+drastic_option fix_main_2d_screen "${FOLLOW3D}"
+touch "${OPTIONS_MARK}"
 
 cd /storage/.config/drastic/
 @HOTKEY@

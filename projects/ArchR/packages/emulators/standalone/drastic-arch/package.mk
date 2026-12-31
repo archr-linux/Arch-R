@@ -4,6 +4,7 @@
 PKG_NAME="drastic-arch"
 PKG_REPLACES="drastic-sa"
 PKG_VERSION="1.0"
+PKG_REV="2"
 PKG_LICENSE="Proprietary:DRASTIC.pdf"
 PKG_ARCH="aarch64"
 PKG_URL="https://github.com/archr-linux/packages/raw/main/drastic.tar.gz"
