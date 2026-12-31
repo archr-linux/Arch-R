@@ -1,0 +1,35 @@
+--- a/src/video/SDL_egl.c	2026-12-31 02:30:34.175713996 -0300
++++ b/src/video/SDL_egl.c	2026-12-31 02:30:34.190093978 -0300
+@@ -532,6 +532,18 @@
+                 }
+             }
+         }
++
++        /* An EGL that exports the EGL 1.5 eglGetPlatformDisplay without saying
++         * 1.5 for EGL_NO_DISPLAY and without eglGetPlatformDisplayEXT (Arm's
++         * libmali, loaded directly by ports that want EGL and GLES1 from one
++         * library) gets no display from eglGetDisplay(wl_display): ask it the
++         * EGL 1.5 way. */
++        if (_this->egl_data->egl_display == EGL_NO_DISPLAY && !_this->egl_data->eglGetPlatformDisplay) {
++            _this->egl_data->eglGetPlatformDisplay = SDL_LoadFunction(_this->egl_data->egl_dll_handle, "eglGetPlatformDisplay");
++            if (_this->egl_data->eglGetPlatformDisplay) {
++                _this->egl_data->egl_display = _this->egl_data->eglGetPlatformDisplay(platform, (void *)(uintptr_t)native_display, NULL);
++            }
++        }
+     }
+ #endif
+     /* Try the implementation-specific eglGetDisplay even if eglGetPlatformDisplay fails */
+--- a/src/video/wayland/SDL_waylandopengles.c	2026-12-31 02:40:19.381061407 -0300
++++ b/src/video/wayland/SDL_waylandopengles.c	2026-12-31 02:40:19.395534846 -0300
+@@ -40,7 +40,10 @@
+     int ret;
+     SDL_VideoData *data = (SDL_VideoData *)_this->driverdata;
+ 
+-    ret = SDL_EGL_LoadLibrary(_this, path, (NativeDisplayType) data->display, 0);
++    /* The Wayland platform, as SDL3 passes it: an EGL whose eglGetDisplay
++     * cannot tell a wl_display (Arm's libmali loaded directly) still gets
++     * one from eglGetPlatformDisplay. */
++    ret = SDL_EGL_LoadLibrary(_this, path, (NativeDisplayType) data->display, EGL_PLATFORM_WAYLAND_KHR);
+ 
+     Wayland_PumpEvents(_this);
+     WAYLAND_wl_display_flush(data->display);
