@@ -13,7 +13,8 @@ PKG_LONGDESC="Every shared library a Debian 13 handheld system (DavOS, 2026-12-2
 PKG_TOOLCHAIN="manual"
 # Ours always win: /usr/lib and /usr/lib32 come first in the loader's list,
 # and only sonames ArcherOS lacks are here (the list is checked against the
-# image, 2026-12-30). Debian's GPU stack (Mesa, LLVM, other GPUs' libdrm),
+# image, 2026-12-30; RK3562 also gets libfreeimage, libseccomp and libvlc,
+# which only the RK3326 image ships). Debian's GPU stack (Mesa, LLVM, other GPUs' libdrm),
 # its loader and its glibc stay out.
 
 makeinstall_target() {
