@@ -5,6 +5,7 @@
 PKG_NAME="glibc"
 PKG_VERSION="2.41"
 PKG_SHA256="a5a26b22f545d6b7d7b3dd828e11e428f24f4fac43c934fb071b6a7d0828e901"
+PKG_REV="2"
 PKG_LICENSE="GPL"
 PKG_SITE="https://www.gnu.org/software/libc/"
 PKG_URL="https://mirrors.kernel.org/gnu/glibc/${PKG_NAME}-${PKG_VERSION}.tar.xz"
