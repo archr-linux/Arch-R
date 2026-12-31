@@ -2,8 +2,8 @@
 # Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
 
 PKG_NAME="archr-launcher"
-PKG_VERSION="0775ebaa5e75e229711e9dbcb744554c6c0c2284"
-PKG_SHA256="03883c9d8d830069fd2b7a722c48ff696349053ef30850dbc61f283b6d7f506f"
+PKG_VERSION="3de2a34d7eb873bae511843911098891be53cc20"
+PKG_SHA256="fbbc5c2934e089643a74f07f66285d29c45829c47be44c377ffac2d50d542b8e"
 PKG_ARCH="aarch64"
 # Bundled fonts retain their separate OFL licenses.
 PKG_LICENSE="GPL-2.0-or-later"
@@ -14,7 +14,8 @@ PKG_DEPENDS_TARGET="toolchain SDL2 SDL2_image SDL2_ttf SDL2_mixer cargo:host rus
 PKG_PACMAN_DEPENDS="archr-gamma"
 PKG_LONGDESC="ArchR's game launcher (and its text-only Clássico), their UI session under sway and the volume/brightness OSD"
 # Devices updated with pacman get the launcher in place of the old UI.
-PKG_REPLACES="emulationstation es-theme-art-book-next"
+# The browser panel (archr-panel) does the simple HTTP server's job.
+PKG_REPLACES="emulationstation es-theme-art-book-next simple-http-server"
 PKG_TOOLCHAIN="manual"
 
 # Native scripts/get + scripts/extract support file:// source directories.
@@ -63,7 +64,7 @@ make_target() {
   local mini=
   [ -d "${PKG_BUILD}/crates/archr-mini" ] && mini="--package archr-mini"
   cargo build --locked --release --target "${TARGET_NAME}" \
-    --manifest-path "${PKG_BUILD}/Cargo.toml" --package archr-launcher --package archr-osd ${mini}
+    --manifest-path "${PKG_BUILD}/Cargo.toml" --package archr-launcher --package archr-osd --package archr-panel ${mini}
 }
 
 makeinstall_target() {
@@ -79,6 +80,13 @@ makeinstall_target() {
     install -Dm755 "${PKG_BUILD}/.${TARGET_NAME}/target/${TARGET_NAME}/release/archr-launcher-mini" \
       "${INSTALL}/usr/bin/archr-launcher-mini"
   fi
+  # Settings › Network › Browser panel. daemons/008-simple-http-server
+  # starts it at boot; that name takes the place of the file the replaced
+  # package left, which no package owns.
+  install -Dm755 "${PKG_BUILD}/.${TARGET_NAME}/target/${TARGET_NAME}/release/archr-panel" \
+    "${INSTALL}/usr/bin/archr-panel"
+  install -Dm644 "${PKG_BUILD}/session/archr-panel.service" \
+    "${INSTALL}/usr/lib/systemd/system/archr-panel.service"
   install -Dm755 "${PKG_BUILD}/session/archr-launcher-session" \
     "${INSTALL}/usr/bin/archr-launcher-session"
   install -Dm644 "${PKG_BUILD}/session/archr-launcher-session.service" \

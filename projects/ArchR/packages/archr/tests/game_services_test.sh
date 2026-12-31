@@ -63,6 +63,14 @@ check "resume brings back what stopped" "$(up)" \
   "avahi-daemon.service avahi-daemon.socket bluetooth.service nmbd.service smbd.service sshd.service "
 check "resume leaves no state" "$([ -e "${ARCHR_GAME_SERVICES_STATE}" ] && echo left || echo gone)" gone
 
+# The browser panel stays, and so does the name it answers by.
+reset smbd.service archr-panel.service avahi-daemon.socket avahi-daemon.service
+svc pause
+check "panel on: it and archr.local stay" "$(up)" "archr-panel.service avahi-daemon.service avahi-daemon.socket "
+svc resume
+check "panel on: Samba back" "$(up)" \
+  "archr-panel.service avahi-daemon.service avahi-daemon.socket smbd.service "
+
 # Everything off; a service already down stays down.
 printf 'wifi.enabled=1\ngame.wifi=off\ngame.bluetooth=off\ngame.ssh=off\ngame.sharing=pause\n' >"${CFG}"
 reset smbd.service bluetooth.service sshd.service

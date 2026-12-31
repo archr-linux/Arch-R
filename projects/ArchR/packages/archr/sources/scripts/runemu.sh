@@ -1122,6 +1122,10 @@ bluetooth disable
 # what archr-game-save-exit needs to save it: system, emulator and core.
 mkdir -p "${CURRENT_GAME%/*}" &&
   printf '%s\n%s\n%s\n%s\n%s\n' "${ROMNAME}" "$$" "${PLATFORM}" "${EMULATOR}" "${CORE}" >"${CURRENT_GAME}"
+# How long it is played, for the game's list and the panel's page. It
+# sleeps until this script ends, however it ends.
+command -v archr-panel >/dev/null 2>&1 &&
+  nice -n 10 archr-panel play "$$" >/dev/null 2>&1 &
 # The same on the card, until the game ends: a boot that ends abruptly with
 # it still there was in that game, and the kernel report of the next boot
 # says which (archr-error-report reads and clears it at boot).

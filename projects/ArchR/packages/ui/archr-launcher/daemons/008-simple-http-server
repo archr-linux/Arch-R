@@ -1,4 +1,4 @@
 STATE=$(get_setting simplehttp.enabled)
-SVC="simple-http-server"
+SVC="archr-panel"
 CONF="simplehttp.conf"
-DAEMONS=("simple-http-server")
+DAEMONS=("archr-panel")

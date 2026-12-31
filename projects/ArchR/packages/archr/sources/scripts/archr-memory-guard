@@ -75,6 +75,8 @@ close_game() {
   printf '%s\n' "${GAME}" >"${NOTE}" 2>/dev/null
   for pid in $(scope_procs); do
     { [ "${pid}" = $$ ] || [ "${pid}" = "${RUNEMU}" ]; } && continue
+    # What counts the time played has a line to write yet.
+    [ "$(cat "/proc/${pid}/comm" 2>/dev/null)" = archr-panel ] && continue
     kill -KILL "${pid}" 2>/dev/null
   done
 }
