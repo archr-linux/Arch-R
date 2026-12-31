@@ -4,7 +4,7 @@
 
 PKG_NAME="ppsspp-arch"
 PKG_REPLACES="ppsspp-sa"
-PKG_REV="20"
+PKG_REV="21"
 # Only RK3326 loads the driver cache patch in patches/$DEVICE.
 if [ "$DEVICE" != "RK3326" ]; then
   PKG_REV="17"

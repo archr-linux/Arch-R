@@ -57,7 +57,20 @@ grep -Fxq 'AutoPGO = False' "$sys/ppsspp.ini"
 grep -Fxq 'AutoWarmup = True' "$sys/ppsspp.ini"
 grep -Fxq 'FrameSkip = 0' "$sys/ppsspp.ini"
 grep -Fxq 'SkipBufferEffects = False' "$sys/ppsspp.ini"
+grep -Fxq 'UIScaleFactor = -4' "$sys/ppsspp.ini"
 cp "$tmp/args" "$tmp/default"
+# The menu's scale on a config from before it: PPSSPP's own (-1) or none
+# becomes -4 once; one the player chose stays.
+scale() { sed -n 's/^UIScaleFactor = //p' "$sys/ppsspp.ini"; }
+rm -f "$sys/.archr-ui-scale-v1"
+sed -i 's/^UIScaleFactor = .*/UIScaleFactor = -1/' "$sys/ppsspp.ini"; launch; [[ "$(scale)" = -4 ]]
+sed -i 's/^UIScaleFactor = .*/UIScaleFactor = -1/' "$sys/ppsspp.ini"; launch; [[ "$(scale)" = -1 ]]
+rm -f "$sys/.archr-ui-scale-v1"
+# PPSSPP saves it with a byte order mark.
+sed -i -e '/^UIScaleFactor/d' -e '1s/^/\xef\xbb\xbf/' "$sys/ppsspp.ini"; launch; [[ "$(scale)" = -4 ]]
+rm -f "$sys/.archr-ui-scale-v1"
+sed -i 's/^UIScaleFactor = .*/UIScaleFactor = 2/' "$sys/ppsspp.ini"; launch; [[ "$(scale)" = 2 ]]
+sed -i 's/^UIScaleFactor = .*/UIScaleFactor = -4/' "$sys/ppsspp.ini"
 echo '# user control' >> "$sys/controls.ini"
 echo '# user setting' >> "$sys/ppsspp.ini"
 cp "$sys/ppsspp.ini" "$tmp/saved"

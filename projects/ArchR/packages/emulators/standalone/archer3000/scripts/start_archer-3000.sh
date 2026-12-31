@@ -21,6 +21,16 @@ if [ ! -e "$SYSTEM/.archr-ff-v1" ] &&
   python3 /usr/libexec/archer-3000/migrate-ff.py "$SYSTEM/controls.ini" || echo 'fast-forward migration failed' >&2
 fi
 
+# PPSSPP draws its menus for larger screens: at its own scale (-1) half the
+# text is cut at 640x480. Once, a config still on it gets ours.
+if [ ! -e "$SYSTEM/.archr-ui-scale-v1" ]; then
+  if ! grep -q '^UIScaleFactor =' "$INI"; then
+    sed -i '0,/\[General\]/s//&\nUIScaleFactor = -4/' "$INI"
+  else
+    sed -i 's/^UIScaleFactor = -1\r\{0,1\}$/UIScaleFactor = -4/' "$INI"
+  fi && touch "$SYSTEM/.archr-ui-scale-v1"
+fi
+
 GAME=${1##*/}
 PLATFORM=${2##*/}
 setting() { get_setting "$1" "$PLATFORM" "$GAME"; }

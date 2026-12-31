@@ -67,6 +67,18 @@ if [ -f "${INI}" ] && [ ! -e "${DEFAULTS_MARK}" ]; then
   ini_back SkipGPUReadbackMode 0 1
   touch "${DEFAULTS_MARK}"
 fi
+# PPSSPP draws its menus for larger screens: at its own scale (-1) half the
+# text is cut at 640x480. Once, on the RK3326, a config still on it gets ours.
+SCALE_MARK="${CONF_DIR}/.ui-scale-20261231"
+if [ -f "${INI}" ] && [ ! -e "${SCALE_MARK}" ] &&
+   grep -q '^UIScaleFactor = -4' "${SOURCE_DIR}/${PPSSPP_INI}"; then
+  if grep -q '^UIScaleFactor =' "${INI}"; then
+    ini_back UIScaleFactor -4 -1
+  else
+    sed -i '0,/\[General\]/s//&\nUIScaleFactor = -4/' "${INI}"
+  fi
+  touch "${SCALE_MARK}"
+fi
 ASKIP=$(get_setting auto_frame_skip "${PLATFORM}" "${GAME}")
 FSKIP=$(get_setting frame_skip "${PLATFORM}" "${GAME}")
 FSKIP_USER=${FSKIP}

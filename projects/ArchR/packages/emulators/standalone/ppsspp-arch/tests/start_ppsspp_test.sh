@@ -63,6 +63,14 @@ expect "auto frame skip" "True" "$(key AutoFrameSkip "${INI}")"
 expect "frame skip cap" "2" "$(key FrameSkip "${INI}")"
 expect "vsync as shipped" "True" "$(key VerticalSync "${INI}")"
 expect "no old vsync key" "" "$(key VSyncInterval "${INI}")"
+expect "new install: menu scale" "-4" "$(key UIScaleFactor "${INI}")"
+rm -f "${TMP}/conf/.ui-scale-20261231"; ini UIScaleFactor -1; run
+expect "old menu scale" "-4" "$(key UIScaleFactor "${INI}")"
+rm -f "${TMP}/conf/.ui-scale-20261231"; sed -i '/^UIScaleFactor/d' "${INI}"; run
+expect "no menu scale yet" "-4" "$(key UIScaleFactor "${INI}")"
+rm -f "${TMP}/conf/.ui-scale-20261231"; ini UIScaleFactor 2; run
+expect "the player's menu scale" "2" "$(key UIScaleFactor "${INI}")"
+ini UIScaleFactor -4
 expect "new install: high quality depth" "True" "$(key HighQualityDepth "${INI}")"
 expect "new install: backoff cache" "False" "$(key TextureBackoffCache "${INI}")"
 

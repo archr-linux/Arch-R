@@ -2,24 +2,30 @@
 # SPDX-License-Identifier: GPL-2.0
 # Copyright (C) 2024-present ArchR (https://github.com/archr-linux/Arch-R)
 
+#model_profile CFG MODEL SHIPPED: this model's profile, once, over the config
+#as shipped. A copy on every boot undid what the player saved in the
+#emulator (#137); a config already in use stays.
+model_profile() {
+  [ -f "${1}.${2}" ] || return 0
+  if [ ! -f "${1}" ] || cmp -s "${1}" "${3}"; then
+    cp -f "${1}.${2}" "${1}" || return 0
+  fi
+  rm -f "${1}.${2}"
+}
+
 #Set mupen64-plus-sa config for OGA
 if [ ! -d "/storage/.config/mupen64plus" ]; then
   mkdir -p "/storage/.config/mupen64plus/"
   cp -r /usr/local/share/mupen64plus/mupen64plus.cfg* /storage/.config/mupen64plus/
 fi
-if [ -f "/storage/.config/mupen64plus/mupen64plus.cfg.s1_f2" ]; then
-  rm /storage/.config/mupen64plus/mupen64plus.cfg
-  cp /storage/.config/mupen64plus/mupen64plus.cfg.s1_f2 /storage/.config/mupen64plus/mupen64plus.cfg
-fi
+model_profile /storage/.config/mupen64plus/mupen64plus.cfg s1_f2 /usr/local/share/mupen64plus/mupen64plus.cfg
 
 #Set drastic-sa config for OGA
 if [ ! -d "/storage/.config/drastic" ]; then
   mkdir -p "/storage/.config/drastic"
   cp -r "/usr/config/drastic" "/storage/.config/"
 fi
-if [ -f "/storage/.config/drastic/config/drastic.cfg.s1_f2" ]; then
-  cp /storage/.config/drastic/config/drastic.cfg.s1_f2 /storage/.config/drastic/config/drastic.cfg
-fi
+model_profile /storage/.config/drastic/config/drastic.cfg s1_f2 /usr/config/drastic/config/drastic.cfg
 
 #Set ppsspp config for OGA
 if [ ! -d "/storage/.config/ppsspp" ]; then
