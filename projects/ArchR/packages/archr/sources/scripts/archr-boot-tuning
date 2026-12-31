@@ -577,9 +577,12 @@ def ladder_brief(st, settings):
                 elapsed += int(time.time()) - json.load(f).get("at", int(time.time()))
         except (OSError, ValueError, AttributeError):
             pass
+        before = uniform(st, trial.get("prev") or {})
         trial = {"offset": mv(trial.get("offset", 0)),
                  "boots": max(0, TRIAL_BOOTS - trial.get("boots", 0)),
-                 "min": max(0, (TRIAL_SECONDS - elapsed) // 60)}
+                 "min": max(0, (TRIAL_SECONDS - elapsed) // 60),
+                 # What a hang goes back to; None: steps moved one by one.
+                 "prev": mv(before) if before is not None else None}
     test = test_state()
     if test:
         test = {k: (mv(v) if k == "offset" else v) for k, v in test.items()

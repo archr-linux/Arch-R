@@ -215,6 +215,13 @@ enter() {
   export PATH=/.archr/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
   export LD_LIBRARY_PATH=/.archr/gl
   export ARCHR_COMPAT=debian
+  # The runtime has Debian's libpipewire without its configuration or its
+  # modules: OpenAL and SDL could not make a context. Arch R's, by path.
+  if [ ! -e "${m}/usr/share/pipewire/client.conf" ] && [ -e /usr/share/pipewire/client.conf ]; then
+    export PIPEWIRE_CONFIG_DIR=/.host/usr/share/pipewire
+    [ -d "${m}/usr/lib/aarch64-linux-gnu/pipewire-0.3" ] ||
+      export PIPEWIRE_MODULE_DIR=/.host/usr/lib/pipewire-0.3
+  fi
   [ -n "${COMPAT_EGL_VENDOR}" ] && export __EGL_VENDOR_LIBRARY_FILENAMES=${COMPAT_EGL_VENDOR}
   [ -n "${COMPAT_GBM}" ] && export GBM_BACKENDS_PATH=${COMPAT_GBM}
   [ -n "${COMPAT_DRI}" ] && export LIBGL_DRIVERS_PATH=${COMPAT_DRI}
@@ -238,7 +245,9 @@ host_tools() {
   mkdir -p "${d}/bin" "${d}/shims"
   for t in gptokeyb systemctl; do
     [ -x "/usr/bin/${t}" ] || continue
-    printf '#!/bin/sh\nexec /.host%s --library-path /.host/usr/lib /.host/usr/bin/%s "$@"\n' \
+    # systemctl's own library is in /usr/lib/systemd (its RUNPATH, which
+    # leads into the runtime here).
+    printf '#!/bin/sh\nexec /.host%s --library-path /.host/usr/lib:/.host/usr/lib/systemd /.host/usr/bin/%s "$@"\n' \
       "${HOST_LD}" "${t}" >"${d}/bin/${t}"
   done
   if [ -f /usr/lib/archr/port-shims/systemctl ]; then
