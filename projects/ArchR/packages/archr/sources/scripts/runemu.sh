@@ -821,11 +821,27 @@ function port_own_logs() {
         find "$1" -maxdepth 2 -type f \( -name '*.log' -o -name 'log.txt' -o -name '*log*.txt' \) \
                 -newermt "@$(($(date +%s) - ${2:-0} - 5))" 2>/dev/null | head -n 3
 }
-function port_compat_learn() {
-        local script=$1 offset=$2 seconds=${3:-0} base=${1##*/} name dir log
+# PORT_32BIT, PortMaster's word for an armhf port (archr-compat-debian reads
+# it the same way): Debian has no armhf library to add to Arch R's lib32.
+function port_32bit() {
+        grep -qE '^([^#]*[;[:space:]])?PORT_32BIT=["'\'']?[Yy]' "$1" 2>/dev/null
+}
+function port_compat_learn() { # SCRIPT OFFSET SECONDS EXIT
+        local script=$1 offset=$2 seconds=${3:-0} rc=${4:-0} base=${1##*/} name dir log
         [ -f "${COMPAT_SHARE}/manifest" ] || return 0
         case "$(get_setting compat ports "${base}")" in debian | on | 1 | native | off | 0) return 0 ;; esac
-        tail -c +$((offset + 1)) "${OUTPUT_LOG}" 2>/dev/null | grep -qE "${COMPAT_SIGNS}" || return 0
+        port_32bit "${script}" && return 0
+        tail -c +$((offset + 1)) "${OUTPUT_LOG}" 2>/dev/null | grep -qE "${COMPAT_SIGNS}" || {
+                # A port sent to Debian by a mark that fails there at once,
+                # and not for a library: Arch R gets the next run. Without
+                # this the mark stayed and the port never opened again.
+                if [ "${PORT_COMPAT}" = 1 ] && [ "${rc}" != 0 ] && [ "${seconds}" -lt 30 ] &&
+                   [ -e "${COMPAT_STATE}/wanted/${base}" ]; then
+                        rm -f "${COMPAT_STATE}/wanted/${base}"
+                        log $0 "${base} failed in compatibility mode (exit ${rc}, ${seconds} s): Arch R again from the next run"
+                fi
+                return 0
+        }
         dir=$(port_dir "${script}")
         tail -c +$((offset + 1)) "${OUTPUT_LOG}" 2>/dev/null | grep -qE "${COMPAT_OFFLINE}" && {
                 log $0 "${base} found no internet for its libraries: compatibility mode left as it was"
@@ -1618,7 +1634,7 @@ fi
 
 if [ "${PLATFORM}" = "ports" ]; then
   comm -13 <(printf '%s\n' "${PORT_BINDS_BEFORE}") <(port_binds) | port_unbind
-  port_compat_learn "${ROMNAME}" "${RUN_OFFSET}" "$((SECONDS - RUN_START))"
+  port_compat_learn "${ROMNAME}" "${RUN_OFFSET}" "$((SECONDS - RUN_START))" "${ret_error}"
 fi
 
 ### A failed run is reported, unless reports are off. Its own unit: this

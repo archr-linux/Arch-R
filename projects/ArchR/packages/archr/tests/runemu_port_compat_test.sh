@@ -120,6 +120,57 @@ check "would-use: and is dropped" "$(ls "${ARCHR_COMPAT_STATE}/no")" ""
 : >"${ARCHR_COMPAT_STATE}/no/Apt.sh"
 check "would-use: a mark newer than the image is" "$(would Apt.sh)" no
 rm -rf "${ARCHR_COMPAT_STATE:?}/no" "${ARCHR_COMPAT_STATE}/rt.squashfs"
+# The runtime is arm64: a 32-bit port (PORT_32BIT, PortMaster's word for it)
+# gains nothing in there, whatever mark an earlier run left.
+printf '#!/bin/bash\nNXV7_PORT=x; PORT_32BIT="Y"\nsudo apt-get install -y libfoo\n' >"${WU}/Arm32.sh"
+printf '#!/bin/bash\n# PORT_32BIT="Y"\nPORT_32BIT="N"\nsudo apt-get install -y libfoo\n' >"${WU}/Arm64.sh"
+mkdir -p "${ARCHR_COMPAT_STATE}/wanted"
+: >"${ARCHR_COMPAT_STATE}/wanted/Arm32.sh"
+check "would-use: a 32-bit port never, not even marked" "$(would Arm32.sh)" no
+check "would-use: PORT_32BIT=N or in a comment is not one" "$(would Arm64.sh)" yes
+echo 'port:Arm32.sh=debian' >"${COMPAT_TEST_SETTINGS}"
+check "would-use: system.cfg debian still forces it" "$(would Arm32.sh)" yes
+: >"${COMPAT_TEST_SETTINGS}"
+rm -rf "${ARCHR_COMPAT_STATE:?}/wanted"
+
+# The Vulkan driver of Arch R, for the runtime's loader: 64- and 32-bit,
+# never one masked with /dev/null, by their path under /.host.
+eval "$(sed -n '/^host_vulkan() {/,/^}/p; /^host_arm32() {/,/^}/p' "${TOOL}")"
+VK="${TMP}/vulkan"
+mkdir -p "${VK}/icd.d" "${VK}/implicit_layer.d"
+printf '{"ICD": {"library_path" : "/usr/lib/mali/libMaliVulkan.so.1", "library_arch" : "64"}}\n' >"${VK}/icd.d/mali.json"
+printf '{"ICD": {"library_path": "/usr/lib32/mali/libMaliVulkan.so.1", "library_arch": "32"}}\n' >"${VK}/icd.d/mali_32.json"
+ln -s /dev/null "${VK}/icd.d/panfrost_icd.json"
+printf '{"layer": {"library_path": "/usr/lib/libVkLayer_window_system_integration.so"}}\n' >"${VK}/implicit_layer.d/VkLayer_window_system_integration.json"
+printf '{"layer": {"library_path": "/usr/lib/libVkLayer_window_system_integration.so", "library_arch": "32"}}\n' >"${VK}/implicit_layer.d/VkLayer_window_system_integration_32.json"
+printf '{"layer": {"library_path": "/usr/lib/libMangoHud.so"}}\n' >"${VK}/implicit_layer.d/MangoHud.aarch64.json"
+host_vulkan "${TMP}/vkout" "${VK}"
+check "vulkan: the driver in use and its Wayland layer, nothing else" \
+  "$(cd "${TMP}/vkout" 2>/dev/null && find . -type f | LC_ALL=C sort | tr '\n' ' ')" \
+  "./icd.d/mali.json ./icd.d/mali_32.json ./implicit_layer.d/VkLayer_window_system_integration.json ./implicit_layer.d/VkLayer_window_system_integration_32.json "
+check "vulkan: the driver by its path in the runtime" \
+  "$(grep -o '"/[^"]*"' "${TMP}/vkout/icd.d/mali.json" 2>/dev/null)" '"/.host/usr/lib/mali/libMaliVulkan.so.1"'
+check "vulkan: the layer too" \
+  "$(grep -o '"/[^"]*"' "${TMP}/vkout/implicit_layer.d/VkLayer_window_system_integration.json" 2>/dev/null)" \
+  '"/.host/usr/lib/libVkLayer_window_system_integration.so"'
+host_vulkan "${TMP}/vknone" "${TMP}/missing"
+check "vulkan: no driver, no folder to mount" "$([ -e "${TMP}/vknone" ] && echo made || echo none)" none
+check "vulkan: the 32-bit driver too" \
+  "$(grep -o '"/[^"]*"' "${TMP}/vkout/icd.d/mali_32.json" 2>/dev/null)" '"/.host/usr/lib32/mali/libMaliVulkan.so.1"'
+
+# 32-bit programs in the runtime: Arch R's armhf loader and libraries.
+RT="${TMP}/rt" L32="${TMP}/lib32"
+mkdir -p "${RT}/usr/lib" "${RT}/etc"
+host_arm32 "${RT}" "${L32}"
+check "arm32: no lib32, nothing made" "$(find "${RT}" -type l -o -type f)" ""
+mkdir -p "${L32}"
+: >"${L32}/ld-linux-armhf.so.3"
+host_arm32 "${RT}" "${L32}"
+check "arm32: the armhf loader" "$(readlink "${RT}/usr/lib/ld-linux-armhf.so.3")" /.host/usr/lib32/ld-linux-armhf.so.3
+check "arm32: the folder Arch R's library cache names" "$(readlink "${RT}/usr/lib32")" /.host/usr/lib32
+check "arm32: the multiarch folder" "$(readlink "${RT}/usr/lib/arm-linux-gnueabihf")" /.host/usr/lib32
+host_arm32 "${RT}" "${L32}"
+check "arm32: a second run changes nothing" "$(find "${RT}" -type l | wc -l)" 3
 echo 'port:Halo.sh=native' >"${COMPAT_TEST_SETTINGS}"
 check "would-use: system.cfg native wins over the list" "$(would Halo.sh)" no
 echo 'port:Plain.sh=debian' >"${COMPAT_TEST_SETTINGS}"
@@ -135,7 +186,7 @@ eval "$(sed -n '/^function port_dir() {/,/^}/p; /^function port_title() {/,/^}/p
   /^function prep_run() {/,/^}/p; /^function prep_end() {/,/^}/p;
   /^function port_compat_wanted() {/,/^}/p; /^function port_compat_toast() {/,/^}/p;
   /^function port_compat_ready() {/,/^}/p; /^function port_compat_learn() {/,/^}/p;
-  /^COMPAT_SIGNS=/p; /^COMPAT_OFFLINE+\{0,1\}=/p; /^function port_own_logs() {/,/^}/p' "${RUNEMU}")"
+  /^function port_32bit() {/,/^}/p; /^COMPAT_SIGNS=/p; /^COMPAT_OFFLINE+\{0,1\}=/p; /^function port_own_logs() {/,/^}/p' "${RUNEMU}")"
 log() { :; }
 declare -A SETTINGS=()
 get_setting() {
@@ -212,6 +263,31 @@ port_compat_learn "${PORTS}/Apt.sh" "${offset}"
 check "learn: an explicit setting is left alone" "$(ls "${COMPAT_STATE}/wanted")" ""
 SETTINGS=()
 toast >/dev/null
+
+# A learned mark that does not help: the port fails in there at once without
+# naming a library (Demon's Souls, exit 84). Back to Arch R, and free to ask
+# for Debian again; a long run or the exit shortcut (0) leaves the mark.
+printf 'nxv7: game directory missing\n' >"${OUTPUT_LOG}"
+PORT_COMPAT=1
+mkdir -p "${COMPAT_STATE}/wanted"
+for run in "84 8 " "84 600 Mark.sh" "0 8 Mark.sh"; do
+  read -r rc secs left <<<"${run}"
+  : >"${COMPAT_STATE}/wanted/Mark.sh"
+  port_compat_learn "${PORTS}/Mark.sh" 0 "${secs}" "${rc}"
+  check "learn: exit ${rc} after ${secs} s in compatibility mode" "$(ls "${COMPAT_STATE}/wanted")" "${left}"
+done
+check "learn: and it is not barred from Debian" "$([ -e "${COMPAT_STATE}/no/Mark.sh" ] && echo barred || echo free)" free
+rm -f "${COMPAT_STATE}/wanted/Mark.sh"
+# A 32-bit port is never sent to the runtime by itself.
+PORT_COMPAT=0
+printf '#!/bin/bash\nPORT_32BIT="Y"\n./game\n' >"${PORTS}/Arm32.sh"
+printf './game: error while loading shared libraries: libfoo.so.1\n' >"${OUTPUT_LOG}"
+port_compat_learn "${PORTS}/Arm32.sh" 0 3 127
+check "learn: a 32-bit port is not marked" "$(ls "${COMPAT_STATE}/wanted")" ""
+check "learn: nor told about Debian" "$(toast)" ""
+# The offline tests below read exec.log from where this run began.
+printf 'run\n' >"${OUTPUT_LOG}"
+offset=$(stat -c %s "${OUTPUT_LOG}")
 
 # A port that downloads its own libraries on the first run and found no
 # internet: its missing libraries are no reason for Debian (Fallout New
