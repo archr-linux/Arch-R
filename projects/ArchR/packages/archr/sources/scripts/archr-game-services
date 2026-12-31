@@ -2,14 +2,17 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026-present ArchR (https://github.com/archr-linux/Arch-R)
 
-# Settings › System › During a game: what stops while a game runs and comes
+# Settings › Performance › During a game: what stops while a game runs and comes
 # back when it ends. runemu.sh calls "pause" before the game and "resume"
 # after it; the launcher session calls "resume" again when the game's scope
 # ends, for a runemu that was killed. Both are safe to repeat.
 #
 #   game.wifi       keep | off     the radio, only if Wi-Fi is on
 #   game.bluetooth  keep | off     a Bluetooth pad stops answering
-#   game.sharing    pause | keep   Samba, the web file server, the discovery
+#   game.sharing    pause | keep   Samba, and the discovery unless the
+#                                  browser panel is on: it stays, holds
+#                                  its transfers by itself, and
+#                                  archr.local has to go on answering
 #   game.ssh        keep | off     open sessions stay; new ones wait
 #
 # "pause" writes what it stopped to STATE; "resume" starts exactly that,
@@ -25,7 +28,8 @@ WIFICTL=${ARCHR_WIFICTL:-wifictl}
 RFKILL=${ARCHR_RFKILL:-rfkill}
 
 # The socket first: with it listening, avahi-daemon would start again.
-SHARING_UNITS="smbd.service nmbd.service wsdd2.service avahi-daemon.socket avahi-daemon.service simple-http-server.service"
+SHARING_UNITS="smbd.service nmbd.service wsdd2.service"
+DISCOVERY_UNITS="avahi-daemon.socket avahi-daemon.service"
 
 active() {
   "${SYSTEMCTL}" is-active --quiet "$1"
@@ -39,9 +43,10 @@ wifi_on() {
 pause() {
   # Paused already (two launches, or resume never ran): keep that list.
   [ -e "${STATE}" ] && return 0
-  local units=() unit
+  local units=() unit sharing="${SHARING_UNITS}"
   if [ "$(get_setting game.sharing)" != keep ]; then
-    for unit in ${SHARING_UNITS}; do
+    active archr-panel.service || sharing="${sharing} ${DISCOVERY_UNITS}"
+    for unit in ${sharing}; do
       active "${unit}" && units+=("${unit}")
     done
   fi

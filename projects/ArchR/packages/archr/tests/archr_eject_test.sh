@@ -127,7 +127,7 @@ proc 4000020 4000001 smbd "${USB}/fotos"
 run eject "${USB}"
 check "Samba folder open: share" '[ ${RC} = 1 ] && [ "${OUT}" = share ]'
 setup
-proc 4000021 4000001 simple-http-ser / "${USB}/a.zip"
+proc 4000021 4000001 archr-panel / "${USB}/a.zip"
 run eject "${USB}"
 check "web share: share" '[ ${RC} = 1 ] && [ "${OUT}" = share ]'
 

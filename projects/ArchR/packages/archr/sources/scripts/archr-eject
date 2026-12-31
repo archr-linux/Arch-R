@@ -138,8 +138,7 @@ kind() {
     comm=$(cat "${PROC}/${pid}/comm" 2>/dev/null)
     case ${comm} in
       archr-player*) echo player; return ;;
-      # comm holds at most 15 characters: simple-http-server is cut.
-      smbd* | simple-http-ser* | sftp-server | vsftpd | umtprd) echo share; return ;;
+      smbd* | archr-panel | sftp-server | vsftpd | umtprd) echo share; return ;;
       retroarch* | runemu.sh) echo game; return ;;
     esac
     if tr '\0' ' ' <"${PROC}/${pid}/cmdline" 2>/dev/null | grep -q runemu; then

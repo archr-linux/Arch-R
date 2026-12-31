@@ -5,8 +5,8 @@ PKG_NAME="arch-player"
 PKG_REPLACES="gmu"
 # Built from the archr-launcher repository (crates archr-player,
 # archr-playerd, archr-player-proto); same revision pin as the launcher.
-PKG_VERSION="0775ebaa5e75e229711e9dbcb744554c6c0c2284"
-PKG_SHA256="03883c9d8d830069fd2b7a722c48ff696349053ef30850dbc61f283b6d7f506f"
+PKG_VERSION="3de2a34d7eb873bae511843911098891be53cc20"
+PKG_SHA256="fbbc5c2934e089643a74f07f66285d29c45829c47be44c377ffac2d50d542b8e"
 PKG_ARCH="aarch64"
 # A recreation in Rust of KPlayer (kaiaum01, GPL-2.0); credit in
 # /usr/share/licenses/arch-player/CREDITS. Bundled fonts keep their OFL.

@@ -435,7 +435,7 @@ is_save() {
 
 # Services through which other machines write to /storage stop while a
 # restore runs, and start again when it ends.
-SERVICES=(smbd nmbd simple-http-server syncthing)
+SERVICES=(smbd nmbd archr-panel syncthing)
 PAUSED=()
 pause_services() {
     local service
