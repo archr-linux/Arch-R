@@ -3,18 +3,19 @@
 
 PKG_NAME="portmaster"
 PKG_VERSION="2026.11.17-0700"
-PKG_REV="29"
+PKG_REV="30"
 PKG_ARCH="arm aarch64"
 PKG_LICENSE="MIT"
 PKG_SITE="https://github.com/PortsMaster/PortMaster-GUI"
 PKG_URL="https://github.com/PortsMaster/PortMaster-GUI/releases/download/${PKG_VERSION}/PortMaster.zip"
-PKG_DEPENDS_TARGET="toolchain archr-hotkey gamecontrollerdb oga_controls control-gen xmlstarlet list-guid gst-plugins-base Python3 xz portmaster-compat-libs openssl11 SDL3 lib32-openssl11 lib32-libzip physfs tinyxml2-so10 libfmt-so10 compat-libisl22 compat-libmpfr6 compat-libmpc3 libsamplerate"
+PKG_DEPENDS_TARGET="toolchain archr-hotkey gamecontrollerdb oga_controls control-gen xmlstarlet list-guid gst-plugins-base Python3 xz portmaster-compat-libs openssl11 SDL3 lib32-openssl11 lib32-libzip physfs tinyxml2-so10 libfmt-so10 compat-libisl22 compat-libmpfr6 compat-libmpc3 libsamplerate archr-debian-libs"
 PKG_LONGDESC="Portmaster - a simple tool that allows you to download various game ports"
 PKG_TOOLCHAIN="manual"
 # Consoles updated with pacman get libssl 1.1 (64 and 32-bit), SDL3 and the
 # libsndio/libbsd/libmd that ports built on Debian link too, and
-# libsamplerate.so.0 (PS2Recomp, 2026-12-30).
-PKG_PACMAN_DEPENDS="openssl11 SDL3 lib32-openssl11 lib32-libzip physfs tinyxml2-so10 libfmt-so10 compat-sndio compat-libbsd compat-libmd compat-libisl22 compat-libmpfr6 compat-libmpc3 libsamplerate"
+# libsamplerate.so.0 (PS2Recomp, 2026-12-30), and every library a Debian 13
+# handheld system has (archr-debian-libs).
+PKG_PACMAN_DEPENDS="openssl11 SDL3 lib32-openssl11 lib32-libzip physfs tinyxml2-so10 libfmt-so10 compat-sndio compat-libbsd compat-libmd compat-libisl22 compat-libmpfr6 compat-libmpc3 libsamplerate archr-debian-libs"
 
 COMPAT_URL="https://github.com/archr-linux/packages/raw/main/compat.zip"
 
