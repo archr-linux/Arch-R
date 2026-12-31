@@ -26,21 +26,26 @@ case "${DEVICE}" in
     DRIVER_VERSION="g13p0"
   ;;
   RK3326|RK3562)
-    # Mali-G31 (RK3326) and G52 (RK3562) on libmali-next (JeffyCN mirrors):
-    # g29p1 user blob, the hook
-    # made for it (EGL display fallback for every platform) and the
-    # libMaliVulkan wrapper, with our vulkan-wsi-layer for Wayland. Pairs
-    # with the r54p3 Bifrost kernel driver (mali-bifrost). The 32-bit build
-    # is the same blob, which lib32 bundles: GLES and Vulkan for armhf.
-    LIBMALI_NEXT="yes"
-    DRIVER_VERSION="g29p1"
-    PKG_SITE="https://github.com/JeffyCN/mirrors"
-    PKG_VERSION="bf621d15f009509557d6b28f81427651695cac20"
-    PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.zip"
-    PKG_DEPENDS_TARGET+=" vulkan-wsi-layer Python3:host"
     if [ "${ARCH}" = "aarch64" ]; then
+      # Mali-G31 (RK3326) and G52 (RK3562) on libmali-next (JeffyCN mirrors): g29p1 user blob, the
+      # hook made for it (EGL display fallback for every platform) and the
+      # libMaliVulkan wrapper, with our vulkan-wsi-layer for Wayland. Pairs
+      # with the r54p3 Bifrost kernel driver (mali-bifrost), which still
+      # serves the 32-bit g24p0 below.
+      LIBMALI_NEXT="yes"
+      DRIVER_VERSION="g29p1"
+      PKG_SITE="https://github.com/JeffyCN/mirrors"
+      PKG_VERSION="bf621d15f009509557d6b28f81427651695cac20"
+      PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.zip"
+      PKG_DEPENDS_TARGET+=" vulkan-wsi-layer Python3:host"
       # The Vulkan driver is no use without the layer: pull it on update.
       PKG_PACMAN_DEPENDS="vulkan-wsi-layer"
+    else
+      # 32-bit GLES stays on g24p0 (lib32 bundles it): measured on the RG43V
+      # PRO, the 32-bit g29p1 fills faster (1.3 against 1.8 ms) but takes
+      # 17% longer with many draws (7.1 against 6.05 ms for 800) and 10% to
+      # compile. Its Vulkan comes with the 64-bit package, see below.
+      DRIVER_VERSION="g24p0"
     fi
   ;;
   *) # RK3566
@@ -90,15 +95,6 @@ unpack() {
 }
 
 pre_configure_target() {
-  if [ "${LIBMALI_NEXT}" = "yes" ] && [ "${ARCH}" = "arm" ]; then
-    # The mirror's patchelf left the 32-bit blob's build-id note pointer
-    # (PT_NOTE and a GOT slot) on the program headers; the driver hashes
-    # ~40 MB from there and crashes in vkCreateInstance and the GLSL linker.
-    # The 64-bit blob has the same layout, but its stray bytes form a
-    # 6-byte note, so it works and stays as it is.
-    ${TOOLCHAIN}/bin/python3 "${PKG_DIR}/scripts/fix-note-phdr.py" \
-      "${PKG_BUILD}"/lib/arm-linux-gnueabihf/libmali-${MALI_FAMILY}-${DRIVER_VERSION}.so
-  fi
   if [ "${LIBMALI_NEXT}" = "yes" ]; then
     # meson links the wrappers with the hook and the hook with libmali, but
     # the toolchain's --as-needed drops both (they are reached by dlsym);
@@ -129,15 +125,29 @@ post_makeinstall_target() {
   if [ "${LIBMALI_NEXT}" = "yes" ]; then
     # Our vulkan-wsi-layer package (patched for sway) replaces the prebuilt
     # one libmali-next ships, which lacks opaque composite alpha.
-    # (/usr/lib32 on the arm pass).
-    rm -f "${INSTALL}"/usr/lib*/libVkLayer_window_system_integration.so
+    rm -f "${INSTALL}"/usr/lib/libVkLayer_window_system_integration.so
     rm -rf "${INSTALL}"/usr/share/vulkan/implicit_layer.d
     # libMaliVulkan.so.1 lives in /usr/lib/mali, out of the loader's path.
-    # Marked 64 so the 32-bit loader skips it for lib32's mali_32.json.
+    # Marked 64 so the 32-bit loader takes the _32 copy.
     if [ -f "${INSTALL}"/usr/share/vulkan/icd.d/mali.json ]; then
       sed -i 's#"library_path" *: *"libMaliVulkan.so.1"#"library_path" : "/usr/lib/mali/libMaliVulkan.so.1", "library_arch" : "64"#;
               s#"file_format_version" *: *"1.0.0"#"file_format_version" : "1.0.1"#' \
         "${INSTALL}"/usr/share/vulkan/icd.d/mali.json
+      if [ "${DEVICE}" = "RK3562" ]; then
+        # Vulkan for 32-bit programs (lib32's g24p0 has none): the 32-bit
+        # g29p1 whole, under the name and manifest the RK3326 has them, so a
+        # port that opens either finds it. Nothing else loads this file.
+        # The mirror's patchelf left its build-id note pointer on the
+        # program headers, and the driver crashes in vkCreateInstance.
+        mkdir -p "${INSTALL}"/usr/lib32/mali
+        cp "${PKG_BUILD}"/lib/arm-linux-gnueabihf/libmali-${MALI_FAMILY}-${DRIVER_VERSION}.so \
+          "${INSTALL}"/usr/lib32/mali/libMaliVulkan.so.1
+        chmod 755 "${INSTALL}"/usr/lib32/mali/libMaliVulkan.so.1
+        ${TOOLCHAIN}/bin/python3 "${PKG_DIR}/scripts/fix-note-phdr.py" "${INSTALL}"/usr/lib32/mali/libMaliVulkan.so.1
+        ln -sf libMaliVulkan.so.1 "${INSTALL}"/usr/lib32/mali/libMaliVulkan.so
+        sed 's#/usr/lib/mali/#/usr/lib32/mali/#; s#"library_arch" : "64"#"library_arch" : "32"#' \
+          "${INSTALL}"/usr/share/vulkan/icd.d/mali.json > "${INSTALL}"/usr/share/vulkan/icd.d/mali_32.json
+      fi
     fi
   fi
   # S922X - mali vulkan libs need moving
