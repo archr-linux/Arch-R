@@ -107,7 +107,7 @@ expect "the CPU limits back" "ondemand 600000 1416000" "$(for f in scaling_gover
 expect "-62.5 is next" "-62.5" "$(run brief | field next)"
 run test cpu -62500 >/dev/null
 expect "a pass at -62.5 saves -50, in trial" "-50" "$(run brief | field offset)"
-expect "the trial" '{"offset":-50,"boots":5,"min":180}' "$(run brief | field trial)"
+expect "the trial" '{"offset":-50,"boots":5,"min":180,"prev":0}' "$(run brief | field trial)"
 expect "the CPU is busy for the RAM" "1" "$([ -e "${RS}/trial" ] && echo 1)"
 expect "no test during a trial" "trial" "$(run test cpu -75000 | field error)"
 expect "nothing deeper during a trial" "trial" "$(run offset cpu -62500 | field error)"
