@@ -1,0 +1,15 @@
+--- a/elf/dl-load.c	2026-12-31 04:28:07.944968881 -0300
++++ b/elf/dl-load.c	2026-12-31 04:28:07.960050350 -0300
+@@ -1318,8 +1318,10 @@
+       /* The stack is presently not executable, but this module
+ 	 requires that it be executable.  Only tries to change the
+ 	 stack protection during process startup.  */
+-      if ((mode & __RTLD_DLOPEN) == 0
+-	  && TUNABLE_GET (glibc, rtld, execstack, int32_t, NULL) == 1)
++      /* ArchR: as glibc 2.40 did, dlopen may still make the stack
++	 executable (libretro cores and ports built with an executable
++	 stack, such as pcsx_rearmed32); glibc.rtld.execstack=0 refuses.  */
++      if (TUNABLE_GET (glibc, rtld, execstack, int32_t, NULL) == 1)
+ 	errval = _dl_make_stack_executable (stack_endp);
+       else
+ 	errval = EINVAL;
