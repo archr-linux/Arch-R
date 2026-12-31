@@ -1,0 +1,15 @@
+# With Debian 13's libraries and glibc 2.41 on the system, a port the
+# compatibility mode had taken (a missing library or GLIBC_2.41 in its run)
+# tries Arch R again: its mark moves aside, and runemu.sh marks it anew if
+# it still needs Debian (apt/dpkg, dArkOS paths).
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = archr-debian-libs
+Target = glibc
+
+[Action]
+Description = Ports try native again with the new libraries...
+When = PostTransaction
+Exec = /usr/bin/archr-compat-native

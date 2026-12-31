@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Moves the compatibility mode's learned marks aside (wanted -> wanted.native/),
+# once per library set: runemu.sh puts a mark back if a port still needs Debian.
+S=/storage/.cache/compat-debian
+stamp="${S}/.native-$(cat /usr/share/doc/archr-debian-libs/VERSION 2>/dev/null)-$(ldd --version 2>/dev/null | sed -n '1s/.* //p')"
+[ -d "${S}/wanted" ] || exit 0
+[ -e "${stamp}" ] && exit 0
+n=0
+mkdir -p "${S}/wanted.native"
+for f in "${S}"/wanted/*; do
+  [ -e "${f}" ] || continue
+  mv -f "${f}" "${S}/wanted.native/" && n=$((n + 1))
+done
+: >"${stamp}"
+[ "${n}" -gt 0 ] && echo "archr-compat-native: ${n} port(s) try Arch R again"
+exit 0

@@ -3,7 +3,7 @@
 
 PKG_NAME="archr-debian-libs"
 PKG_VERSION="13.8"
-PKG_REV="1"
+PKG_REV="2"
 PKG_ARCH="aarch64"
 PKG_LICENSE="various (see /usr/share/doc/archr-debian-libs)"
 PKG_SITE="https://www.debian.org/"
@@ -28,6 +28,11 @@ makeinstall_target() {
     fi
   done
   python3 "${PKG_DIR}/scripts/stage.py" "${PKG_DIR}/debs.list" "${cache}" "${INSTALL}"
+
+  echo "${PKG_VERSION}-${PKG_REV}" > ${INSTALL}/usr/share/doc/${PKG_NAME}/VERSION
+  mkdir -p ${INSTALL}/etc/pacman.d/hooks ${INSTALL}/usr/bin
+  cp ${PKG_DIR}/hooks/*.hook ${INSTALL}/etc/pacman.d/hooks/
+  cp ${PKG_DIR}/scripts/archr-compat-native ${INSTALL}/usr/bin/
 
   mkdir -p ${INSTALL}/etc/ld.so.conf.d
   printf '/usr/lib\n/usr/lib32\n/usr/lib/debian\n/usr/lib32/debian\n' \
