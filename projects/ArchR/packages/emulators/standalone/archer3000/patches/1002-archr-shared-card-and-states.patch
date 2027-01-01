@@ -1,0 +1,136 @@
+ArcherOS: share the card and the states with stock PPSSPP
+
+Saves, installed content and states are the player's: Archer-3000 reads and
+writes the ones ppsspp-arch does (roms/psp/PSP, savestates/psp/ppsspp-sa,
+named after the game file). States of the first betas move over.
+
+diff --git a/Core/SaveState.cpp b/Core/SaveState.cpp
+index 2819b33bda..0f2cc2fcee 100644
+--- a/Core/SaveState.cpp
++++ b/Core/SaveState.cpp
+@@ -690,8 +690,26 @@ int g_screenshotFailures;
+ 		return StringFromFormat("%s_%s", discId.c_str(), discVer.c_str());
+ 	}
+ 
++	// ArcherOS names states after the game file, as its stock PPSSPP does.
+ 	std::string GetGamePrefix(const ParamSFOData &paramSFO) {
+-		return GenerateFullDiscId(paramSFO);
++		return PSP_CoreParameter().fileToStart.WithReplacedExtension("").GetFilename();
++	}
++
++	// The first Archer-3000 betas kept states of their own, named by disc ID.
++	// They move to the shared folder when the game opens; a state that is
++	// already there stays and the old one is left where it was.
++	static void AdoptBetaStates(const std::string &prefix) {
++		const Path beta = g_Config.memStickDirectory / "PSP/PPSSPP_STATE";
++		const std::string id = GenerateFullDiscId(g_paramSFO) + "_";
++		std::vector<File::FileInfo> old;
++		if (!File::Exists(beta) || !File::GetFilesInDir(beta, &old, nullptr, 0, id))
++			return;
++		for (const auto &f : old) {
++			const Path dest = GetSysDirectory(DIRECTORY_SAVESTATE) / (prefix + f.name.substr(id.size()));
++			// The two folders can be on different partitions: Move copies then.
++			if (!File::Exists(dest) && !File::Move(f.fullName, dest))
++				WARN_LOG(Log::SaveState, "Could not move the state '%s'", f.name.c_str());
++		}
+ 	}
+ 
+ 	// The prefix is always based on GenerateFullDiscId. So we can find these by scanning, too.
+@@ -911,6 +929,7 @@ int g_screenshotFailures;
+ 
+ 		std::string prefix(gamePrefix);
+ 		prefix += "_";
++		AdoptBetaStates(prefix);
+ 
+ 		if (!File::GetFilesInDir(GetSysDirectory(DIRECTORY_SAVESTATE), &file, nullptr, 0, prefix)) {
+ 			ERROR_LOG(Log::System, "Failed to list savestate directory!");
+diff --git a/Core/System.cpp b/Core/System.cpp
+index 3b1c9eeb10..568e0f7050 100644
+--- a/Core/System.cpp
++++ b/Core/System.cpp
+@@ -364,7 +364,7 @@ static Path GetXMBDiscImageFolder() {
+ 	if (g_CoreParameter.fileToStart.GetFilename() != "vshmain.prx" || g_Config.iXmbDiscImageSource == (int)XmbDiscImageSource::OFF) {
+ 		return Path();
+ 	}
+-	const Path memstickISO = g_Config.memStickDirectory / "ISO";
++	const Path memstickISO = GetSysDirectory(DIRECTORY_MEMSTICK_ROOT) / "ISO";
+ 	const Path folder = g_Config.iXmbDiscImageSource == (int)XmbDiscImageSource::MEMSTICK_ISO ? memstickISO : g_Config.currentDirectory;
+ 	if (folder.empty() || !folder.IsLocalType()) {
+ 		return Path();
+@@ -381,7 +381,8 @@ static void MountFileSystems() {
+ 	FileSystemFlags memstickFlags = FileSystemFlags::SIMULATE_FAT32 | FileSystemFlags::CARD;
+ 
+ 	Path pspDir = GetSysDirectory(DIRECTORY_PSP);
+-	if (pspDir == g_Config.memStickDirectory) {
++	const Path cardRoot = GetSysDirectory(DIRECTORY_MEMSTICK_ROOT);
++	if (pspDir == cardRoot) {
+ 		// Initially tried to do this with dual mounts, but failed due to save state compatibility issues.
+ 		INFO_LOG(Log::sceIo, "Enabling /PSP compatibility mode");
+ 		memstickFlags |= FileSystemFlags::STRIP_PSP;
+@@ -390,9 +391,9 @@ static void MountFileSystems() {
+ 	std::shared_ptr<DirectoryFileSystem> memstickSystem;
+ 	const Path discImageFolder = GetXMBDiscImageFolder();
+ 	if (!discImageFolder.empty()) {
+-		memstickSystem = std::make_shared<DiscImageMemstickFileSystem>(&pspFileSystem, g_Config.memStickDirectory, memstickFlags, discImageFolder);
++		memstickSystem = std::make_shared<DiscImageMemstickFileSystem>(&pspFileSystem, cardRoot, memstickFlags, discImageFolder);
+ 	} else {
+-		memstickSystem = std::make_shared<DirectoryFileSystem>(&pspFileSystem, g_Config.memStickDirectory, memstickFlags);
++		memstickSystem = std::make_shared<DirectoryFileSystem>(&pspFileSystem, cardRoot, memstickFlags);
+ 	}
+ 
+ 	pspFileSystem.Mount("ms0:", memstickSystem);
+diff --git a/Core/Util/PathUtil.cpp b/Core/Util/PathUtil.cpp
+index caa91ba8ba..366ca37239 100644
+--- a/Core/Util/PathUtil.cpp
++++ b/Core/Util/PathUtil.cpp
+@@ -102,9 +102,15 @@ Path GetPSPFolderOf(const Path &memStickDirectory) {
+ 	return memStickDirectory / "PSP";
+ }
+ 
++// Settings, caches and the emulator's own files stay in memStickDirectory
++// (/storage/.config/archer-3000). What belongs to the games is the card
++// ArcherOS keeps with the ROMs, the same one stock PPSSPP uses there: saves,
++// installed content and save states follow the player from one to the other.
++static const char * const CARD_ROOT = "/storage/roms/psp";
++
+ Path GetSysDirectory(PSPDirectories directoryType) {
+-	const Path &memStickDirectory = g_Config.memStickDirectory;
+-	const Path pspDirectory = GetPSPFolderOf(memStickDirectory);
++	const Path memStickDirectory = Path(CARD_ROOT);
++	const Path pspDirectory = GetPSPFolderOf(g_Config.memStickDirectory);
+ 
+ 	switch (directoryType) {
+ 	case DIRECTORY_PSP:
+@@ -112,11 +118,11 @@ Path GetSysDirectory(PSPDirectories directoryType) {
+ 	case DIRECTORY_CHEATS:
+ 		return pspDirectory / "Cheats";
+ 	case DIRECTORY_GAME:
+-		return pspDirectory / "GAME";
++		return memStickDirectory / "PSP/GAME";
+ 	case DIRECTORY_SAVEDATA:
+-		return pspDirectory / "SAVEDATA";
++		return memStickDirectory / "PSP/SAVEDATA";
+ 	case DIRECTORY_SCREENSHOT:
+-		return pspDirectory / "SCREENSHOT";
++		return Path("/storage/roms/screenshots");
+ 	case DIRECTORY_SYSTEM:
+ 		return pspDirectory / "SYSTEM";
+ 	case DIRECTORY_PAUTH:
+@@ -126,7 +132,7 @@ Path GetSysDirectory(PSPDirectories directoryType) {
+ 	case DIRECTORY_DUMP:
+ 		return pspDirectory / "SYSTEM/DUMP";
+ 	case DIRECTORY_SAVESTATE:
+-		return pspDirectory / "PPSSPP_STATE";
++		return Path("/storage/roms/savestates/psp/ppsspp-sa");
+ 	case DIRECTORY_CACHE:
+ 		return pspDirectory / "SYSTEM/CACHE";
+ 	case DIRECTORY_TEXTURES:
+@@ -152,7 +158,7 @@ Path GetSysDirectory(PSPDirectories directoryType) {
+ 		return pspDirectory / "NAND";
+ 
+ 	case DIRECTORY_MEMSTICK_ROOT:
+-		return g_Config.memStickDirectory;
++		return memStickDirectory;
+ 		// Just return the memory stick root if we run into some sort of problem.
+ 	default:
+ 		ERROR_LOG(Log::FileSystem, "Unknown directory type.");

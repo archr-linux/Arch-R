@@ -14,6 +14,47 @@ for file in ppsspp.ini controls.ini; do
     cp "/usr/config/archer-3000/PSP/SYSTEM/$file" "$SYSTEM/$file" || exit 1
   fi
 done
+
+# Saves, installed content and states are the ones stock PPSSPP uses here
+# (/storage/roms/psp/PSP, savestates/psp/ppsspp-sa), so a player finds them
+# in either emulator. The first betas kept their own under CONF_DIR: they
+# move over once, and with the same save on both sides the newer one is
+# used and the other kept in SAVEDATA.antes. (States: SaveState.cpp.)
+CARD=/storage/roms/psp/PSP
+mkdir -p "$CARD/SAVEDATA" "$CARD/GAME" /storage/roms/savestates/psp/ppsspp-sa
+# the time of the newest file in a save
+newest() { find "$1" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -n 1 | cut -d. -f1; }
+for kind in SAVEDATA GAME; do
+  [ -d "$CONF_DIR/PSP/$kind" ] || continue
+  for old in "$CONF_DIR/PSP/$kind"/*/; do
+    [ -d "$old" ] || continue
+    name=$(basename "$old")
+    new="$CARD/$kind/$name"
+    if [ -e "$new" ]; then
+      kept="$CARD/$kind.antes/$name"
+      [ ! -e "$kept" ] || continue
+      mkdir -p "$CARD/$kind.antes"
+      if [ "$(newest "$old")" -gt "$(newest "$new")" ] 2>/dev/null; then
+        mv "$new" "$kept" || continue
+      else
+        mv "$old" "$kept"
+        continue
+      fi
+    fi
+    # Across partitions mv copies: under another name until it is whole.
+    rm -rf "${new:?}.part"
+    cp -r "$old" "$new.part" && mv "$new.part" "$new" && rm -rf "${old:?}"
+  done
+  rmdir "$CONF_DIR/PSP/$kind" 2>/dev/null
+done
+# Cheats, textures and plugins the player added to stock PPSSPP: the same
+# folders, while this emulator has none of its own.
+STOCK=/storage/.config/ppsspp/PSP
+for kind in Cheats TEXTURES PLUGINS; do
+  [ -d "$STOCK/$kind" ] && [ ! -L "$CONF_DIR/PSP/$kind" ] || continue
+  rmdir "$CONF_DIR/PSP/$kind" 2>/dev/null
+  [ -e "$CONF_DIR/PSP/$kind" ] || ln -s "$STOCK/$kind" "$CONF_DIR/PSP/$kind"
+done
 # Select+R2 held is fast-forward; an older controls.ini gets it once (see
 # start_ppsspp.sh; migrate-ff.py keeps the user's own mapping).
 if [ ! -e "$SYSTEM/.archr-ff-v1" ] &&

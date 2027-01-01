@@ -51,6 +51,24 @@ has "--memstick=$tmp/storage/.config/archer-3000"
 has --pause-menu-exit
 [[ "$(cat "$tmp/kill")" = "set -9 archer-3000" ]]
 [[ ! -e "$tmp/storage/.config/ppsspp" ]]
+# Saves from the first betas move to the shared card, once and whole.
+card="$tmp/storage/roms/psp/PSP" beta="$tmp/storage/.config/archer-3000/PSP"
+[[ -d "$card/SAVEDATA" && -d "$tmp/storage/roms/savestates/psp/ppsspp-sa" ]]
+mkdir -p "$beta/SAVEDATA/"{ONLY,NEWER,OLDER} "$card/SAVEDATA/"{NEWER,OLDER,STOCK} "$beta/GAME/DLC 1"
+for d in ONLY NEWER OLDER; do echo beta > "$beta/SAVEDATA/$d/DATA.BIN"; done
+for d in NEWER OLDER STOCK; do echo stock > "$card/SAVEDATA/$d/DATA.BIN"; done
+echo dlc > "$beta/GAME/DLC 1/EBOOT.PBP"
+touch -d '2026-12-01' "$card/SAVEDATA/NEWER/DATA.BIN" "$beta/SAVEDATA/OLDER/DATA.BIN"
+touch -d '2026-12-20' "$beta/SAVEDATA/NEWER/DATA.BIN" "$card/SAVEDATA/OLDER/DATA.BIN"
+mkdir -p "$tmp/storage/.config/ppsspp/PSP/"{Cheats,TEXTURES} "$beta/TEXTURES" "$beta/Cheats"
+echo own > "$beta/TEXTURES/own.ini"
+launch; launch
+[[ "$(cat "$card/SAVEDATA/ONLY/DATA.BIN")" = beta && "$(cat "$card/SAVEDATA/STOCK/DATA.BIN")" = stock ]]
+[[ "$(cat "$card/SAVEDATA/NEWER/DATA.BIN")" = beta && "$(cat "$card/SAVEDATA.antes/NEWER/DATA.BIN")" = stock ]]
+[[ "$(cat "$card/SAVEDATA/OLDER/DATA.BIN")" = stock && "$(cat "$card/SAVEDATA.antes/OLDER/DATA.BIN")" = beta ]]
+[[ "$(cat "$card/GAME/DLC 1/EBOOT.PBP")" = dlc && ! -e "$beta/SAVEDATA" && ! -e "$beta/GAME" ]]
+[[ -L "$beta/Cheats" && ! -L "$beta/TEXTURES" && ! -e "$beta/PLUGINS" ]]
+rm -rf "$tmp/storage/.config/ppsspp"
 grep -Fxq 'Exit App = 10-196:10-197' "$sys/controls.ini"
 grep -Fxq 'GraphicsBackend = 3 (VULKAN)' "$sys/ppsspp.ini"
 grep -Fxq 'AutoPGO = False' "$sys/ppsspp.ini"

@@ -3,7 +3,7 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="16"
+PKG_REV="17"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
@@ -16,7 +16,7 @@ case "${DEVICE}" in
   RK3326) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid" ;;
   # The RK3562 alone gets PS2 (ARMSX2 on malisx2) and GameCube/Wii
   # (Dolphin, Vulkan under sway): not worth it on the RK3326 yet.
-  RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid armsx2-arch dolphin-sa" ;;
+  RK3562) PKG_PACMAN_DEPENDS="dsperate-arch armgba-lr arqgba-lr azahar-andr36oid archer-ultra64-lr armsx2-arch dolphin-sa" ;;
 esac
 [ "${DEVICE}" = "RK3562" ] && PKG_PACMAN_DEPENDS+=" archerfly archer3000"
 
@@ -53,8 +53,8 @@ case "${DEVICE}" in
     [ "${ENABLE_32BIT}" == "true" ] && EMUS_32BIT="box86 desmume-lr gpsp-lr pcsx_rearmed-lr"
     PKG_DEPENDS_TARGET+=" common-shaders glsl-shaders"
     PKG_EMUS+=" box64 drastic-arch dsperate-arch mednafen melonds-sa portmaster scummvmsa yabasanshiro-arch duckstation-sa"
-    LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr azahar-andr36oid"
-    # ArcherFly and Archer-3000 are beta options next to the defaults.
+    LIBRETRO_CORES+=" flycast2021-lr geolith-lr uae4arm dolphin-lr azahar-andr36oid archer-ultra64-lr"
+    # ArcherFly (Dreamcast, Naomi, Atomiswave) and Archer-3000 (PSP).
     [ "${DEVICE}" = "RK3562" ] && PKG_EMUS+=" archerfly archer3000"
     PKG_RETROARCH+=" retropie-shaders"
     ;;
@@ -274,11 +274,17 @@ EOF
 
   ## Sammy Atomiswave
   case ${DEVICE} in
-    H700|RK3326|RK3562|RK3399|RK3566|RK3588)
+    RK3326|RK3562)
+      # ArcherFly, ArcherOS's Flycast, first.
+      add_emu_core atomiswave archerfly archerfly true
+      add_emu_core atomiswave retroarch flycast2021 false
+      add_emu_core atomiswave retroarch flycast false
+      add_emu_core atomiswave flycast flycast-sa false
+      ;;
+    H700|RK3399|RK3566|RK3588)
       add_emu_core atomiswave retroarch flycast2021 true
       add_emu_core atomiswave retroarch flycast false
       add_emu_core atomiswave flycast flycast-sa false
-      [ "${DEVICE}" = "RK3562" ] && add_emu_core atomiswave archerfly archerfly false
       ;;
     SDM845|SM8250|SM8550|SM8650|S922X)
       add_emu_core atomiswave flycast flycast-sa true
@@ -361,12 +367,17 @@ EOF
       add_emu_core dreamcast retroarch flycast2021 false
       add_emu_core dreamcast retroarch flycast false
       ;;
-    H700|RK3562|RK3399|RK3566|RK3588)
+    RK3562)
+      # ArcherFly, ArcherOS's Flycast, first.
+      add_emu_core dreamcast archerfly archerfly true
+      add_emu_core dreamcast flycast flycast-sa false
+      add_emu_core dreamcast retroarch flycast2021 false
+      add_emu_core dreamcast retroarch flycast false
+      ;;
+    H700|RK3399|RK3566|RK3588)
       add_emu_core dreamcast retroarch flycast2021 true
       add_emu_core dreamcast retroarch flycast false
       add_emu_core dreamcast flycast flycast-sa false
-      # ArcherFly (beta), next to flycast-sa.
-      [ "${DEVICE}" = "RK3562" ] && add_emu_core dreamcast archerfly archerfly false
       ;;
     SDM845|SM8250|SM8550|SM8650|S922X)
       add_emu_core dreamcast flycast flycast-sa true
@@ -816,11 +827,17 @@ EOF
 
   ### Sega Naomi
   case ${DEVICE} in
-    H700|RK3326|RK3562|RK3399|RK3566|RK3588)
+    RK3326|RK3562)
+      # ArcherFly, ArcherOS's Flycast, first.
+      add_emu_core naomi archerfly archerfly true
+      add_emu_core naomi retroarch flycast2021 false
+      add_emu_core naomi retroarch flycast false
+      add_emu_core naomi flycast flycast-sa false
+      ;;
+    H700|RK3399|RK3566|RK3588)
       add_emu_core naomi retroarch flycast2021 true
       add_emu_core naomi retroarch flycast false
       add_emu_core naomi flycast flycast-sa false
-      [ "${DEVICE}" = "RK3562" ] && add_emu_core naomi archerfly archerfly false
       ;;
     SDM845|SM8250|SM8550|SM8650|S922X)
       add_emu_core naomi flycast flycast-sa true
@@ -882,7 +899,12 @@ EOF
   # difference to either, so the emulator choice is the whole gap.
   case ${DEVICE} in
     RK3326|RK3562)
-      add_emu_core n64 mupen64plus mupen64plus-arch true
+      # Archer Ultra 64, ArcherOS's core on Vulkan, first: Wave Race 64 runs
+      # at 58 frames a second where the standalone gives 27 (R36S,
+      # 2026-12-31). runemu.sh opens the standalone for a game it refuses
+      # and on panfrost.
+      add_emu_core n64 retroarch archer_ultra64 true
+      add_emu_core n64 mupen64plus mupen64plus-arch false
       add_emu_core n64 retroarch mupen64plus_next false
       ;;
     *)
@@ -1125,14 +1147,30 @@ EOF
   esac
 
   ### Sony Playstation Portable
-  add_emu_core psp ppsspp ppsspp-arch true
-  [ "${DEVICE}" = "RK3562" ] && add_emu_core psp archer-3000 archer-3000 false
+  # Archer-3000, ArcherOS's PPSSPP, first; same saves and states.
+  case ${DEVICE} in
+    RK3326|RK3562)
+      add_emu_core psp archer-3000 archer-3000 true
+      add_emu_core psp ppsspp ppsspp-arch false
+      ;;
+    *)
+      add_emu_core psp ppsspp ppsspp-arch true
+      ;;
+  esac
   add_emu_core psp retroarch ppsspp false
   add_es_system psp
   install_script "Start PPSSPP.sh"
 
   ### Sony Playstation Portable Minis
-  add_emu_core pspminis ppsspp ppsspp-arch true
+  case ${DEVICE} in
+    RK3326|RK3562)
+      add_emu_core pspminis archer-3000 archer-3000 true
+      add_emu_core pspminis ppsspp ppsspp-arch false
+      ;;
+    *)
+      add_emu_core pspminis ppsspp ppsspp-arch true
+      ;;
+  esac
   add_emu_core pspminis retroarch ppsspp false
   add_es_system pspminis
 
