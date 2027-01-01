@@ -154,6 +154,8 @@ fake iwctl 'echo "Connected network MinhaCasa"'
 fake pacman 'echo "retroarch 1.21.0-3"; echo "duckstation-sa 0.1-1"'
 fake uname 'echo Linux archr 6.12.114'
 
+mkdir -p "${R}/storage/.cache"
+echo "2027-01-01 18:00:00 on=0x44: charger plugged in while off, charging screen" >"${R}/storage/.cache/archr-charge-boot.log"
 OUT=$(PATH="${TMP}/bin:${PATH}" ARCHR_REPORT_ROOT="${R}" bash "${SCRIPT}")
 check "exit status" "$?" "0"
 ZIP=$(sed -n 's/^REPORT=//p' <<<"${OUT}")
@@ -193,6 +195,7 @@ check "a value over lines takes the rest of the file" \
 check "private key takes the rest" "$(tail -n 1 "${X}/pstore/console-ramoops-0")" "<resto do arquivo removido>"
 # The player's daemon has its own file: its last lines (Casa Smart's steps)
 # even when the boot's journal is longer than the cap.
+check "why a start on the charger went off" "$(grep -ac 'on=0x44: charger plugged in' "${X}/logs/charge-boot.log" 2>/dev/null)" "1"
 check "player daemon log file" "$(grep -ac 'tuya: device list' "${X}/logs/archr-playerd.txt" 2>/dev/null)" "1"
 check "no temporary files left" "$(find "${R}/storage/roms/relatorios" -name '*.part' | wc -l)" "0"
 

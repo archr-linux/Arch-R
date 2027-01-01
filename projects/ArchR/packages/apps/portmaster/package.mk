@@ -3,7 +3,7 @@
 
 PKG_NAME="portmaster"
 PKG_VERSION="2026.11.17-0700"
-PKG_REV="32"
+PKG_REV="33"
 PKG_ARCH="arm aarch64"
 PKG_LICENSE="MIT"
 PKG_SITE="https://github.com/PortsMaster/PortMaster-GUI"
@@ -32,6 +32,12 @@ makeinstall_target() {
   mkdir -p ${INSTALL}/usr/share/archr/portmaster
     cp -a ${PKG_DIR}/share/panfrost.txt ${INSTALL}/usr/share/archr/portmaster
     cp -a ${PKG_DIR}/share/libmali.txt ${INSTALL}/usr/share/archr/portmaster
+
+  ### gptokeyb2 needs PortMaster's libinterpose, which only its own
+  ### $GPTOKEYB2 line preloads: a port that calls gptokeyb2 by itself
+  ### (Carrion, CTupe) had no buttons and no exit shortcut.
+  mkdir -p ${INSTALL}/usr/lib
+    ln -sf /storage/roms/ports/PortMaster/libinterpose.aarch64.so ${INSTALL}/usr/lib/libinterpose.aarch64.so
 
   mkdir -p ${INSTALL}/usr/config/PortMaster/release
     curl -Lo ${INSTALL}/usr/config/PortMaster/release/PortMaster.zip ${PKG_URL}

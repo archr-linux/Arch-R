@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2027 ArchR (https://github.com/archr-linux/Arch-R)
+
+# PortMaster's control.txt reads /etc/profile again inside a port, and
+# 098-busybox sets PATH anew there: runemu.sh's port-shims were lost and a
+# port that stops the launcher (NFSMW) closed itself. runemu.sh sets
+# ARCHR_PORT_SHIMS for a port only.
+if [ "${ARCHR_PORT_SHIMS:-}" = 1 ]; then
+  case "${PATH}" in
+    /usr/lib/archr/port-shims:*) ;;
+    *) export PATH="/usr/lib/archr/port-shims:${PATH}" ;;
+  esac
+fi
