@@ -14,13 +14,16 @@
 #
 # ldd says what is missing ("=> not found") or broken ("error while loading
 # shared libraries: <file>: ..."); pacman's local database says who owns it.
+# ldd only maps the files, so a library a bad card damaged can look good there
+# and crash the loader itself (report fd4216761545, 01/01/2027: the launcher
+# exited with 139): each library is also loaded on its own.
 # One try a minute at most: the session retries every second, and the first
 # tries of a boot may come before the network.
 
 PACMAN_DB=${PACMAN_DB:-/var/lib/pacman/local}
 STATE=${LIB_REPAIR_STATE:-/run/archr-lib-repair}
 LOG=${LIB_REPAIR_LOG:-/var/log/archr-lib-repair.log}
-BINS=${LIB_REPAIR_BINS:-/usr/bin/archr-launcher /usr/bin/sway}
+BINS=${LIB_REPAIR_BINS:-/usr/bin/archr-launcher /usr/bin/sway /usr/bin/wpctl}
 # The links from /usr/lib into /usr/lib/compat (libjpeg.so.62, which the
 # launcher uses on the RK3562) belong to no package: this puts them back.
 COMPAT_SYMLINKS=${COMPAT_SYMLINKS:-/usr/bin/archr-compat-symlinks}
@@ -31,12 +34,44 @@ log() {
   echo "$(date '+%F %T') $*" >>"${LOG}" 2>/dev/null
 }
 
-# The files ldd cannot load, one per line: a bare name or a path.
-wanted() {
+# The libraries of FILE... as paths, without the loader and the C library:
+# with those broken nothing here would run.
+libs_of() {
+  LC_ALL=C ldd "$@" 2>/dev/null |
+    sed -n 's/^[[:space:]]*[^[:space:]]* => \(\/[^[:space:]]*\) (.*/\1/p' |
+    grep -vE '/(ld-linux[^/]*|libc)\.so' | sort -u
+}
+
+# LIB crashes, or is refused by, a program that does nothing else.
+unloadable() {
+  ! (ulimit -c 0; LD_BIND_NOW=1 LD_PRELOAD="$1" /usr/bin/true) >/dev/null 2>&1
+}
+
+# The libraries that do not load, without those that fail only because of
+# another one they need.
+damaged() {
+  local f d bad=()
   # shellcheck disable=SC2086 # the list of binaries
-  LC_ALL=C ldd ${BINS} 2>&1 | sed -n \
-    -e 's/^[[:space:]]*\([^[:space:]]*\) => not found.*/\1/p' \
-    -e 's/.*error while loading shared libraries: \([^:]*\): .*/\1/p' | sort -u
+  while read -r f; do
+    unloadable "${f}" && bad+=("${f}")
+  done < <(libs_of ${BINS})
+  for f in "${bad[@]}"; do
+    while read -r d; do
+      [ "${d}" != "${f}" ] && [[ " ${bad[*]} " == *" ${d} "* ]] && continue 2
+    done < <(libs_of "${f}")
+    echo "${f}"
+  done
+}
+
+# The files that cannot be loaded, one per line: a bare name or a path.
+wanted() {
+  {
+    # shellcheck disable=SC2086 # the list of binaries
+    LC_ALL=C ldd ${BINS} 2>&1 | sed -n \
+      -e 's/^[[:space:]]*\([^[:space:]]*\) => not found.*/\1/p' \
+      -e 's/.*error while loading shared libraries: \([^:]*\): .*/\1/p'
+    damaged
+  } 2>/dev/null | sort -u
 }
 
 # The package that owns FILE (a name is looked up in /usr/lib and /usr/lib32).

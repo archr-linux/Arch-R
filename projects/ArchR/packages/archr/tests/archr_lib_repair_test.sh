@@ -117,8 +117,60 @@ run COMPAT_SYMLINKS="${TMP}/none"
 check "compat file gone: its package" "$(calls)" "pacman -S --noconfirm --overwrite * compat-libjpeg62"
 rm -rf "${TMP}/state"
 
+# A library ldd lists as good but that crashes whatever loads it (a bad card;
+# report fd4216761545, 01/01/2027: the launcher exited with 139 in ld.so).
+# A real library, with its dynamic section overwritten, and the real loader.
+real=$(ldd /usr/bin/bash | awk '$2 == "=>" && $3 ~ /libc\.so/ {next} $2 == "=>" {print $3; exit}')
+cp "$(readlink -f "${real}")" "${TMP}/libgood.so.1"
+cp "${TMP}/libgood.so.1" "${TMP}/libbad.so.1"
+offset=$(($(LC_ALL=C readelf -lW "${TMP}/libbad.so.1" | awk '$1 == "DYNAMIC" {print $2}')))
+head -c 400 /dev/zero | tr '\0' '\245' |
+  dd of="${TMP}/libbad.so.1" bs=1 seek="${offset}" conv=notrunc 2>/dev/null
+mkdir -p "${TMP}/db/good-1-1" "${TMP}/db/bad-1-1"
+printf '%%NAME%%\ngood\n' >"${TMP}/db/good-1-1/desc"
+printf '%%FILES%%\n%s\n' "${TMP#/}/libgood.so.1" >"${TMP}/db/good-1-1/files"
+printf '%%NAME%%\nbad\n' >"${TMP}/db/bad-1-1/desc"
+printf '%%FILES%%\n%s\n' "${TMP#/}/libbad.so.1" >"${TMP}/db/bad-1-1/files"
+printf '\tlinux-vdso.so.1 (0x0)\n\tlibgood.so.1 => %s (0x0)\n\tlibbad.so.1 => %s (0x0)\n' \
+  "${TMP}/libgood.so.1" "${TMP}/libbad.so.1" >"${TMP}/ldd.archr-launcher"
+run 2>/dev/null; rc=$?
+check "crashing lib: exit 0" "${rc}" "0"
+check "crashing lib: only its owner reinstalled" "$(calls)" "pacman -S --noconfirm --overwrite * bad"
+rm -rf "${TMP}/state"
+# A good library that needs the bad one crashes too: only the bad one counts.
+printf '\tlibbad.so.1 => %s (0x0)\n' "${TMP}/libbad.so.1" >"${TMP}/ldd.libuser.so.1"
+cp "${TMP}/libbad.so.1" "${TMP}/libuser.so.1"
+mkdir -p "${TMP}/db/user-1-1"
+printf '%%NAME%%\nuser\n' >"${TMP}/db/user-1-1/desc"
+printf '%%FILES%%\n%s\n' "${TMP#/}/libuser.so.1" >"${TMP}/db/user-1-1/files"
+printf '\tlibuser.so.1 => %s (0x0)\n\tlibbad.so.1 => %s (0x0)\n' \
+  "${TMP}/libuser.so.1" "${TMP}/libbad.so.1" >"${TMP}/ldd.archr-launcher"
+run 2>/dev/null
+check "a lib that needs the crashing one: left alone" "$(calls)" "pacman -S --noconfirm --overwrite * bad"
+rm -rf "${TMP}/state"
+# All of them load: a crash of the launcher itself reinstalls nothing.
+printf '\tlibgood.so.1 => %s (0x0)\n' "${TMP}/libgood.so.1" >"${TMP}/ldd.archr-launcher"
+run; rc=$?
+check "all libs load: exit 0" "${rc}" "0"
+check "all libs load: no pacman" "$(calls)" ""
+rm -rf "${TMP}/state"
+
+# archr-error-report asks for it when a library may be why the launcher
+# ended, and only then.
+printf '#!/bin/sh\necho "systemctl $*" >>"${FAKE}/calls"\n' >"${TMP}/bin/systemctl"
+chmod +x "${TMP}/bin/systemctl"
+for code in 127 132 135 139 1 143; do
+  rm -f "${TMP}/calls"
+  env PATH="${TMP}/bin:${PATH}" FAKE="${TMP}" timeout 20 \
+    bash <(sed 's/^enabled()/enabled_real()/; /^case "\${1:-}" in/i enabled() { return 1; }' "${REPORT}") \
+    launcher "${code}" >/dev/null 2>&1
+  case "${code}" in 1 | 143) want=0 ;; *) want=1 ;; esac
+  check "launcher exit ${code}: repair asked ${want} times" "$(calls | grep -c 'start archr-lib-repair.service')" "${want}"
+done
+
 # The unit and the hook.
 check "unit runs the script" "$(grep -c '^ExecStart=/usr/bin/archr-lib-repair$' "${UNIT}" 2>/dev/null)" "1"
+check "unit tries again (the network may come later)" "$(grep -cE '^(Restart=on-failure|RestartSec=65|StartLimitBurst=5)$' "${UNIT}" 2>/dev/null)" "3"
 check "unit is oneshot" "$(grep -c '^Type=oneshot$' "${UNIT}" 2>/dev/null)" "1"
 check "error-report starts it on 127, before the opt-out" \
   "$(awk '/^case "\$\{1:-\}" in/{c=1} c&&/archr-lib-repair/{print "hook"; exit} c&&/enabled \|\| exit 0/{print "late"; exit}' "${REPORT}")" "hook"
