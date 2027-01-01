@@ -1535,6 +1535,7 @@ case ${EMULATOR} in
         # A port's own "systemctl restart emustation" (PortMaster's installer)
         # must not fail: the shim answers it, the launcher re-reads the list.
         export PATH="/usr/lib/archr/port-shims:${PATH}"
+        export ARCHR_PORT_SHIMS=1 # profile.d/102-port-shims puts them back
         port_binds dead | port_unbind
         PORT_BINDS_BEFORE=$(port_binds)
         PORT_RO_RUN=$(port_ro_prefix)

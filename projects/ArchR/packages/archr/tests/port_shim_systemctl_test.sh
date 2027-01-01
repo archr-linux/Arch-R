@@ -67,4 +67,20 @@ ports=$(grep -n '^      "ports")' "${RUNEMU}" | cut -d: -f1)
 check "runemu puts the shim on the ports' PATH" \
   "$([ -n "${line}" ] && [ -n "${ports}" ] && [ "${line}" -gt "${ports}" ] && [ $((line - ports)) -lt 8 ] && echo yes)" yes
 
+# PortMaster's control.txt reads /etc/profile again, which sets PATH anew:
+# the shim was lost there and NFSMW still stopped the launcher it ran in.
+PROFILE="${HERE}/../profile.d/102-port-shims"
+after() {
+  env -u ARCHR_PORT_SHIMS "$@" sh -c '
+    PATH="/usr/bin:/usr/sbin"
+    [ -f "$0" ] && . "$0"
+    [ -f "$0" ] && . "$0"
+    echo "$PATH"' "${PROFILE}"
+}
+check "a port that reads the profile again keeps the shims first, once" \
+  "$(after ARCHR_PORT_SHIMS=1)" "/usr/lib/archr/port-shims:/usr/bin:/usr/sbin"
+check "outside a port the profile adds nothing" "$(after)" "/usr/bin:/usr/sbin"
+check "runemu marks the port for the profile" \
+  "$(sed -n "$((line + 1))p" "${RUNEMU}" | tr -d ' ')" "exportARCHR_PORT_SHIMS=1#profile.d/102-port-shimsputsthemback"
+
 exit "${FAILED}"
