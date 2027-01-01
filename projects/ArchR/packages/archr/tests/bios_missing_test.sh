@@ -36,7 +36,7 @@ archr-toast() { echo "$*" >>"${TMP}/toast"; }
 get_setting() { echo "${LANGUAGE_SET}"; }
 eval "$(sed -n '/^function bios_check() {/,/^}/p' "${RUNEMU}")"
 LANGUAGE_SET=pt_BR PLATFORM=fds ROMNAME="/storage/roms/fds/Zelda no Densetsu.fds" ANSWER=disksys.rom
-run() { rm -f "${TMP}/toast" "${TMP}/asked"; : >"${TMP}/toast"; bios_check "$@"; }
+run() { EXPLAINED=""; rm -f "${TMP}/toast" "${TMP}/asked"; : >"${TMP}/toast"; bios_check "$@"; }
 run 1 2
 check "a game that closed at once: one toast" "$(wc -l <"${TMP}/toast")" 1
 check "... with the game and the file" "$(grep -c 'Zelda no Densetsu.*disksys.rom' "${TMP}/toast")" 1
@@ -61,6 +61,8 @@ ANSWER="" EXPLAINED=""
 run 1 2
 check "... and only then" "${EXPLAINED}" ""
 # The end of runemu.sh: what it tells the launcher.
+run_after() { EXPLAINED=1; : >"${TMP}/toast"; ANSWER=disksys.rom bios_check 1 2; cat "${TMP}/toast"; }
+check "one notice is enough" "$(run_after)" ""
 ending() { # ret_error, REPORT[0], EXPLAINED
   (
     ret_error=$1 REPORT=("$2") EXPLAINED=$3 VERBOSE=false

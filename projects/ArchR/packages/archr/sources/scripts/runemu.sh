@@ -1036,6 +1036,65 @@ m3u_strip_bom() {
 }
 m3u_strip_bom
 
+# The first disc of the playlist that is not there (nothing when all are).
+m3u_missing() {
+  local line dir=${ROMNAME%/*}
+  while IFS= read -r line || [ -n "${line}" ]; do
+    line=${line%$'\r'}
+    case "${line}" in '' | '#'*) continue ;; /*) [ -e "${line}" ] && continue ;;
+      *) [ -e "${dir}/${line}" ] && continue ;; esac
+    printf '%s\n' "${line}"
+    return 0
+  done 2>/dev/null <"${ROMNAME}"
+}
+
+### A playlist made on another system names its discs by that system's
+### path (/_hidden/multi-disc/Game (Disc 1).chd, D:\psx\Game.cue), so the
+### game closes at once. Each disc that is not there is looked for beside
+### the playlist, then by the same path from every folder above it, and the
+### line becomes the relative path, which any system reads.
+m3u_find_discs() {
+  local line path base up dir out='' changed=
+  case "${ROMNAME,,}" in *.m3u) ;; *) return 0 ;; esac
+  [ -n "$(m3u_missing)" ] || return 0
+  while IFS= read -r line || [ -n "${line}" ]; do
+    path=${line%$'\r'}
+    case "${path}" in
+      '' | '#'*) ;;
+      *)
+        if ! [ -e "${path}" ] && ! [ -e "${ROMNAME%/*}/${path}" ]; then
+          path=${path//\\//}
+          path=${path#[A-Za-z]:}
+          while [ "${path}" != "${path#/}" ]; do path=${path#/}; done
+          base=${path##*/}
+          if [ -n "${base}" ] && [ -e "${ROMNAME%/*}/${base}" ]; then
+            line=${base} changed=1
+          else
+            up='' dir=${ROMNAME%/*}
+            while [ -n "${dir}" ]; do
+              if [ -n "${path}" ] && [ -e "${dir}/${path}" ]; then
+                line=${up}${path} changed=1
+                break
+              fi
+              dir=${dir%/*} up=../${up}
+            done
+          fi
+        fi
+        ;;
+    esac
+    out+=${line}$'\n'
+  done <"${ROMNAME}"
+  [ -n "${changed}" ] || return 0
+  if printf '%s' "${out}" >"${ROMNAME}.discs" 2>/dev/null &&
+     mv -f -- "${ROMNAME}.discs" "${ROMNAME}"; then
+    log $0 "Playlist: the discs' paths in ${ROMNAME} now point to this card"
+  else
+    rm -f -- "${ROMNAME}.discs"
+  fi
+  return 0
+}
+m3u_find_discs
+
 ### A disc kept in an archive (.zip or .7z holding a .gdi, .cdi, .chd or
 ### .cue) on the systems flycast runs. flycast opens any archive as an
 ### arcade cartridge, so the disc fails ("Unknown game"; the Atomiswave
@@ -1173,11 +1232,34 @@ function mame_romset_check() { # EXIT_STATUS
   EXPLAINED=1
 }
 
+# A playlist whose disc is not on the card: the core only says so in its log.
+function m3u_check() { # EXIT_STATUS ELAPSED_SECONDS
+  local file game
+  [ "$1" != 0 ] && [ "$2" -lt 15 ] || return 0
+  case "${ROMNAME,,}" in *.m3u) ;; *) return 0 ;; esac
+  file=$(m3u_missing)
+  file=${file//\\//}
+  file=${file##*/}
+  [ -n "${file}" ] || return 0
+  game=${ROMNAME##*/}
+  game=${game%.*}
+  case "$(get_setting system.language)" in
+    pt*) archr-toast error errors "${game}: falta um disco" "A lista .m3u pede ${file}, que não está no cartão. Copie o arquivo para a pasta da lista." ;;
+    es*) archr-toast error errors "${game}: falta un disco" "La lista .m3u pide ${file}, que no está en la tarjeta. Copia el archivo a la carpeta de la lista." ;;
+    ru*) archr-toast error errors "${game}: нет диска" "В списке .m3u указан ${file}, но его нет на карте. Скопируйте файл в папку списка." ;;
+    de*) archr-toast error errors "${game}: eine Disc fehlt" "Die .m3u-Liste nennt ${file}, aber die Datei ist nicht auf der Karte. Bitte in den Ordner der Liste kopieren." ;;
+    zh*) archr-toast error errors "${game}：缺少光盘文件" ".m3u 列表需要 ${file}，但卡上没有。请把文件复制到列表所在文件夹。" ;;
+    *) archr-toast error errors "${game}: a disc is missing" "The .m3u list asks for ${file}, which is not on the card. Copy it to the list's folder." ;;
+  esac
+  EXPLAINED=1
+}
+
 # A game that closed as soon as it opened, on a system that does not start
 # without its BIOS and has none: the core only says so in its log, and the
 # player saw the screen blink and nothing else.
 function bios_check() { # EXIT_STATUS ELAPSED_SECONDS
   local file game
+  [ -z "${EXPLAINED:-}" ] || return 0
   [ "$1" != 0 ] && [ "$2" -lt 15 ] || return 0
   case "${PLATFORM}" in ports | windows) return 0 ;; esac
   file=$(archr-systems --missing "${PLATFORM}" "${ROMNAME%/*}" 2>/dev/null)
@@ -1712,6 +1794,7 @@ fi
 azahar_check_exit "${ret_error}" "$((SECONDS - RUN_START))"
 EXPLAINED=""
 mame_romset_check "${ret_error}"
+m3u_check "${ret_error}" "$((SECONDS - RUN_START))"
 bios_check "${ret_error}" "$((SECONDS - RUN_START))"
 rm -f "${EXIT_SHORTCUT}"
 [ -n "${NPU_SPEC}" ] && npu-upscale down
