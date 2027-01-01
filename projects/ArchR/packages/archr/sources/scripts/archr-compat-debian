@@ -295,8 +295,12 @@ host_gl() {
       link "${f}"
     done
     COMPAT_EGL_VENDOR=/.host/usr/share/glvnd/egl_vendor.d/50_mesa.json
+    # Both sizes, for 32-bit ports (host_arm32): Mesa tries each folder and
+    # leaves the files of the other size.
     [ -d /usr/lib/gbm ] && COMPAT_GBM=/.host/usr/lib/gbm
+    [ -d /usr/lib32/gbm ] && COMPAT_GBM=${COMPAT_GBM:+${COMPAT_GBM}:}/.host/usr/lib32/gbm
     [ -d /usr/lib/dri ] && COMPAT_DRI=/.host/usr/lib/dri
+    [ -d /usr/lib32/dri ] && COMPAT_DRI=${COMPAT_DRI:+${COMPAT_DRI}:}/.host/usr/lib32/dri
   fi
   [ "${ARCHR_COMPAT_HOST_SDL:-1}" = 1 ] && link /usr/lib/libSDL2-2.0.so.0
   # PortMaster's Weston (weston_pkg) loads its backends against libjpeg.so.8,
