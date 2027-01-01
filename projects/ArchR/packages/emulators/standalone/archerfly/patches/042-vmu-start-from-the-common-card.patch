@@ -1,0 +1,32 @@
+A game without a card of its own starts from a copy of the common card
+(vmu_save_A1.bin) of RetroArch's Flycast core, the default before ArcherFly
+on the RK3562. The common card stays as it is.
+
+--- a/core/hw/maple/maple_devs.cpp	2026-12-31 21:23:27.065999815 -0300
++++ b/core/hw/maple/maple_devs.cpp	2026-12-31 21:23:36.239026413 -0300
+@@ -437,6 +437,16 @@
+         std::string rpath = hostfs::getVmuPath(logical_port, false);
+         // this might be a storage url
+         hostfs::File *rfile = hostfs::storage().openFile(rpath, "rb");
++        // The Flycast core of RetroArch keeps one card for every game: a game
++        // without a card of its own starts from a copy of that one, with the
++        // saves it had there. The common card itself is never touched.
++        bool commonCard = false;
++        if (rfile == nullptr && config::PerGameVmu && std::string(logical_port) == "A1")
++        {
++            rpath = get_writable_data_path("vmu_save_A1.bin");
++            rfile = hostfs::storage().openFile(rpath, "rb");
++            commonCard = rfile != nullptr;
++        }
+         if (rfile == nullptr) {
+             INFO_LOG(MAPLE, "Unable to open VMU file \"%s\", creating new file", rpath.c_str());
+         }
+@@ -459,7 +469,7 @@
+ 			{
+ 				// VMU file is being renamed so save it fully now
+ 				// and delete the old file
+-				if (fullSave())
++				if (fullSave() && !commonCard)
+ 					nowide::remove(rpath.c_str());
+ 			}
+         }
