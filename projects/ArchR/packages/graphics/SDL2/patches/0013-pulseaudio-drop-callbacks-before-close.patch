@@ -1,0 +1,14 @@
+--- a/src/audio/pulseaudio/SDL_pulseaudio.c
++++ b/src/audio/pulseaudio/SDL_pulseaudio.c
+@@ -533,6 +533,11 @@
+         if (this->hidden->capturebuf) {
+             PULSEAUDIO_pa_stream_drop(this->hidden->stream);
+         }
++        /* The disconnect is only sent here: until the server answers, the
++           mainloop thread may still call these with this->hidden, freed below. */
++        PULSEAUDIO_pa_stream_set_state_callback(this->hidden->stream, NULL, NULL);
++        PULSEAUDIO_pa_stream_set_write_callback(this->hidden->stream, NULL, NULL);
++        PULSEAUDIO_pa_stream_set_read_callback(this->hidden->stream, NULL, NULL);
+         PULSEAUDIO_pa_stream_disconnect(this->hidden->stream);
+         PULSEAUDIO_pa_stream_unref(this->hidden->stream);
+     }
