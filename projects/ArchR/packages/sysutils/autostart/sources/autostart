@@ -172,6 +172,8 @@ fi
 # Run once the boot is done (quirks included): the mark for the next one.
 fast_done() {
   local sig
+  # The mark says these files are good: they reach the card before it.
+  sync /storage/.config/profile.d/* 2>/dev/null
   sig=$(fast_sig) && mkdir -p "${FAST_SIG%/*}" &&
     echo "${sig}" >"${FAST_SIG}.tmp" && mv -f "${FAST_SIG}.tmp" "${FAST_SIG}"
   rm -f "${FAST_PENDING}"
@@ -279,6 +281,27 @@ log "Startup complete..."
 
 ### Re-source the profile so we fetch the correct UI_SERVICE variable.
 . /etc/profile
+# A reset can leave zeros in a file the boot before wrote: /etc/profile
+# sets it aside (.broken) for its quirk to write again, and in a fast boot
+# the quirks run only after the UI. Without 090-ui_service there was no UI
+# to start: a black screen until the next boot. Run them now.
+profile_lost() {
+  local f
+  [ -n "${UI_SERVICE}" ] || return 0
+  for f in /storage/.config/profile.d/*.broken; do
+    [ -e "${f}" ] && [ ! -e "${f%.broken}" ] && return 0
+  done
+  return 1
+}
+if profile_lost; then
+  log "Profile files lost: quirks before the UI"
+  run_quirks
+  # What no quirk writes again must not cost this at every boot.
+  for f in /storage/.config/profile.d/*.broken; do
+    [ -e "${f}" ] && [ ! -e "${f%.broken}" ] && mv -f "${f}" /storage/.cache/
+  done
+  . /etc/profile
+fi
 
 log "Starting ${UI_SERVICE}..."
 systemctl start ${UI_SERVICE} 2>&1 >>${BOOTLOG} &
