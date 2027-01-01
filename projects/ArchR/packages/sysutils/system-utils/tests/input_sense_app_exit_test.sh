@@ -4,7 +4,8 @@
 #
 # Host test for input_sense's exit shortcut: Select + Start alone closes an
 # app opened from the launcher (ScummVM, PPSSPP's menu, Archer Player...),
-# a game still asks for L1 too. Runs the real script with stub
+# a game still asks for L1 too, and a port for the two held alone for
+# PORT_EXIT_HOLD seconds. Runs the real script with stub
 # udevadm/evtest/killall.
 #   bash projects/ArchR/packages/sysutils/system-utils/tests/input_sense_app_exit_test.sh
 
@@ -19,6 +20,7 @@ line() { echo "Event: time 1.0, type 1 (EV_KEY), code ${1} (${2}), value ${3}"; 
 SEL1=$(line 314 BTN_SELECT 1) SEL0=$(line 314 BTN_SELECT 0)
 STA1=$(line 315 BTN_START 1) STA0=$(line 315 BTN_START 0)
 L11=$(line 310 BTN_TL 1)
+A1=$(line 305 BTN_EAST 1)
 
 # scene NAME WANT GAME KILLDATA CONFIG EVENT... : what killall was given.
 # Each has its own folder, so they all run at the same time.
@@ -42,6 +44,7 @@ HOTKEYS_PAUSED_FLAG="${d}/paused.flag"
 KILL_DATA="${d}/kill-data"
 CURRENT_GAME="${d}/current-game"
 EXIT_SHORTCUT="${d}/exit-shortcut"
+PORT_EXIT_HOLD=1
 PATH="${d}/bin:\${PATH}"
 PROFILE
   cat >"${d}/bin/udevadm" <<STUB
@@ -51,7 +54,10 @@ echo "E: DEVNAME=\${2}"
 STUB
   cat >"${d}/bin/evtest" <<STUB
 #!/bin/bash
-if mkdir "${d}/evtest.first" 2>/dev/null; then sleep 1; cat "${d}/events"; fi
+if mkdir "${d}/evtest.first" 2>/dev/null; then
+  sleep 1
+  while IFS= read -r l; do case "\${l}" in "sleep "*) \${l};; *) echo "\${l}";; esac; done <"${d}/events"
+fi
 exec sleep 600
 STUB
   printf '#!/bin/sh\necho "$*" >>"%s/calls"\n' "${d}" >"${d}/bin/killall"
@@ -78,6 +84,12 @@ BOTH=("${SEL1}" "${STA1}" "${SEL0}" "${STA0}")
   scene "game: Select + Start stays the game's" "" "/roms/psp/a.iso" "-9 ppsspp" "" "${BOTH[@]}" &
   scene "game: L1 + Select + Start closes it" "-9 ppsspp" "/roms/psp/a.iso" "-9 ppsspp" "" "${L11}" "${SEL1}" "${STA1}" &
   scene "port: Select + Start stays the port's" "" "/roms/ports/a.sh" "@port" "" "${BOTH[@]}" &
+  scene "port: the two held alone close it, once" "port-stop" "/roms/ports/a.sh" "@port" "" "${SEL1}" "${STA1}" "sleep 1.6" "${SEL0}" "${STA0}" &
+  scene "port: let go before the time" "" "/roms/ports/a.sh" "@port" "" "${SEL1}" "${STA1}" "sleep 0.5" "${STA0}" "sleep 1" "${SEL0}" &
+  scene "port: another button meanwhile is the port's" "" "/roms/ports/a.sh" "@port" "" "${SEL1}" "${STA1}" "sleep 0.3" "${A1}" "sleep 1.3" "${STA0}" &
+  scene "port: held, the exit shortcut turned off" "" "/roms/ports/a.sh" "@port" "hotkey.exit.enabled=0" "${SEL1}" "${STA1}" "sleep 1.6" &
+  scene "port: L1 + Select + Start closes it at once" "port-stop" "/roms/ports/a.sh" "@port" "" "${L11}" "${SEL1}" "${STA1}" "sleep 1.6" &
+  scene "game: the two held stay the game's" "" "/roms/psp/a.iso" "-9 ppsspp" "" "${SEL1}" "${STA1}" "sleep 1.6" &
   scene "launcher: a game ended before, nothing is closed" "" "" "archr-launcher" "" "${BOTH[@]}" &
   scene "launcher: a port's mark left behind" "" "" "@port" "" "${BOTH[@]}" &
   scene "launcher: nothing registered" "" "" "" "" "${BOTH[@]}" &
@@ -88,4 +100,4 @@ BOTH=("${SEL1}" "${STA1}" "${SEL0}" "${STA0}")
   scene "installer: never by accident" "" "" "installer" "" "${BOTH[@]}" &
   wait
 } | tee "${TMP}/out"
-[ "$(grep -c '^ok ' "${TMP}/out")" = 16 ] || exit 1
+[ "$(grep -c '^ok ' "${TMP}/out")" = 22 ] || exit 1
