@@ -27,6 +27,8 @@ WIFI_KEEP=${NETRUN}/wifi-keep
 # Seconds without a PC before Wi-Fi comes back: a gadget that re-enumerates
 # (RNDIS switch, host driver reload) is not an unplug.
 UNPLUG_GRACE=${USBGADGET_UNPLUG_GRACE:-5}
+# Seconds between two tries while the PC does not share its internet.
+ASK_AGAIN=5
 # The supervisor runs as a transient unit: its own cgroup, stopped by name.
 SUPERVISOR_UNIT=usbgadget-internet
 # umtprd too: the launcher ends what this script leaves running, and
@@ -43,12 +45,21 @@ ROUTE_METRIC=100
 dhcp_event() {
 	case "$1" in
 		deconfig)
+			# Asking again in the background keeps the fixed address.
+			[ "${USBGADGET_ASK_AGAIN:-0}" = 1 ] && return
 			ip -4 address flush dev "${interface}"
 			resolvectl revert "${interface}" 2>/dev/null
 			echo dhcp > "${LINKFILE}"
 			;;
 		bound|renew)
-			[ "$1" = bound ] && ip -4 address flush dev "${interface}"
+			if [ "$1" = bound ]; then
+				# The PC answers now: the console's own DHCP server would
+				# hand it the address of the "network" mode.
+				server=${ROOT}/var/run/udhcpd.pid
+				[ -f "${server}" ] && xargs -r kill < "${server}" 2>/dev/null
+				rm -f "${server}"
+				ip -4 address flush dev "${interface}"
+			fi
 			ip address replace "${ip}/${subnet:-255.255.255.0}" dev "${interface}"
 			if [ -n "${router}" ]; then
 				ip route replace default via "${router%% *}" dev "${interface}" metric "${ROUTE_METRIC}"
@@ -254,12 +265,16 @@ prepare_usb_network() {
     mkdir "${g_cdc}/functions/${func}"
     if [ "${func}" = rndis.usb0 ]; then
         # Windows binds its inbox RNDIS driver by this compatible id. The
-        # interface association needs the composite class, and a release of
-        # its own keeps Windows from reusing what it cached for NCM.
+        # interface association needs the composite class. Windows keeps the
+        # driver it chose for a product and serial, and its OS descriptor
+        # answer for a product and release: both are RNDIS's own, so what it
+        # cached for NCM is not reused. The kernel takes only decimal digits
+        # in bcdDevice (0x2612 becomes 0x7612).
         echo "0xEF" > "${g_cdc}/bDeviceClass"
         echo "0x02" > "${g_cdc}/bDeviceSubClass"
         echo "0x01" > "${g_cdc}/bDeviceProtocol"
-        printf '0x%04x\n' $(( devversion ^ 0x8000 )) > "${g_cdc}/bcdDevice"
+        printf '0x%04x\n' $(( devversion + 0x5000 )) > "${g_cdc}/bcdDevice"
+        echo "${SERIAL}-rndis" > "${g_cdc}/strings/0x409/serialnumber"
         echo "RNDIS" > "${g_cdc}/functions/${func}/os_desc/interface.rndis/compatible_id"
         echo "5162001" > "${g_cdc}/functions/${func}/os_desc/interface.rndis/sub_compatible_id"
     else
@@ -389,10 +404,22 @@ release_wifi() {
 	rm -f "${WIFI_HOLD}.$$"
 	# shellcheck disable=SC1091
 	if ( . "${ROOT}/etc/profile.d/001-functions" && [ "$(get_setting wifi.enabled)" = 1 ] ); then
-		"${ROOT}/usr/bin/wifictl" enable >/dev/null 2>&1
-		# Outside the supervisor's unit, which may be stopping.
-		systemd-run --quiet --collect "${ROOT}/usr/bin/wifictl" connect >/dev/null 2>&1 ||
-			( "${ROOT}/usr/bin/wifictl" connect >/dev/null 2>&1 & )
+		# Outside the supervisor's unit, which may be stopping, and not
+		# waited for: with no adapter "enable" takes 10 s, and the USB
+		# function stood still meanwhile.
+		systemd-run --quiet --collect "${SELF}" wifi-back >/dev/null 2>&1 ||
+			( "${SELF}" wifi-back >/dev/null 2>&1 & )
+	fi
+}
+
+# The internet mode may start again while Wi-Fi comes back: it stays off.
+wifi_back() {
+	[ -e "${WIFI_HOLD}" ] && return
+	"${ROOT}/usr/bin/wifictl" enable >/dev/null 2>&1
+	if [ -e "${WIFI_HOLD}" ]; then
+		"${ROOT}/usr/bin/wifictl" disable >/dev/null 2>&1
+	else
+		"${ROOT}/usr/bin/wifictl" connect >/dev/null 2>&1
 	fi
 }
 
@@ -429,7 +456,9 @@ internet_down() {
 # "Internet pelo PC": with the cable in, Wi-Fi off and a lease from the
 # PC's sharing (Windows ICS 192.168.137.x, NetworkManager 10.42.0.x, macOS).
 # No lease in time, or a lease lost: the fixed address of the "network"
-# mode; Wi-Fi stays off until the PC is gone or the mode is left.
+# mode, and the PC is asked again every few seconds (Windows may take longer
+# than the first try to share again, or the user turns sharing on later);
+# Wi-Fi stays off until the PC is gone or the mode is left.
 # Unplugged: everything undone, and tried again on the next plug.
 # Still bound as the network gadget in "internet" mode: anything else
 # (another mode, the UDC released, the interface gone) ends the supervisor.
@@ -472,9 +501,27 @@ internet_supervise() {
 			# the PC is on the cable: on clones whose OTG lines go through
 			# the usb_switch_gpio mux, "wifictl enable" turns the mux back to
 			# the internal Wi-Fi and would cut the PC off.
+			net_down
 			local_up
 			link=fallback
 			set_link fallback
+			asked=0
+		elif [ "${link}" = fallback ]; then
+			case $(cat "${LINKFILE}" 2>/dev/null) in
+				online|local)
+					# The PC answered: from here on, a lease like the first.
+					link=dhcp
+					;;
+				*)
+					asked=$((asked + 1))
+					if [ "${asked}" -ge "${ASK_AGAIN}" ] && ! kill -0 "${dhcpc}" 2>/dev/null; then
+						asked=0
+						USBGADGET_ASK_AGAIN=1 udhcpc_run -f -n -t 3 -T 2 -i "${IFACE_NAME}" \
+							-s "${SELF}" -p "${UDHCPC_PID}" >/dev/null 2>&1 &
+						dhcpc=$!
+					fi
+					;;
+			esac
 		fi
 		sleep 1
 	done
@@ -579,7 +626,10 @@ prepare_usb_mtp() {
     echo "${usb_ver}" > "${g_mtp}/bcdUSB"
     echo "${dev_class}" > "${g_mtp}/bDeviceClass"
     echo "0x1d6b" > "${g_mtp}/idVendor"
-    echo "0x0104" > "${g_mtp}/idProduct"
+    # Not the network gadget's product: to Windows one product and serial is
+    # one device, and it kept the driver of the function it had seen first.
+    # 1d6b:0100 is the Linux PTP/MTP gadget.
+    echo "0x0100" > "${g_mtp}/idProduct"
     echo "${devversion}" > "${g_mtp}/bcdDevice"
     mkdir "${g_mtp}/strings/0x409"
     echo "ArcherOS" > "${g_mtp}/strings/0x409/manufacturer"
@@ -854,6 +904,10 @@ case "$1" in
 		;;
 	"status")
 		usb_status
+		;;
+	"wifi-back")
+		# Internal, for release_wifi.
+		wifi_back
 		;;
 	"supervise")
 		internet_supervise

@@ -25,7 +25,8 @@
 ###                                  and the mux to the external port
 ###
 ### Exits 1, with a message on stderr, when there is no WiFi interface
-### (forget still runs: the profiles live on disk, not on the device).
+### (forget still runs: the profiles live on disk, not on the device; so do
+### disable and boot-off: Wi-Fi off needs no adapter).
 ###
 
 # Route even when deauthorization has removed the interface.
@@ -49,7 +50,7 @@ if [ "$internal_off" = 0 ] && [ "$1" != forget ] && [ "$1" != saved-key ]; then
     WIFI_DEV=${net##*/}
     break
   done
-  [ -n "$WIFI_DEV" ] || exit 1
+  [ -n "$WIFI_DEV" ] || [ "$1" = disable ] || [ "$1" = boot-off ] || exit 1
 fi
 
 # Alguns clones têm o módulo WiFi USB interno dividindo as linhas de dados
@@ -123,7 +124,19 @@ set_usb_wifi_mux() {
 # internal adapter sits behind the USB mux, Wi-Fi off routes the lines to
 # the external port and the adapter, with its interface, goes away until
 # the mux is switched back.
+# Wi-Fi off needs no adapter: failing here, the switch could never be
+# turned off on a console without one. The lines move to the external port
+# only from the internal adapter: once there, the port's supply (counted)
+# would take a second reference that no enable releases.
 if [ -z "${WIFI_DEV}" ] || [ ! -d "/sys/class/net/${WIFI_DEV}" ]; then
+  if [ "${1}" = "disable" ] || [ "${1}" = "boot-off" ]; then
+    rfkill block wifi
+    if cat /sys/devices/platform/*/*usb2phy*/usb_switch_gpio \
+         /sys/devices/platform/*usb2phy*/usb_switch_gpio 2>/dev/null | grep -qx 0; then
+      if [ "${1}" = "boot-off" ]; then set_usb_wifi_mux 1 gpio; else set_usb_wifi_mux 1; fi
+    fi
+    exit 0
+  fi
   if [ "${1}" = "enable" ]; then
     rfkill unblock wifi
     set_usb_wifi_mux 0
