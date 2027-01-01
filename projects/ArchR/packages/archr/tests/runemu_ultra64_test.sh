@@ -27,11 +27,11 @@ RUN_OFFSET=$(stat -c %s "$OUTPUT_LOG")
 no ultra64_retry 139 2
 printf '#!/bin/sh\n' >"$ULTRA64_FALLBACK"; chmod +x "$ULTRA64_FALLBACK"
 ultra64_retry 139 2
-ultra64_retry 134 14
+ultra64_retry 134 29
 no ultra64_retry 0 2
 no ultra64_retry 1 2
 no ultra64_retry 143 2
-no ultra64_retry 139 15
+no ultra64_retry 139 30
 echo "Archer Ultra 64: failed at 599: shader (0)" >>"$OUTPUT_LOG"
 ultra64_retry 134 700
 no ultra64_retry 0 700

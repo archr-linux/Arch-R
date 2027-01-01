@@ -394,7 +394,7 @@ function ultra64_retry() { # EXIT_STATUS SECONDS
      -x "${ULTRA64_FALLBACK:-/usr/bin/start_mupen64plus.sh}" ]] || return 1
   tail -c "+$((${RUN_OFFSET:-0} + 1))" "${OUTPUT_LOG}" 2>/dev/null |
     grep -aq "Archer Ultra 64: failed at" && return 0
-  [[ ( $1 == 139 || $1 == 134 || $1 == 132 ) && $2 -lt 15 ]]
+  [[ ( $1 == 139 || $1 == 134 || $1 == 132 ) && $2 -lt 30 ]]
 }
 
 # The standalone goes on from the save this core kept, when it is newer.
