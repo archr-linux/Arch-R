@@ -287,7 +287,11 @@ host_gl() {
   if [ "${driver}" = libmali ] && [ -d /usr/lib/mali ]; then
     for f in /usr/lib/mali/*.so* /usr/lib/libmali*.so*; do link "${f}"; done
   else
-    for f in /usr/lib/libEGL_mesa.so.0 /usr/lib/libgallium-*.so /usr/lib/libgbm.so.1 /usr/lib/libglapi.so.0; do
+    # With the wayland client it was built against: Mesa 26.2 needs
+    # wl_fixes_interface (wayland 1.24), Debian has 1.23, and without it no
+    # EGL vendor loaded ("Could not get EGL display" in every 64-bit port).
+    for f in /usr/lib/libEGL_mesa.so.0 /usr/lib/libgallium-*.so /usr/lib/libgbm.so.1 /usr/lib/libglapi.so.0 \
+      /usr/lib/libwayland-client.so.0; do
       link "${f}"
     done
     COMPAT_EGL_VENDOR=/.host/usr/share/glvnd/egl_vendor.d/50_mesa.json
