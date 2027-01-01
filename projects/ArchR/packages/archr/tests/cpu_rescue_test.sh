@@ -61,6 +61,15 @@ check "taken back by the user, two more do not drop it" "$(boot -pp)" "1 1"
 check "... a third does" "$(boot p)" "2 2"
 fresh "${RK3326}" system.cpu.max_khz=1200000; check "a lower choice stays" "$(boot ppp) $(grep -c max_khz "${ROOT}/system.cfg")" "0 0 1"
 fresh "${RK3326}" system.cpu.max_khz=1416000; check "a higher choice drops" "$(boot ppp)" "1 1"
+# The performance module puts its own saved ceiling back as it starts.
+page() { PAGE="${ROOT}/storage/.config/archr-launcher/module-settings/desempenho.json"; mkdir -p "${PAGE%/*}"; echo "$1" >"${PAGE}"; }
+fresh "${RK3326}" system.cpu.max_khz=1416000; page '{"cpu_max":"1416000","gpu_max":"0"}'; boot pp >/dev/null
+check "the module's page is left alone before" "$(jq -c . "${PAGE}")" '{"cpu_max":"1416000","gpu_max":"0"}'
+boot p >/dev/null
+check "the module's page shows the new ceiling" "$(jq -c . "${PAGE}")" '{"cpu_max":"1296000","gpu_max":"0"}'
+check "... and nothing is left beside it" "$(ls -A "${PAGE%/*}")" desempenho.json
+fresh "${RK3326}"; page 'not json'
+check "a broken page: the CPU drops all the same" "$(boot ppp) $(cat "${PAGE}") $(ls -A "${PAGE%/*}")" "1 1 not json desempenho.json"
 fresh "408000 1200000 1416000 2016000"; check "a CPU without the step (RK3562)" "$(boot pppp)" "0 0"
 fresh "600000 1296000"; check "a CPU that stops at it already" "$(boot pppp)" "0 0"
 fresh "${RK3326}"

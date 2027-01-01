@@ -28,14 +28,28 @@ log() { echo "archr-cpu-rescue: $*"; }
 notice() {
   local title detail
   case "$(get_setting system.language 2>/dev/null)" in
-    pt*) title="CPU limitada a 1296 MHz"; detail="O console travou ${CRASHES} vezes. Para voltar atrás, use o módulo Desempenho." ;;
-    es*) title="CPU limitada a 1296 MHz"; detail="La consola se bloqueó ${CRASHES} veces. Para deshacerlo, usa el módulo Rendimiento." ;;
-    ru*) title="Процессор ограничен до 1296 МГц"; detail="Консоль зависла ${CRASHES} раза. Вернуть можно в модуле производительности." ;;
-    de*) title="CPU auf 1296 MHz begrenzt"; detail="Die Konsole ist ${CRASHES}-mal abgestürzt. Rückgängig im Leistungsmodul." ;;
-    zh*) title="CPU 已限制为 1296 MHz"; detail="主机已崩溃 ${CRASHES} 次。可在性能模块中恢复。" ;;
-    *) title="CPU limited to 1296 MHz"; detail="The console crashed ${CRASHES} times. Undo it in the performance module." ;;
+    pt*) title="CPU limitada a 1296 MHz"; detail="O console travou ${CRASHES} vezes. Para voltar atrás, use o módulo Desempenho e chip, da Loja." ;;
+    es*) title="CPU limitada a 1296 MHz"; detail="La consola se bloqueó ${CRASHES} veces. Para deshacerlo, usa el módulo Rendimiento y chip, de la Tienda." ;;
+    ru*) title="Процессор ограничен до 1296 МГц"; detail="Консоль зависла ${CRASHES} раза. Вернуть: модуль «Производительность и чип» в Магазине." ;;
+    de*) title="CPU auf 1296 MHz begrenzt"; detail="Die Konsole ist ${CRASHES}-mal abgestürzt. Rückgängig: Modul „Performance and chip“ im Store." ;;
+    zh*) title="CPU 已限制为 1296 MHz"; detail="主机已崩溃 ${CRASHES} 次。可在商店的 Performance and chip 模块中恢复。" ;;
+    *) title="CPU limited to 1296 MHz"; detail="The console crashed ${CRASHES} times. Undo it in the Performance and chip module, from the Store." ;;
   esac
   archr-toast error errors "${title}" "${detail}" >/dev/null 2>&1 || :
+}
+
+# The module keeps its ceiling in its own page and puts it back as it
+# starts: a page saved with 1416 MHz would undo this one in silence.
+module_page() {
+  local page=${R}/storage/.config/archr-launcher/module-settings/desempenho.json tmp
+  [ -s "${page}" ] || return 0
+  tmp=$(mktemp "${page%/*}/.page.XXXXXX") || return 0
+  if jq --arg khz "${SAFE_KHZ}" '.cpu_max = $khz' "${page}" >"${tmp}" 2>/dev/null &&
+     chmod --reference="${page}" "${tmp}"; then
+    mv -f -- "${tmp}" "${page}"
+  else
+    rm -f -- "${tmp}"
+  fi
 }
 
 # Only a CPU that has the step, and runs above it.
@@ -70,6 +84,7 @@ if [ "${count}" -ge "${CRASHES}" ]; then
     log "the CPU already stays at ${cap} kHz"
   elif archr-perf-limits cpu "${SAFE_KHZ}"; then
     log "the CPU is limited to ${SAFE_KHZ} kHz"
+    module_page
     notice
   fi
 fi
