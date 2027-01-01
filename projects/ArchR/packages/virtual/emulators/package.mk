@@ -3,7 +3,7 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="17"
+PKG_REV="18"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
@@ -415,7 +415,6 @@ EOF
   ### Nintendo Famicom Disk System
   add_emu_core fds retroarch nestopia true
   add_emu_core fds retroarch fceumm false
-  add_emu_core fds retroarch quicknes false
   add_emu_core fds retroarch mesen false
   case ${DEVICE} in
     H700|RK3326|RK3562|RK3399|RK3566|RK3588|SM8250|SM8550|SM8650)

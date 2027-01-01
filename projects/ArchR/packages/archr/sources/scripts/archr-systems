@@ -1100,6 +1100,23 @@ def pageJson(showAll):
         system["files"].sort(key=lambda f: f["state"] == "missing")
     print(json.dumps({"bios_dir": "/storage/roms/bios", "systems": result}, ensure_ascii=False))
 
+# The file a system does not start without, when none of its files is there
+# (the first one, as an example); nothing for the others. A core also finds
+# a romset (neogeo.zip) beside the game, so its folder counts too.
+def missingBios(name, gameDir):
+    bios = os.environ.get("ARCHR_SYSTEMS_ROOT", "") + "/storage/roms/bios"
+    for system, key, only, _, builtin, required, free in PAGE:
+        if system != name or not required or builtin:
+            continue
+        files = [e["file"][len("bios/"):] for e in systems[key]["biosFiles"] if "zippedFile" not in e]
+        files = [f for f in files if only is None or f in only]
+        places = [os.path.join(bios, f) for f in files + FREE_FILES.get(free, [])]
+        if gameDir:
+            places += [os.path.join(gameDir, os.path.basename(f)) for f in files]
+        if files and not any(isfile(f) for f in places):
+            print(files[0])
+        return
+
 if __name__ == '__main__':
     if len(sys.argv) == 1:
         prefix = "/storage/roms"
@@ -1109,6 +1126,8 @@ if __name__ == '__main__':
         displayMissingBios(systems, checkBios(systems, prefix, False))
     elif sys.argv[1] == "--json":
         pageJson(len(sys.argv) > 2 and sys.argv[2] == "--all")
+    elif len(sys.argv) > 2 and sys.argv[1] == "--missing":
+        missingBios(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
     elif sys.argv[1] == "--createReadme":
         createReadme(systems)
     elif len(sys.argv) == 3 and sys.argv[1] == "--filter":
