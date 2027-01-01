@@ -8,6 +8,47 @@
 # before a black screen, held the power button. Its children (swaymsg, pactl) inherit this.
 renice -n -20 -p $$ >/dev/null 2>&1
 
+# One press, one action. The power button is sometimes heard twice (its
+# contact bounces, 7 to 350 ms apart in the reports), and a player before a
+# screen still black presses again. The second run found the flags of the
+# sleep already gone, put the console to sleep again over the wake under way,
+# and the black screen that was left ended in a reset (63 consoles). So a
+# press holds this lock until it has done its part, and one that comes
+# meanwhile is the same press. Taken before the profile, which alone takes a
+# second asleep. Past 10 s the holder hangs: the button works again.
+POWER_SUSPEND_ACTIVE_FLAG_FILE="/var/run/power-fake-suspend-active.flag"
+PRESS_LOCK="/var/run/archr-fake-suspend.press"
+ACTIONS_LOCK="/var/run/archr-fake-suspend.actions"
+WOKE="/var/run/archr-fake-suspend.woke"
+age_ms() {
+  local NOW=${EPOCHREALTIME/[.,]/} THEN
+  THEN=$(stat -c %.6Y "$1" 2>/dev/null) || { echo 999999; return; }
+  echo $(( (NOW - ${THEN/[.,]/}) / 1000 ))
+}
+if [ "$1" = power ]; then
+  exec 9>>"${PRESS_LOCK}"
+  if flock -n 9; then
+    touch "${PRESS_LOCK}"
+  elif [ "$(age_ms "${PRESS_LOCK}")" -lt 10000 ]; then
+    exit 0
+  fi
+  if [ -e "${POWER_SUSPEND_ACTIVE_FLAG_FILE}" ]; then
+    # Asleep for less than a second: still the press that started it.
+    [ "$(age_ms "${POWER_SUSPEND_ACTIVE_FLAG_FILE}")" -lt 1000 ] && exit 0
+    # A wake: the cores and the speed before anything else, the profile
+    # included (resume puts the player's own speed back).
+    for x in /sys/devices/system/cpu/cpu[1-9]/online; do
+      echo 1 > "${x}"
+    done 2>/dev/null
+    for x in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do
+      echo performance > "${x}"
+    done 2>/dev/null
+  # Awake for less than a second: meant for the screen that was still black.
+  elif [ "$(age_ms "${WOKE}")" -lt 1000 ]; then
+    exit 0
+  fi
+fi
+
 . /etc/profile
 
 ### Enable logging
@@ -209,33 +250,43 @@ unblock_input() {
   done
 }
 
+# A wake takes the flag away: what is left of the sleep is not done.
+still_suspending() {
+  [[ -f "${DELAY_FLAG_FILE}" ]]
+}
+
 do_suspend_actions() {
   # Turn off display
   display_off
+  still_suspending || return
 
   # Mute audio
   mute_audio
+  still_suspending || return
 
   # Set CPU / GPU governors
   powersave_governors
+  still_suspending || return
 
   # CPU core parking (if enabled)
   [[ "${ENABLE_CORE_PARKING}" == "1" ]] && park_cores
+  still_suspending || return
 
   # Block input
   block_input
+  still_suspending || return
 
   # Disable LEDs
   disable_leds
 }
 
 do_resume_actions() {
-  # The cores and the speed first: the rest (and the game) needs them.
+  # The cores first: the rest (and the game) needs them. Then the display,
+  # what the player waits for.
   [[ "${ENABLE_CORE_PARKING}" == "1" ]] && unpark_cores
-  restore_governors
-
-  # Turn on display
   display_on
+
+  restore_governors
 
   # Unmute audio
   unmute_audio
@@ -308,9 +359,15 @@ suspend() {
   ${DEBUG} && log $0 "Shutdown delay - ${DELAY} seconds"
   [[ ${CHARGING} -eq 0 ]] && ${DEBUG} && log $0 "Charging ..."
 
+  # Unlocked by hand, both: the input grabs left running inherit the files.
+  exec 8>>"${ACTIONS_LOCK}"
+  flock -w 5 8
+  flock -u 9 2>/dev/null
   if [[ "${DELAY}" -gt 0 || ${CHARGING} -eq 0 ]]; then
     do_suspend_actions
   fi
+  flock -u 8
+  still_suspending || return 0
 
   # Delay shutdown
   sleep ${DELAY}
@@ -328,15 +385,25 @@ suspend() {
 resume() {
   # Resume event - remove all flag files and kill processes
   ${DEBUG} && log $0 "Removing flags"
+  local SLEEPERS=( "${DELAY_FLAG_FILE_PATTERN}".* ) SLEEPER
   rm -f "${DELAY_FLAG_FILE_PATTERN}".*
   rm -f "${POWER_SUSPEND_ACTIVE_FLAG_FILE}"
   rm -f "${LID_CLOSED_FLAG_FILE}"
 
+  # A sleep still being put in place stops at its next step; undo it after.
+  exec 8>>"${ACTIONS_LOCK}"
+  flock -w 5 8
+
+  ${DEBUG} && log $0 "Resume - ending the sleep"
+  for SLEEPER in "${SLEEPERS[@]##*.}"; do
+    [[ "${SLEEPER}" =~ ^[0-9]+$ ]] && kill "${SLEEPER}" 2>/dev/null
+  done
+
   # Do resume actions
   do_resume_actions
-
-  ${DEBUG} && log $0 "Resume - killing ${TO_KILL} processes"
-  killall ${TO_KILL}
+  touch "${WOKE}"
+  flock -u 8
+  flock -u 9 2>/dev/null
 }
 
 # Main logic
@@ -383,11 +450,7 @@ done
 PID=$$
 DELAY_FLAG_FILE_PATTERN="/var/run/shutdown-delay.flag"
 DELAY_FLAG_FILE="${DELAY_FLAG_FILE_PATTERN}.${PID}"
-POWER_SUSPEND_ACTIVE_FLAG_FILE="/var/run/power-fake-suspend-active.flag"
 LID_CLOSED_FLAG_FILE="/var/run/lid-closed.flag"
-
-# Process to kill
-TO_KILL="archr-fake-suspend"
 
 # Lid / power button - event input device whitelist
 INPUT_WHITELIST=(
