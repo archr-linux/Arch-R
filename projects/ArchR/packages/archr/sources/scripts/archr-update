@@ -187,6 +187,8 @@
 : "${TICK:=1}"
 : "${DOWNLOAD_TRIES:=3}"
 : "${RETRY_TICKS:=5}"
+: "${SYNC_TRIES:=5}"
+: "${SYNC_TICKS:=20}"
 : "${PACMAN_CONF:=/etc/pacman.conf}"
 : "${ARCHR_UPDATE_OFFLINE_DIR:=/storage/roms/update}"
 : "${OFFLINE_WORK:=/storage/.archr-update-offline}"
@@ -531,11 +533,26 @@ sync_repo() {
     seed_local_db >>"${UPDATE_LOG}" 2>&1 ||
         fail seed "No package database for this image; reflash to update."
     ensure_key
-    if ! logged "${WORK}/sync" pacman -Sy --noconfirm --color never; then
+    local try=1 op=-Sy
+    until logged "${WORK}/sync" pacman "${op}" --noconfirm --color never; do
         net_lost "${WORK}/sync" &&
             fail network "Network connection lost." "$(last_error "${WORK}/sync")"
-        fail sync "Failed to sync repo metadata." "$(last_error "${WORK}/sync")"
-    fi
+        [ "${try}" -lt "${SYNC_TRIES}" ] && index_being_replaced "${WORK}/sync" ||
+            fail sync "Failed to sync repo metadata." "$(last_error "${WORK}/sync")"
+        logf "sync: the repository's index is being replaced (${try} of ${SYNC_TRIES}); trying again"
+        try=$((try + 1))
+        op=-Syy
+        for _ in $(seq 1 "${SYNC_TICKS}"); do
+            sleep "${TICK}"
+        done
+    done
+}
+
+# An update being published replaces archr.db and its signature one after
+# the other, and for about a minute GitHub can serve the old index with the
+# new signature, or none (404). True when $1 shows that.
+index_being_replaced() {
+    grep -qE "^error: archr: signature from .* is invalid|'archr\.db(\.sig)?' .*error: 404" "$1"
 }
 
 # Every package the upgrade brings, one per line: "name old new size file",

@@ -90,6 +90,7 @@ case "$1" in
   -Qlq) cat "${FAKE}/files-$2" 2>/dev/null ;;
   -Q) cat "${FAKE}/installed" ;;
   -Syy)
+    [ -n "${FAKE_SYNC_TORN:-}" ] && exec bash "$0" -Syy-online
     echo ":: Synchronizing package databases..."
     SERVER=$(sed -n 's#^Server = file://##p' "${CONF}")
     [ -f "${SERVER}/archr.db" ] && [ -f "${SERVER}/archr.db.sig" ] ||
@@ -102,8 +103,14 @@ case "$1" in
     # dir, its signature is checked where it is and not copied.
     mkdir -p "${PACMAN_DB}/sync" && cp "${SERVER}/archr.db" "${PACMAN_DB}/sync/archr.db"
     exit 0 ;;
-  -Sy)
+  -Sy|-Syy-online)
     echo ":: Synchronizing package databases..."
+    # FAKE_SYNC_TORN: the error of each try, one per line; the next ones work.
+    if [ -n "${FAKE_SYNC_TORN:-}" ]; then
+      echo "$1" >>"${FAKE}/syncs"
+      torn=$(sed -n "$(wc -l <"${FAKE}/syncs")p" <<<"${FAKE_SYNC_TORN}")
+      [ -n "${torn}" ] && { echo "error: ${torn}"; echo "error: failed to synchronize all databases (x)"; exit 1; }
+    fi
     [ -n "${FAKE_SYNC_FAIL:-}" ] && { echo "error: failed to synchronize all databases (unexpected error)"; exit 1; }
     [ -n "${FAKE_SYNC_NET:-}" ] && {
       echo "error: failed retrieving file 'archr.db' from github.com : Could not resolve host: github.com"
@@ -408,6 +415,20 @@ check "sync failure: reason" "$(field error <<<"${OUT}")" sync
 OUT=$(FAKE_SYNC_NET=1 run)
 check "sync without DNS: a refusal, exit 75" "$?" 75
 check "sync without DNS: reason" "$(field error <<<"${OUT}")" network
+# While an update is being published, GitHub serves the old index with the
+# new signature (or no index) for about a minute: the sync is tried again.
+SIG='archr: signature from "ArchR Master <x@example.invalid>" is invalid'
+rm -f "${TMP}/syncs"
+OUT=$(FAKE_SYNC_TORN="${SIG}"$'\n'"failed retrieving file 'archr.db' from github.com : The requested URL returned error: 404" SYNC_TICKS=1 run)
+check "index being replaced: the sync is tried again" "$? $(field error <<<"${OUT}")" "0 null"
+check "index being replaced: the tries again download it anew" "$(tr '\n' ' ' <"${TMP}/syncs")" "-Sy -Syy-online -Syy-online "
+rm -f "${TMP}/syncs"
+OUT=$(FAKE_SYNC_TORN="$(printf '%s\n' "${SIG}" "${SIG}" "${SIG}" "${SIG}" "${SIG}" "${SIG}" "${SIG}" "${SIG}")" SYNC_TICKS=1 run)
+check "signature that stays invalid: a fault, exit 1" "$? $(field error <<<"${OUT}")" "1 sync"
+check "signature that stays invalid: 5 tries" "$(wc -l <"${TMP}/syncs")" 5
+rm -f "${TMP}/syncs"
+OUT=$(FAKE_SYNC_TORN="some other error" SYNC_TICKS=1 run)
+check "another sync error: one try" "$? $(wc -l <"${TMP}/syncs")" "1 1"
 exec 8>>"${TMP}/run/archr-update.lock"
 flock -n 8
 OUT=$(run)
