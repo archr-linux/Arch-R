@@ -27,7 +27,9 @@ set -o pipefail
 #   hotkey.exit.enabled=1               running emulator (/tmp/.process-kill-data;
 #                                       "@port" closes a port, archr-port-stop);
 #                                       an app opened from the launcher
-#                                       closes without the modifier, app_exit);
+#                                       closes without the modifier, app_exit;
+#                                       a port too, with the two held alone
+#                                       3 s, port_exit_start);
 #                                       unset, the pair comes from the older
 #                                       key.hotkey.b / key.hotkey.c
 #
@@ -568,6 +570,33 @@ app_exit() {
   esac
 }
 
+# Select + Start held alone PORT_EXIT_HOLD seconds close a port: pressed for
+# a moment they may be the port's, but held they were people who did not
+# know of L1 and, stuck, reset the console. Letting one go, or any other
+# button, calls it off.
+: "${PORT_EXIT_HOLD:=3}"
+PORT_EXIT_TIMER=""
+port_runs() {
+  [ -e "${CURRENT_GAME}" ] && [ "$(cat "${KILL_DATA}" 2>/dev/null)" = "@port" ]
+}
+port_exit_stop() {
+  [ -n "${PORT_EXIT_TIMER}" ] || return 0
+  kill "${PORT_EXIT_TIMER}" 2>/dev/null
+  wait "${PORT_EXIT_TIMER}" 2>/dev/null
+  PORT_EXIT_TIMER=""
+}
+port_exit_start() {
+  port_exit_stop
+  port_runs || return 0
+  (
+    sleep "${PORT_EXIT_HOLD}"
+    port_runs || exit 0
+    ${DEBUG} && log "$0" "Select + Start held: closing the port"
+    execute_kill
+  ) &
+  PORT_EXIT_TIMER=$!
+}
+
 execute_action() {
   ${DEBUG} && log $0 "${1}|${FN_A_PRESSED}|${FN_B_PRESSED}|${DPAD_UP_PRESSED}|${DPAD_DOWN_PRESSED}|${DPAD_RIGHT_PRESSED}|${DPAD_LEFT_PRESSED}"
   if [ "${FN_A_PRESSED}" = true ] && [ "${FN_B_PRESSED}" = true ]; then
@@ -843,6 +872,7 @@ watch_inputs | grep --line-buffered "EV_KEY\|EV_SW\|error reading" | while next_
       VOLUME_UP_PRESSED=false VOLUME_DOWN_PRESSED=false
       SWITCHER_ARMED=false
       report_reset
+      port_exit_stop
       continue
     fi
     case ${line} in
@@ -971,6 +1001,8 @@ watch_inputs | grep --line-buffered "EV_KEY\|EV_SW\|error reading" | while next_
     esac
 
     # Hotkey logic
+    # (Both events below start the count again when they are the pair.)
+    [ -z "${PORT_EXIT_TIMER}" ] || { [[ "${line}" =~ ${PRESS} ]] && port_exit_stop; }
     case ${line} in
       (${FUNCTION_HOTKEY_A_EVENT})
         if [[ "${line}" =~ ${PRESS} ]]; then
@@ -986,13 +1018,17 @@ watch_inputs | grep --line-buffered "EV_KEY\|EV_SW\|error reading" | while next_
           ${DEBUG} && log $0 "${FUNCTION_HOTKEY_B_EVENT}: Pressed"
           HOTKEY_B_PRESSED=true
           # A and C also pressed: close what runs (an app without A too).
-          if [ "${HOTKEY_C_PRESSED}" = true ] && ${HOTKEY_EXIT_ENABLED} &&
-             { [ "${HOTKEY_A_PRESSED}" = true ] || app_exit; }; then
-            execute_kill
+          if [ "${HOTKEY_C_PRESSED}" = true ] && ${HOTKEY_EXIT_ENABLED}; then
+            if [ "${HOTKEY_A_PRESSED}" = true ] || app_exit; then
+              execute_kill
+            else
+              port_exit_start
+            fi
           fi
         elif [[ "${line}" =~ ${RELEASE} ]]; then
           ${DEBUG} && log $0 "${FUNCTION_HOTKEY_B_EVENT}: Released"
           HOTKEY_B_PRESSED=false
+          port_exit_stop
         fi
       ;;
       (${FUNCTION_HOTKEY_C_EVENT})
@@ -1000,13 +1036,17 @@ watch_inputs | grep --line-buffered "EV_KEY\|EV_SW\|error reading" | while next_
           ${DEBUG} && log $0 "${FUNCTION_HOTKEY_C_EVENT}: Pressed"
           HOTKEY_C_PRESSED=true
           # A and B also pressed: close what runs (an app without A too).
-          if [ "${HOTKEY_B_PRESSED}" = true ] && ${HOTKEY_EXIT_ENABLED} &&
-             { [ "${HOTKEY_A_PRESSED}" = true ] || app_exit; }; then
-            execute_kill
+          if [ "${HOTKEY_B_PRESSED}" = true ] && ${HOTKEY_EXIT_ENABLED}; then
+            if [ "${HOTKEY_A_PRESSED}" = true ] || app_exit; then
+              execute_kill
+            else
+              port_exit_start
+            fi
           fi
         elif [[ "${line}" =~ ${RELEASE} ]]; then
           ${DEBUG} && log $0 "${FUNCTION_HOTKEY_C_EVENT}: Released"
           HOTKEY_C_PRESSED=false
+          port_exit_stop
         fi
       ;;
       (${FUNCTION_HOTKEY_DPAD_UP_EVENT}|${FUNCTION_HOTKEY_HAT_UP_EVENT})
