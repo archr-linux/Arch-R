@@ -51,7 +51,12 @@ parents() {
 script_pid() {
   local pid arg dir
   local kids
-  kids=$(awk -v p="${RUNNER}" '$2 == p {print $1}' <<<"${TREE}")
+  # Not the runner's own copies: a command it waits for in the background
+  # ("a && b &", the time played) is a fork with the runner's arguments, the
+  # ROM among them, and it was closed in the port's place.
+  kids=$(awk -v p="${RUNNER}" '$2 == p {print $1}' <<<"${TREE}" | while read -r pid; do
+    cmp -s "${PROC}/${RUNNER}/cmdline" "${PROC}/${pid}/cmdline" || echo "${pid}"
+  done)
   for pid in ${kids}; do
     while IFS= read -r -d '' arg; do
       [ "${arg}" = "${ROM}" ] && { echo "${pid}"; return 0; }
