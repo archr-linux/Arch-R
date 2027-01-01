@@ -1,0 +1,28 @@
+backend/libinput: read the devices found again when the session resumes
+
+libinput_resume() opens the devices again and queues a DEVICE_ADDED for
+each, but does not make the context's fd readable: they stay in the queue
+until one of them has an event. On a PC any key does it. A handheld's pad
+is not a libinput device (only the power and volume keys are), so after a
+port took the screen (a virtual terminal of its own) and gave it back, sway
+had no keyboard, no window had the keyboard's focus, and SDL ignored the
+pad in the launcher and in every game until the volume was pressed.
+
+--- a/backend/libinput/backend.c
++++ b/backend/libinput/backend.c
+@@ -169,7 +169,14 @@
+ 	}
+ 
+ 	if (session->active) {
+-		libinput_resume(backend->libinput_context);
++		if (libinput_resume(backend->libinput_context) != 0) {
++			wlr_log(WLR_ERROR, "Failed to resume libinput");
++			return;
++		}
++		// The devices found again are queued, and the fd is readable only
++		// when one of them has an event: read them now, as at the start.
++		handle_libinput_readable(libinput_get_fd(backend->libinput_context),
++			WL_EVENT_READABLE, backend);
+ 	} else {
+ 		libinput_suspend(backend->libinput_context);
+ 	}
