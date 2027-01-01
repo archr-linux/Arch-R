@@ -5,6 +5,33 @@
 
 source /etc/profile
 
+# This is a display for the Dirtywave M8, a music tracker, on the USB port.
+# Without one m8c only shows a spinning cube, and Select + Start, which are
+# keys of the M8, do not close it: people who opened it to see what it is
+# reset the console. So without an M8 it says so and goes back.
+m8_connected() {
+  local dev
+  for dev in /sys/bus/usb/devices/*/idVendor; do
+    [ "$(cat "${dev}" 2>/dev/null)" = "16c0" ] || continue
+    case "$(cat "${dev%idVendor}idProduct" 2>/dev/null)" in
+      048a|048b) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+if ! m8_connected; then
+  case "$(get_setting system.language)" in
+    pt*) archr-toast info errors "O M8C precisa de um Dirtywave M8" "Ligue o M8 na porta USB e abra de novo." ;;
+    es*) archr-toast info errors "M8C necesita un Dirtywave M8" "Conecta el M8 al puerto USB y ábrelo de nuevo." ;;
+    ru*) archr-toast info errors "Для M8C нужен Dirtywave M8" "Подключите M8 к порту USB и откройте снова." ;;
+    de*) archr-toast info errors "M8C braucht einen Dirtywave M8" "M8 am USB-Anschluss anschließen und erneut öffnen." ;;
+    zh*) archr-toast info errors "M8C 需要 Dirtywave M8" "请将 M8 连接到 USB 接口后重新打开。" ;;
+    *) archr-toast info errors "M8C needs a Dirtywave M8" "Connect the M8 to the USB port and open it again." ;;
+  esac
+  exit 0
+fi
+
 set_kill set "-9 m8c"
 
 M8C_DIR="/storage/.local/share/m8c"
