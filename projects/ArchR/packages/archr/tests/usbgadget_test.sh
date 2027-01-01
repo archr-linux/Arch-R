@@ -67,7 +67,11 @@ kill "$pid" 2>/dev/null
 while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
 rm -f "$T/unit-$2"'
 tool "${T}/bin/udevadm" ':'
-tool "${R}/usr/bin/wifictl" 'echo "wifictl $*" >>"$T/calls"'
+# $T/slow: as on a board whose adapter never comes back behind the mux.
+tool "${R}/usr/bin/wifictl" '
+echo "wifictl $*" >>"$T/calls"
+[ "$1" = enable ] && [ -e "$T/slow" ] && /usr/bin/sleep 4
+echo "wifictl $* done" >>"$T/calls"'
 # A lease from $T/lease (lines of env assignments), or no answer at all.
 tool "${R}/usr/sbin/udhcpc" '
 echo "udhcpc $*" >>"$T/calls"
@@ -132,7 +136,7 @@ echo "${LEASE}" >"${T}/lease"
 carrier 1
 wait_for "lease: online" '[ "$(field link)" = online ]'
 check "lease: address from the PC" '[ "$(field address)" = 192.168.137.42 ]'
-check "lease: Wi-Fi held off" '[ "$(field wifi)" = held ] && [ "$(calls "wifictl disable")" = 1 ]'
+check "lease: Wi-Fi held off" '[ "$(field wifi)" = held ] && [ "$(calls "wifictl disable$")" = 1 ]'
 check "lease: default route through the PC" 'grep -q "route replace default via 192.168.137.1 dev gadget metric 100" "${T}/calls"'
 check "lease: DNS to resolved, not resolv.conf" 'grep -q "resolvectl dns gadget 192.168.137.1" "${T}/calls"'
 check "lease: no local DHCP server" '[ "$(calls "udhcpd ")" = 0 ]'
@@ -140,7 +144,7 @@ check "lease: no local DHCP server" '[ "$(calls "udhcpd ")" = 0 ]'
 carrier 0
 wait_for "unplugged: waiting" 'seen waiting && [ "$(field link)" = waiting ]'
 wait_for "unplugged: Wi-Fi back on and reconnecting" \
-  '[ "$(field wifi)" = free ] && [ "$(calls "wifictl enable")" = 1 ] && [ "$(calls "^wifictl connect")" = 1 ]'
+  '[ "$(field wifi)" = free ] && [ "$(calls "wifictl enable$")" = 1 ] && [ "$(calls "^wifictl connect$")" = 1 ]'
 check "unplugged: DNS reverted" 'grep -q "resolvectl revert gadget" "${T}/calls"'
 check "unplugged: no address left" '[ -z "$(field address)" ]'
 
@@ -151,12 +155,26 @@ wait_for "no sharing: falls back to the network mode" '[ "$(field link)" = fallb
 check "no sharing: fixed address" '[ "$(field address)" = 169.254.170.2 ]'
 check "no sharing: local DHCP server" '[ "$(calls "udhcpd -S")" = 1 ]'
 check "no sharing: Wi-Fi stays off while the PC is there" \
-  '[ "$(field wifi)" = held ] && [ "$(calls "wifictl enable")" = 1 ]'
+  '[ "$(field wifi)" = held ] && [ "$(calls "wifictl enable$")" = 1 ]'
+
+# Sharing turned on in the PC later, with the cable still in: the console
+# goes on asking, and the fixed address and its DHCP server give way.
+server=$(cat "${R}/var/run/udhcpd.pid")
+sleep 3
+check "still no sharing: fixed address kept while asking" '[ "$(field address)" = 169.254.170.2 ] && [ "$(field link)" = fallback ]'
+echo "${LEASE}" >"${T}/lease"
+wait_for "sharing turned on later: online without replugging" '[ "$(field link)" = online ] && [ "$(field address)" = 192.168.137.42 ]'
+check "sharing turned on later: local DHCP server stopped" '! kill -0 "${server}" 2>/dev/null'
+check "sharing turned on later: Wi-Fi still held" '[ "$(field wifi)" = held ]'
+flushes=$(calls "ip -4 address flush"); : >"${T}/lease"
+kill "$(cat "${R}/run/usbgadget/udhcpc.pid")"
+wait_for "that lease lost: falls back again" '[ "$(field link)" = fallback ]'
+check "that lease lost: its address is gone before the fixed one" '[ "$(calls "ip -4 address flush")" -gt "${flushes}" ] && [ "$(field address)" = 169.254.170.2 ]'
 
 # Plugged again with sharing on, and the user had Wi-Fi off: it stays off.
 carrier 0
 wait_for "unplugged after no sharing: Wi-Fi back" \
-  'seen waiting && [ "$(field wifi)" = free ] && [ "$(calls "wifictl enable")" = 2 ]'
+  'seen waiting && [ "$(field wifi)" = free ] && [ "$(calls "wifictl enable$")" = 2 ]'
 echo 0 >"${T}/wifi.enabled"
 echo "${LEASE}" >"${T}/lease"
 carrier 1
@@ -175,7 +193,7 @@ rm -f "${T}/lose"
 gadget disabled >/dev/null 2>&1
 wait_for "disabled: supervisor gone" '! pgrep -f "${SCRIPT} supervise" >/dev/null'
 check "disabled: Wi-Fi not held" '[ ! -e "${R}/run/usbgadget/wifi-held" ]'
-check "disabled: Wi-Fi off stays off" '[ "$(calls "wifictl enable")" = 2 ]'
+check "disabled: Wi-Fi off stays off" '[ "$(calls "wifictl enable$")" = 2 ]'
 check "disabled: state file keeps the net choice" \
   'grep -qx USB_MODE=disabled "${R}/storage/.cache/usbgadget/usbgadget.conf" && grep -qx USB_NET=internet "${R}/storage/.cache/usbgadget/usbgadget.conf"'
 
@@ -219,6 +237,14 @@ check "prepare: NCM with its OS descriptor served" \
 check "prepare: the PC sees ArcherOS as the maker (os-release keeps OS_NAME=ArchR)" \
   '[ "$(cat "${CFG}/cdc/strings/0x409/manufacturer")" = ArcherOS ]'
 
+# The kernel refuses a bcdDevice with a hex letter in it.
+bcd() { grep -qxE '0x[0-9]{4}' "${CFG}/$1/bcdDevice"; }
+# Windows keeps the driver it chose by product and serial.
+identity() { echo "$(cat "${CFG}/$1/idProduct") $(cat "${CFG}/$1/strings/0x409/serialnumber")"; }
+check "prepare: device releases are valid BCD" 'bcd cdc && bcd mtp'
+check "prepare: file transfer and network are different devices to the PC" '[ "$(identity cdc)" != "$(identity mtp)" ]'
+ncm_identity=$(identity cdc); ncm_release=$(cat "${CFG}/cdc/bcdDevice")
+
 gadget network >/dev/null 2>&1
 check "network: started" '[ $? = 0 ]'
 wait_for "network: fixed address, no supervisor" \
@@ -230,21 +256,23 @@ check "network to internet: supervisor launched as a unit" 'grep -q "systemd-run
 wait_for "network to internet: online, Wi-Fi held" '[ "$(field link)" = online ] && [ "$(field wifi)" = held ]'
 check "network to internet: local DHCP server stopped" '! kill -0 "${udhcpd}" 2>/dev/null'
 
-offs=$(calls "wifictl disable"); ons=$(calls "wifictl enable")
+offs=$(calls "wifictl disable$"); ons=$(calls "wifictl enable$")
 gadget compat 1 >/dev/null 2>&1
 check "compat on: done" '[ $? = 0 ]'
 check "compat on: RNDIS gadget" \
   '[ -d "${CFG}/cdc/functions/rndis.usb0" ] && [ ! -d "${CFG}/cdc/functions/ncm.usb0" ] && [ "$(cat "${CFG}/cdc/bDeviceClass")" = 0xEF ] && [ "$(cat "${CFG}/cdc/functions/rndis.usb0/os_desc/interface.rndis/compatible_id")" = RNDIS ]'
+check "compat on: the release is valid BCD, and not the one of NCM" 'bcd cdc && [ "$(cat "${CFG}/cdc/bcdDevice")" != "${ncm_release}" ]'
+check "compat on: a device of its own to the PC" '[ "$(identity cdc)" != "${ncm_identity}" ]'
 wait_for "compat on: internet again, compat reported" '[ "$(field link)" = online ] && [ "$(field compat)" = 1 ] && unit_up'
 check "compat on: Wi-Fi never toggled" \
-  '[ "$(calls "wifictl disable")" = "${offs}" ] && [ "$(calls "wifictl enable")" = "${ons}" ] && [ "$(field wifi)" = held ]'
+  '[ "$(calls "wifictl disable$")" = "${offs}" ] && [ "$(calls "wifictl enable$")" = "${ons}" ] && [ "$(field wifi)" = held ]'
 
 touch "${T}/no-ncm" "${T}/no-rndis"
 gadget compat 0 >/dev/null 2>&1
 check "compat with no gadget possible: exit 4" '[ $? = 4 ]'
 check "compat with no gadget possible: function off" \
   'grep -qx USB_MODE=disabled "${R}/storage/.cache/usbgadget/usbgadget.conf" && [ ! -d "${CFG}/cdc" ] && ! unit_up'
-wait_for "compat with no gadget possible: Wi-Fi back" '[ "$(field wifi)" = free ] && [ "$(calls "wifictl enable")" = $((ons + 1)) ]'
+wait_for "compat with no gadget possible: Wi-Fi back" '[ "$(field wifi)" = free ] && [ "$(calls "wifictl enable$")" = $((ons + 1)) ]'
 rm -f "${T}/no-ncm" "${T}/no-rndis"
 
 gadget compat 0 >/dev/null 2>&1
@@ -252,14 +280,27 @@ check "compat off while off: NCM rebuilt" '[ $? = 0 ] && [ -d "${CFG}/cdc/functi
 gadget internet >/dev/null 2>&1
 wait_for "internet again: online" '[ "$(field link)" = online ] && [ "$(field wifi)" = held ]'
 
+# Wi-Fi slow to come back (no adapter) does not hold the USB function, and
+# the internet mode that starts meanwhile keeps it off.
+touch "${T}/slow"
+t0=$(date +%s%N)
+gadget network >/dev/null 2>&1
+took=$(( ($(date +%s%N) - t0) / 1000000 ))
+check "slow Wi-Fi: leaving internet does not wait for it (${took} ms)" '[ "${took}" -lt 3000 ]'
+gadget internet >/dev/null 2>&1
+wait_for "slow Wi-Fi: internet again, online" '[ "$(field link)" = online ] && [ "$(field wifi)" = held ]'
+sleep 5
+check "slow Wi-Fi: held off in the end" '[ "$(grep "^wifictl [a-z]* done" "${T}/calls" | tail -n 1)" = "wifictl disable done" ]'
+rm -f "${T}/slow"
+
 # Two stops at once: one release of Wi-Fi, nothing left running.
-ons=$(calls "wifictl enable")
+ons=$(calls "wifictl enable$")
 gadget disabled >/dev/null 2>&1 &
 first=$!
 gadget disabled >/dev/null 2>&1 &
 wait "${first}" "$!"
 check "concurrent stop: supervisor gone" '! unit_up && ! pgrep -f "${SCRIPT} supervise" >/dev/null'
-check "concurrent stop: Wi-Fi released once" '[ "$(field wifi)" = free ] && [ "$(calls "wifictl enable")" = $((ons + 1)) ]'
+check "concurrent stop: Wi-Fi released once" '[ "$(field wifi)" = free ] && [ "$(calls "wifictl enable$")" = $((ons + 1)) ]'
 wait_for "concurrent stop: function off" '[ "$(field mode)" = disabled ]'
 
 
