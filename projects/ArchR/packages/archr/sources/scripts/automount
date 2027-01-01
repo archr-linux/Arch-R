@@ -20,6 +20,9 @@
 #   automount eject        unmount the card now; 0 done, 1 busy, 2 no card
 #   automount remove DEV   udev: DEV was pulled out, lazy unmount
 #   automount unify 0|1    save unified storage and apply it now; 1 failed
+#   automount portmaster   bind PortMaster on the card's ports (runemu.sh,
+#                          once SD1's exists: a new system makes it at the
+#                          first port)
 #   automount themes       show the launcher's themes as roms/themes now
 #                          (each run above does it as well)
 #
@@ -117,6 +120,35 @@ publish() {
   mkdir -p "${RUN}"
   ln -sfn "$(card_roms)" "${ROMS2}"
   log $0 "Second card ROMs at $(card_roms)"
+}
+
+# Ports kept on the card find PortMaster in their own ports folder when
+# their header says so ("$PORTS_DIR/PortMaster", or ArkOS's /roms2 layout):
+# a copy left there from another system lacks what ours has (Broforce died
+# on "pm_finish: command not found"), and none at all fails as well. As in
+# /opt/system/Tools (runemu.sh), PortMaster is always Arch R's: SD1's is
+# bound over <card ports>/PortMaster while the card is in. The card's own
+# copy stays untouched under it. The source is SD1's real folder, never the
+# union (a branch bound onto the union itself would loop).
+sd1_portmaster() {
+  if unified; then echo "${SD1_BRANCH}/ports/PortMaster"; else echo "${MS_PATH}/ports/PortMaster"; fi
+}
+bind_portmaster() {
+  local src pm
+  src=$(sd1_portmaster)
+  [ -d "${src}" ] || return 0
+  for pm in $(printf '%s\n' "${EXTERNAL}/ports/PortMaster" "$(card_roms)/ports/PortMaster" | sort -u); do
+    [ -d "${pm%/*}" ] || continue
+    [ -n "$(mounted_at "${pm}")" ] && continue
+    mkdir -p "${pm}" 2>/dev/null || continue
+    mount --bind "${src}" "${pm}" && log $0 "PortMaster bound on ${pm}"
+  done
+}
+unbind_portmaster() {
+  local pm
+  for pm in $(awk -v p="${EXTERNAL}/" 'index($2, p) == 1 && $2 ~ /\/ports\/PortMaster$/ { print $2 }' "${PROC}/mounts"); do
+    umount ${1} "${pm}" 2>/dev/null
+  done
 }
 
 # The launcher's own themes (THEMES, on STORAGE) shown as roms/themes, where
@@ -259,6 +291,7 @@ separate() {
 apply() {
   mkdir -p "${RUN}"
   ln -sfn "$(card_roms)" "${CARD2}"
+  bind_portmaster
   if [ "$(get_setting system.merged.storage)" = 1 ]
   then
     unify && { bind_themes; return 0; }
@@ -301,6 +334,7 @@ release() {
   [ -z "${1}" ] || [ "${1}" = "${device}" ] || return 0
   rm -f "${ROMS2}" "${CARD2}" "${ERRORS}"
   separate
+  unbind_portmaster "${2}"
   umount ${2} "${EXTERNAL}" || return 1
   log $0 "Released ${device}."
 }
@@ -355,12 +389,17 @@ create_game_dirs() {
   key=$(game_dirs_key "${conf}")
   [ "$(cat "${GAME_DIRS_MARK}" 2>/dev/null)" = "${key}" ] && return 0
   log $0 "Creating game directories."
-  systemd-tmpfiles --create "${conf}" >/dev/null 2>&1
-  local rc=$?
+  # A folder that cannot be made (a file where it goes, a card that went
+  # read-only) fails only that line: tmpfiles makes the rest and exits 73.
+  # That is no reason to fail the whole mount service, as it did since the
+  # mark came in (archr 68), nor to walk the list again every boot.
+  systemd-tmpfiles --create "${conf}" >/dev/null 2>&1 ||
+    log $0 "Some game folders could not be created (systemd-tmpfiles $?)."
   # roms/themes is a 0777 line: through the bind it would open the
   # launcher's themes to a module's user (granted the ROMs folder).
   themes_bound && chmod 0755 "${THEMES}" 2>/dev/null
-  [ "${rc}" = 0 ] && mkdir -p "${GAME_DIRS_MARK%/*}" && echo "${key}" >"${GAME_DIRS_MARK}"
+  mkdir -p "${GAME_DIRS_MARK%/*}" && echo "${key}" >"${GAME_DIRS_MARK}"
+  return 0
 }
 
 mount_card() {
@@ -461,6 +500,10 @@ case "${1}" in
   unify)
     set_unified "${2}"
     exit $?
+  ;;
+  portmaster)
+    [ -n "$(mounted_at "${EXTERNAL}")" ] && bind_portmaster
+    exit 0
   ;;
   themes)
     bind_themes

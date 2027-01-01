@@ -128,7 +128,6 @@ themes_shown() {
     '$2 == r { u = NR } $2 == t { b = NR; src = $1 } END { exit !(b > u && src == s) }' "${TMP}/proc/mounts"
 }
 
-
 bash -n "${SCRIPT}" && echo "ok   bash -n" || { echo "FAIL bash -n"; FAILED=1; }
 
 # Only the system card.
@@ -137,6 +136,22 @@ run
 check "no second card: nothing mounted but the themes" '! not_themes && ! [ -e "${LINK}" ]'
 check "no second card: /storage/roms untouched" '! mounted "${STORAGE}/roms" && [ -f "${STORAGE}/roms/snes/Internal.sfc" ]'
 check "no second card: no roms/ made in games-external" '! [ -e "${EXT}/roms" ]'
+
+# A game folder that cannot be made (systemd-tmpfiles exits 73, as on a
+# Soysauce whose card had a file where a folder goes) is logged; the
+# service still succeeds and the list is not walked again every boot.
+setup
+export AUTOMOUNT_DIRS_CONF="${TMP}/system-dirs.conf"
+echo 'd /storage/roms/snes 0755 root root - -' >"${AUTOMOUNT_DIRS_CONF}"
+tool systemd-tmpfiles 'echo "tmpfiles $*" >>"$T/calls"; exit 73'
+run
+rc=$?
+check "game folders failing: automount still exits 0" '[ "${rc}" = 0 ]'
+check "game folders failing: the failure is logged" 'grep -q "Some game folders could not be created" "${TMP}/log"'
+run
+check "game folders failing: not retried on the next boot" '[ "$(grep -c "^tmpfiles" "${TMP}/calls")" = 1 ]'
+tool systemd-tmpfiles ':'
+unset AUTOMOUNT_DIRS_CONF
 
 # dArkOS layout: exFAT, systems at the card root.
 setup exfat 62000000 "snes/Mario (Ü).sfc" "gb/Tetris.gb"
@@ -323,6 +338,37 @@ run
 check "card2 link kept while unified" '[ "$(readlink "${TMP}/run/card2")" = "${EXT}/roms" ] && ! [ -e "${TMP}/run/roms2" ]'
 run eject
 check "card2 link removed on eject" '! [ -L "${TMP}/run/card2" ]'
+
+# PortMaster in the card's ports folder: always SD1's, bound while the card is in.
+setup exfat 62000000 "ports/Broforce/x" "ports/PortMaster/funcs.txt"
+mkdir -p "${STORAGE}/roms/ports/PortMaster"
+run
+check "card ports: SD1's PortMaster bound over the card's copy" 'called "mount --bind ${STORAGE}/roms/ports/PortMaster ${EXT}/ports/PortMaster" && mounted "${EXT}/ports/PortMaster"'
+run
+check "card ports: bound once" '[ "$(grep -c -- "--bind ${STORAGE}/roms/ports/PortMaster" "${TMP}/calls")" -eq 1 ]'
+run eject
+check "eject: the PortMaster bind goes before the card" '! mounted "${EXT}/ports/PortMaster" && ! mounted "${EXT}" && [ "$(call_line "umount ${EXT}/ports/PortMaster")" -lt "$(call_line "umount ${EXT}\$")" ]'
+setup exfat 62000000 "roms/ports/x/x"
+mkdir -p "${STORAGE}/roms/ports/PortMaster"
+run
+check "card roms/ports without PortMaster: folder made and bound" 'mounted "${EXT}/roms/ports/PortMaster" && ! [ -e "${EXT}/ports" ]'
+MERGED=1 setup exfat 62000000 "roms/ports/x/x"
+mkdir -p "${STORAGE}/roms/ports/PortMaster"
+run
+check "unified: bound from SD1 itself, before the union" 'called "mount --bind ${STORAGE}/roms/ports/PortMaster ${EXT}/roms/ports/PortMaster" && [ "$(call_line "mount --bind ${STORAGE}/roms/ports")" -lt "$(call_line mergerfs)" ]'
+setup exfat 62000000 "ports/x/x"
+run
+check "SD1 without PortMaster yet: nothing bound" '! binds'
+mkdir -p "${STORAGE}/roms/ports/PortMaster"
+run portmaster
+check "automount portmaster: bound once SD1 has it" 'mounted "${EXT}/ports/PortMaster"'
+run eject
+run portmaster
+check "automount portmaster without a card: nothing" '[ "$(binds | grep -c PortMaster)" -eq 1 ]'
+setup exfat 62000000 "snes/A.sfc"
+mkdir -p "${STORAGE}/roms/ports/PortMaster"
+run
+check "no ports on the card: nothing made, nothing bound" '! [ -e "${EXT}/ports" ] && ! binds'
 
 # Automount off: never mounts.
 setup exfat 62000000 "snes/A.sfc"

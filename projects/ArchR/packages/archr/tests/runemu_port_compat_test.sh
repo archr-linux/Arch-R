@@ -337,4 +337,10 @@ echo "${sha}" >"${ARCHR_COMPAT_STATE}/rt.squashfs.sha256"
 port_compat_ready "${PORTS}/Apt.sh"
 check "ready: installed" "$?" 0
 
+# The runtime's libpipewire (1.4) crashes with Arch R's modules (1.2).
+check "sound: no PipeWire module of Arch R in the runtime" \
+  "$(grep -c 'PIPEWIRE_MODULE_DIR=' "${TOOL}")" 0
+check "sound: OpenAL goes by pipewire-pulse" \
+  "$(grep -c 'ALSOFT_DRIVERS=${ALSOFT_DRIVERS:-pulse,alsa}' "${TOOL}")" 1
+
 exit "${FAILED}"
