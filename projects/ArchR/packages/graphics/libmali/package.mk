@@ -148,7 +148,9 @@ post_makeinstall_target() {
   # What gpudriver binds over the blob on panfrost (/usr/lib32 on the arm pass).
   local STUB_DIR="/usr/lib"
   [ "${ARCH}" = "arm" ] && STUB_DIR="/usr/lib32"
-  sh "${PKG_DIR}/scripts/mesa-stub.sh" "${CC}" "${STUB_DIR}" "${INSTALL}${STUB_DIR}/mali-mesa/libmali.so.1"
+  # Not ${CC}: in a meson package that is the build machine's compiler.
+  sh "${PKG_DIR}/scripts/mesa-stub.sh" "${TARGET_PREFIX}gcc" "${STUB_DIR}" \
+    "${INSTALL}${STUB_DIR}/mali-mesa/libmali.so.1" "${INSTALL}${STUB_DIR}/libmali.so.1" || die "libmali: no Mesa stand-in"
   # S922X - mali vulkan libs need moving
   if [ "${DEVICE}" = "S922X" ] && [ "${ARCH}" = "aarch64" ]; then
     mv "${INSTALL}"/usr/lib/mali/libMaliVulkan.* "${INSTALL}"/usr/lib/

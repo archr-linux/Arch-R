@@ -30,4 +30,11 @@ cc "${tmp}/m.c" -o "${tmp}/m" -ldl
 mkdir "${tmp}/shim"; ln -s "${tmp}/out/libmali.so.1" "${tmp}/shim/libEGL.so.1"
 LD_LIBRARY_PATH="${tmp}/shim" "${tmp}/m"; rc=$?
 check "a libEGL.so.1 link to it gives the system's eglGetDisplay" '[ "${rc}" = 42 ]'
+# ${CC} is the build machine's compiler in a meson package: a stand-in for
+# another machine than the blob's must stop the build.
+printf '\177ELF\002\001\001\0\0\0\0\0\0\0\0\0\003\0\377\0' >"${tmp}/other"
+check "stops when the blob is for another machine" \
+  '! sh "${here}/../scripts/mesa-stub.sh" cc "${tmp}/sys" "${tmp}/o2/libmali.so.1" "${tmp}/other" 2>/dev/null'
+check "goes on when it is the same machine" \
+  'sh "${here}/../scripts/mesa-stub.sh" cc "${tmp}/sys" "${tmp}/o3/libmali.so.1" "${tmp}/sys/libEGL.so.1"'
 exit "${fail}"
