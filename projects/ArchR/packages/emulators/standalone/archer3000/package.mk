@@ -7,7 +7,7 @@
 # by ArcherOS paths and per-launch frame skip / FPS controls.
 PKG_NAME="archer3000"
 PKG_VERSION="facf1f401c5fe1cf56c66463352c80ec1f2f7419" # PPSSPP v2.0.2
-PKG_REV="5"
+PKG_REV="6"
 PKG_SITE="https://github.com/hrydgard/ppsspp"
 PKG_URL="${PKG_SITE}.git"
 PKG_LICENSE="GPLv2"

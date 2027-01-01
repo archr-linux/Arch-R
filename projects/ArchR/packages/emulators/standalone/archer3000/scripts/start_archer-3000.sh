@@ -62,6 +62,21 @@ if [ ! -e "$SYSTEM/.archr-ff-v1" ] &&
   python3 /usr/libexec/archer-3000/migrate-ff.py "$SYSTEM/controls.ini" || echo 'fast-forward migration failed' >&2
 fi
 
+# Select+Start quits the game, but 300 seconds after the last save PPSSPP asks
+# first, and pressing the pair again does not answer: people thought the game
+# was stuck and reset the console. Once, a config still on that default stops
+# asking, the per-game ones too; a time the player chose stays.
+if [ ! -e "$SYSTEM/.archr-exit-ask-v1" ]; then
+  if ! grep -q '^AskForExitConfirmationAfterSeconds =' "$INI"; then
+    sed -i '0,/\[General\]/s//&\nAskForExitConfirmationAfterSeconds = 0/' "$INI"
+  fi
+  for ini in "$INI" "$SYSTEM"/*_ppsspp.ini; do
+    [ -f "$ini" ] || continue
+    sed -i 's/^AskForExitConfirmationAfterSeconds = 300\r\{0,1\}$/AskForExitConfirmationAfterSeconds = 0/' "$ini"
+  done
+  touch "$SYSTEM/.archr-exit-ask-v1"
+fi
+
 GAME=${1##*/}
 PLATFORM=${2##*/}
 setting() { get_setting "$1" "$PLATFORM" "$GAME"; }
