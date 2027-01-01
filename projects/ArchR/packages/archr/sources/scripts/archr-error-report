@@ -687,6 +687,17 @@ game() {
   queue "${SIGNATURE}" build "$@"
 }
 
+# The processes with the screen (/dev/dri/card*) open.
+display_holders() {
+  local pid dir
+  ls -l "${ROOT}"/proc/[0-9]*/fd 2>/dev/null |
+    awk '/:$/ { n = split($0, d, "/"); pid = d[n - 1] } / -> \/dev\/dri\/card/ && !seen[pid]++ { print pid }' |
+    while read -r pid; do
+      dir="${ROOT}/proc/${pid}"
+      echo "${pid} (parent $(awk '/^PPid:/ { print $2 }' "${dir}/status" 2>/dev/null), $(sed -n 's/^0:://p' "${dir}/cgroup" 2>/dev/null)): $(tr '\0' ' ' <"${dir}/cmdline" 2>/dev/null | sed 's/ $//' | cut -c1-160)"
+    done
+}
+
 unit() {
   local name=$1 show
   case "${name}" in
@@ -723,6 +734,16 @@ unit() {
     if [ "${name}" = archr-update.service ]; then
       section "archr-update.log (last 120 lines)"
       tail -n 120 "${ROOT}/storage/.config/archr-update.log" 2>/dev/null
+    fi
+    # sway writes why it stopped only to its own log (a clone whose screen
+    # was held by something else, 2027-01-01: five starts, no reason).
+    if [ "${name}" = sway.service ]; then
+      section "sway.log (last 60 lines)"
+      tail -n 60 "${ROOT}/var/log/sway.log" 2>/dev/null
+      section "display held by (pid, parent, unit, command)"
+      display_holders
+      section "journal of seatd.service (last 20 lines)"
+      run journalctl -u seatd.service -n 20 --no-pager -q -o short-monotonic
     fi
   }
   SIGNATURE=$(errors <<<"${JOURNAL}" | tail -n 3 | sign unit "${name}" "$(sed -n 's/^Result=//p' <<<"${show}")")
