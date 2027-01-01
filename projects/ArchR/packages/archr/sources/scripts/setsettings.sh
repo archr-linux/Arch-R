@@ -399,15 +399,12 @@ function set_ra_videodriver() {
         add_setting "none" "video_driver" "vulkan"
         return
     fi
-    # Archer Ultra 64 renders on Vulkan (paraLLEl RDP and RSP) by default,
-    # libmali and panfrost alike; a system or game set to opengl keeps gl,
-    # for the GLideN64/HLE path its core options can pick.
+    # Archer Ultra 64 draws with Vulkan alone (runemu.sh opens the game in
+    # the standalone where there is none). A battery save reaches the card
+    # while the game runs, so a crash or a flat battery does not take it.
     if [ "${CORE}" = archer_ultra64 ]; then
-        if [ "$(game_setting graphics_backend)" = opengl ]; then
-            add_setting "none" "video_driver" "gl"
-        else
-            add_setting "none" "video_driver" "vulkan"
-        fi
+        add_setting "none" "video_driver" "vulkan"
+        add_setting "none" "autosave_interval" "10"
         return
     fi
     case "$(game_setting graphics_backend)" in
@@ -1094,15 +1091,18 @@ function set_tatemode() {
 
 function set_n64opts() {
     log "Set up N64..."
-    # Archer Ultra 64's own options file: the paraLLEl RDP and RSP on its
-    # first start; after that it is the user's (Quick Menu changes stay).
+    # Archer Ultra 64's own options file, put in place on its first start;
+    # after that it is the user's (Quick Menu changes stay). The first
+    # builds ran on the paraLLEl RDP and RSP, too slow for these chips: a
+    # file from then is replaced once.
     if [ "${CORE}" = "archer_ultra64" ]
     then
         local ULTRA64DIR="${RETROARCH_PATH}/config/Archer Ultra 64"
         mkdir -p "${ULTRA64DIR}"
-        if [ ! -f "${ULTRA64DIR}/Archer Ultra 64.opt" ] && [ -f "/usr/config/retroarch/Archer Ultra 64.opt" ]
+        if [ ! -f "${ULTRA64DIR}/.vulkan-hle" ] && [ -f "/usr/config/retroarch/Archer Ultra 64.opt" ]
         then
-            cp "/usr/config/retroarch/Archer Ultra 64.opt" "${ULTRA64DIR}/Archer Ultra 64.opt"
+            cp "/usr/config/retroarch/Archer Ultra 64.opt" "${ULTRA64DIR}/Archer Ultra 64.opt" &&
+                touch "${ULTRA64DIR}/.vulkan-hle"
         fi
     fi
     if [ "${CORE}" = "parallel_n64" ]

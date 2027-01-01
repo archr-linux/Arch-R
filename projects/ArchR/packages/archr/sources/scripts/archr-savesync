@@ -41,7 +41,8 @@ PASS = HOME + "/smb.pass"
 PREVIOUS = HOME + "/anterior"  # the local copy a download replaced
 LOCK = os.environ.get("ARCHR_SAVESYNC_LOCK", "/run/archr-savesync.lock")
 ROMS = ROOT + "/storage/roms"
-PSP = ROOT + "/storage/.config/ppsspp/PSP"
+# The card of both PSP emulators (ppsspp-arch and Archer-3000).
+PSP = ROMS + "/psp/PSP"
 # The battery and memory-card saves RetroArch and the standalones write
 # next to the games.
 SAVE_EXT = {

@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present Arch R
+"""Gives the standalone mupen64plus the battery save Archer Ultra 64 keeps.
+
+  archr-ultra64-saves GAME.srm "/storage/roms/n64/Good name-MD5MD5MD"
+
+RetroArch's .srm holds EEPROM, four Controller Paks, SRAM and FlashRAM, one
+after the other; the standalone has a file for each, byte for byte the same.
+A part never written is skipped, and so is a file newer than the .srm. What
+it replaces is kept in .antes-ultra64/.
+"""
+import os
+import shutil
+import sys
+
+PARTS = ((".eep", 0x800), (".mpk", 4 * 0x8000), (".sra", 0x8000), (".fla", 0x20000))
+SRM = sum(size for _, size in PARTS)
+
+
+def used(ext, data):
+    if ext == ".mpk":
+        # A formatted pak has no notes in its table.
+        return any(any(data[pak + 0x300:pak + 0x500]) for pak in range(0, len(data), 0x8000))
+    return any(byte != 0xFF for byte in data) and any(data)
+
+
+def main(srm, base):
+    with open(srm, "rb") as f:
+        whole = f.read()
+    if len(whole) != SRM:
+        sys.exit("not an N64 .srm")
+    at, stamp = 0, os.stat(srm)
+    for ext, size in PARTS:
+        data, at = whole[at:at + size], at + size
+        if not used(ext, data):
+            continue
+        path = base + ext
+        old = None
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                old = f.read()
+        if ext == ".eep":
+            # 4 or 16 kbit: the file on the card knows, or what is used.
+            short = len(old) == 512 if old is not None else set(data[512:]) <= {0xFF}
+            if short:
+                data = data[:512]
+        if old == data or (old is not None and os.stat(path).st_mtime > stamp.st_mtime):
+            continue
+        if old is not None:
+            keep = os.path.join(os.path.dirname(path), ".antes-ultra64")
+            os.makedirs(keep, exist_ok=True)
+            shutil.copy2(path, keep)
+        with open(path + ".tmp", "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(path + ".tmp", path)
+        print("save handed to the standalone:", path)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    main(*sys.argv[1:])

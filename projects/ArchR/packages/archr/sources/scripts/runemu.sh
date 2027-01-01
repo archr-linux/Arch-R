@@ -106,7 +106,7 @@ NETPLAY_SESSION_SPECTATE=0
 GOVERNOR_OVERRIDE=""
 CPU_MAX_OVERRIDE=""
 MEASURE=0
-RETRY_MGBA=0
+RETRY_WITH=""
 ENTRYSLOT=""
 ENTRYSTATE=""
 NETPLAY_SESSION_MITM=""
@@ -371,6 +371,61 @@ function gpsp_retry() {
      -f "${LIBRETRO_DIR:-/usr/lib/libretro}/mgba_libretro.so" ]]
 }
 
+# Archer Ultra 64 (Nintendo 64) draws the game with Vulkan and stops on what
+# its renderer does not know; the standalone mupen64plus is what those games
+# had before. A game it refused goes straight to the standalone from then on,
+# until another build of the core is installed (its size and date are in the
+# mark). Panfrost has no Vulkan these games run on: standalone as well.
+function ultra64_mark() {
+  echo "$(stat -c %s-%Y "${LIBRETRO_DIR:-/usr/lib/libretro}/archer_ultra64_libretro.so" 2>/dev/null) ${ROMNAME}"
+}
+
+function ultra64_usable() {
+  [ -f "${LIBRETRO_DIR:-/usr/lib/libretro}/archer_ultra64_libretro.so" ] || return 1
+  [ -e "${ULTRA64_MALI_DEV:-/dev/mali0}" ] || return 1
+  [ -s "${ULTRA64_MALI_ICD:-/usr/share/vulkan/icd.d/mali.json}" ] || return 1
+  ! grep -qxF "$(ultra64_mark)" "${ULTRA64_REFUSED:-/storage/.config/archr/ultra64-refused}" 2>/dev/null
+}
+
+# A failure the core names in this run's log, or a crash while opening. A
+# netplay session needs the same core on both sides.
+function ultra64_retry() { # EXIT_STATUS SECONDS
+  [[ "${CORE}" == archer_ultra64 && "$1" != 0 && -z "${NETPLAY_SESSION_MODE}" &&
+     -x "${ULTRA64_FALLBACK:-/usr/bin/start_mupen64plus.sh}" ]] || return 1
+  tail -c "+$((${RUN_OFFSET:-0} + 1))" "${OUTPUT_LOG}" 2>/dev/null |
+    grep -aq "Archer Ultra 64: failed at" && return 0
+  [[ ( $1 == 139 || $1 == 134 || $1 == 132 ) && $2 -lt 15 ]]
+}
+
+# The standalone goes on from the save this core kept, when it is newer.
+function ultra64_saves() {
+  local title="${ROMNAME##*/}" srm="${ROMNAME%.*}.srm" name
+  name="${ULTRA64_CACHE:-/storage/.cache/archer-ultra64}/${title%.*}.name"
+  [ -s "${srm}" ] && [ -s "${name}" ] || return 0
+  archr-ultra64-saves "${srm}" "${ULTRA64_SAVES:-/storage/roms/n64}/$(head -n 1 "${name}")" || :
+}
+
+function ultra64_reopen() {
+  local message refused="${ULTRA64_REFUSED:-/storage/.config/archr/ultra64-refused}"
+  mkdir -p "${refused%/*}"
+  ultra64_mark >>"${refused}"
+  case "$(get_setting system.language)" in
+    pt*) message="O Archer Ultra 64 não roda este jogo. Abrindo com o Mupen64Plus." ;;
+    es*) message="Archer Ultra 64 no ejecuta este juego. Abriendo con Mupen64Plus." ;;
+    de*) message="Archer Ultra 64 kann dieses Spiel nicht ausführen. Wechsel zu Mupen64Plus." ;;
+    ru*) message="Archer Ultra 64 не поддерживает эту игру. Открываем в Mupen64Plus." ;;
+    zh*) message="Archer Ultra 64 无法运行此游戏，正在使用 Mupen64Plus 打开。" ;;
+    *) message="Archer Ultra 64 cannot run this game. Opening with Mupen64Plus." ;;
+  esac
+  archr-toast info errors "Nintendo 64" "$message" || :
+  ultra64_saves
+  local args=("$ROMNAME" "-P${PLATFORM}" --emulator=mupen64plus --core=mupen64plus-arch "--controllers=$CONTROLLERCONFIG")
+  [[ -z "$GOVERNOR_OVERRIDE" ]] || args+=("--governor=$GOVERNOR_OVERRIDE")
+  [[ -z "$CPU_MAX_OVERRIDE" ]] || args+=("--cpu-max=$CPU_MAX_OVERRIDE")
+  [[ "$MEASURE" != 1 ]] || args+=(--measure)
+  exec "$1" "${args[@]}"
+}
+
 function gpsp_reopen() {
   local message
   case "$(get_setting system.language)" in
@@ -417,9 +472,10 @@ function quit() {
                         ondemand
                         ;;
         esac
-        if [ "${RETRY_MGBA:-0}" = 1 ]; then
-          gpsp_reopen /usr/bin/runemu.sh
-        fi
+        case "${RETRY_WITH:-}" in
+          mgba) gpsp_reopen /usr/bin/runemu.sh ;;
+          mupen64plus) ultra64_reopen /usr/bin/runemu.sh ;;
+        esac
         exit ${rc}
 }
 
@@ -1129,6 +1185,12 @@ if [ "${CORE}" = azahar ] && ! azahar_vulkan; then
   exit 0
 fi
 
+if [ "${CORE}" = archer_ultra64 ] && [ -z "${NETPLAY_SESSION_MODE}" ] && ! ultra64_usable &&
+   [ -x /usr/bin/start_mupen64plus.sh ]; then
+  ultra64_saves
+  EMULATOR=mupen64plus CORE=mupen64plus-arch
+fi
+
 ### Prepare to load our emulator and game.
 loginit "$1" "$2" "$3" "$4"
 clear_screen
@@ -1615,9 +1677,11 @@ if [ "${ret_error}" != 0 ] && [ "$(cat "${EXIT_SHORTCUT}" 2>/dev/null)" = "$$" ]
   ${VERBOSE} && log $0 "Closed by the exit shortcut (exit ${ret_error})"
   ret_error=0
 fi
-RETRY_MGBA=0
+RETRY_WITH=""
 if gpsp_retry "$ret_error" "${EMU_SECONDS:-15}"; then
-  RETRY_MGBA=1
+  RETRY_WITH=mgba
+elif ultra64_retry "$ret_error" "${EMU_SECONDS:-15}"; then
+  RETRY_WITH=mupen64plus
 fi
 azahar_check_exit "${ret_error}" "$((SECONDS - RUN_START))"
 mame_romset_check "${ret_error}"
@@ -1626,7 +1690,7 @@ rm -f "${EXIT_SHORTCUT}"
 # After the pause (a game that ends at once), and in the background: Wi-Fi
 # coming back must not hold the menu.
 wait "${GAME_SERVICES}" 2>/dev/null
-if [ "$RETRY_MGBA" = 1 ]; then
+if [ -n "$RETRY_WITH" ]; then
   archr-game-services resume >/dev/null 2>&1
 else
   setsid archr-game-services resume >/dev/null 2>&1 </dev/null &
@@ -1661,7 +1725,7 @@ fi
 ### what the user changed.
 if [ "${RA_UNAPPEND}" = 1 ]; then
   if [ -f /run/archr-ra-offline/game ]; then
-    if [ "$RETRY_MGBA" = 1 ]; then
+    if [ -n "$RETRY_WITH" ]; then
       archr-ra-offline finish >/dev/null 2>&1
     else
       setsid archr-ra-offline finish >/dev/null 2>&1 </dev/null &
@@ -1746,7 +1810,7 @@ fi
 gpu_profiling "off"
 
 # Only sync after the fallback game exits. Preserve the first crash report.
-if [ "$RETRY_MGBA" = 1 ]; then
+if [ -n "$RETRY_WITH" ]; then
   quit 1
 fi
 

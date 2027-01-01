@@ -2,18 +2,18 @@
 # Copyright (C) 2019-present Shanti Gilbert (https://github.com/shantigilbert)
 # Copyright (C) 2023 JELOS (https://github.com/JustEnoughLinuxOS)
 
-# Archer-3000 beta, installed alongside ppsspp-arch on RK3326.
+# Archer-3000, installed alongside ppsspp-arch on RK3326.
 # Runtime changes from archeros/2.0.2-jit through 6775a7a6dc, followed
 # by ArcherOS paths and per-launch frame skip / FPS controls.
 PKG_NAME="archer3000"
 PKG_VERSION="facf1f401c5fe1cf56c66463352c80ec1f2f7419" # PPSSPP v2.0.2
-PKG_REV="5"
+PKG_REV="6"
 PKG_SITE="https://github.com/hrydgard/ppsspp"
 PKG_URL="${PKG_SITE}.git"
 PKG_LICENSE="GPLv2"
 PKG_DEPENDS_TARGET="toolchain libzip SDL3 zlib zip"
 PKG_PACMAN_DEPENDS="SDL3"
-PKG_LONGDESC="Archer-3000, the ArcherOS beta of the PPSSPP emulator for PlayStation Portable"
+PKG_LONGDESC="Archer-3000, the ArcherOS build of the PPSSPP emulator for PlayStation Portable"
 PKG_TOOLCHAIN="cmake"
 GET_HANDLER_SUPPORT="git"
 
