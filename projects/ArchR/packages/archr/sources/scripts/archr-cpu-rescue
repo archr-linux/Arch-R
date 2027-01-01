@@ -1,0 +1,78 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2027-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# archr-cpu-rescue: some R36S chips do not hold 1416 MHz and the kernel
+# dies again and again (one clone sent 11 panics in three weeks). After
+# CRASHES kernel crashes in the last BOOTS boots, the CPU's ceiling drops
+# to 1296 MHz, with a notice on the screen. A console that does not crash
+# never changes, and the ceiling is the user's own setting
+# (system.cpu.max_khz, archr-perf-limits), so the performance module shows
+# it and takes it back. Boots are counted, not days: these consoles lose
+# the date with an empty battery.
+#
+# Runs once per boot (archr-cpu-rescue.service).
+
+R=${ARCHR_RESCUE_ROOT:-}	# tests: a scratch root
+SAFE_KHZ=1296000
+CRASHES=3
+BOOTS=10
+STATE=${R}/storage/.config/archr-cpu-rescue
+OPPS=${R}/sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies
+
+# shellcheck source=/dev/null
+. "${ARCHR_RESCUE_PROFILE:-/etc/profile}"
+
+log() { echo "archr-cpu-rescue: $*"; }
+
+notice() {
+  local title detail
+  case "$(get_setting system.language 2>/dev/null)" in
+    pt*) title="CPU limitada a 1296 MHz"; detail="O console travou ${CRASHES} vezes. Para voltar atrás, use o módulo Desempenho." ;;
+    es*) title="CPU limitada a 1296 MHz"; detail="La consola se bloqueó ${CRASHES} veces. Para deshacerlo, usa el módulo Rendimiento." ;;
+    ru*) title="Процессор ограничен до 1296 МГц"; detail="Консоль зависла ${CRASHES} раза. Вернуть можно в модуле производительности." ;;
+    de*) title="CPU auf 1296 MHz begrenzt"; detail="Die Konsole ist ${CRASHES}-mal abgestürzt. Rückgängig im Leistungsmodul." ;;
+    zh*) title="CPU 已限制为 1296 MHz"; detail="主机已崩溃 ${CRASHES} 次。可在性能模块中恢复。" ;;
+    *) title="CPU limited to 1296 MHz"; detail="The console crashed ${CRASHES} times. Undo it in the performance module." ;;
+  esac
+  archr-toast error errors "${title}" "${detail}" >/dev/null 2>&1 || :
+}
+
+# Only a CPU that has the step, and runs above it.
+opps=$(tr ' ' '\n' <"${OPPS}" 2>/dev/null | grep -E '^[0-9]+$' | sort -n)
+grep -qx "${SAFE_KHZ}" <<<"${opps}" || exit 0
+[ "$(tail -n 1 <<<"${opps}")" -gt "${SAFE_KHZ}" ] || exit 0
+mkdir -p "${STATE}" || exit 0
+
+# Did the kernel crash in the boot before? pstore keeps its record until
+# the next one, so a record already counted is an old crash.
+crashed=0
+mark=$(cat "${R}"/sys/fs/pstore/dmesg-* 2>/dev/null | sha1sum | cut -c1-16)
+if grep -aqsE 'Kernel panic|Internal error:|Unable to handle kernel|BUG:' "${R}"/sys/fs/pstore/dmesg-* &&
+   [ "${mark}" != "$(cat "${STATE}/mark" 2>/dev/null)" ]; then
+  crashed=1
+  echo "${mark}" >"${STATE}/mark"
+fi
+
+# One digit per boot, the newest last.
+boots=$(tr -cd '01' <"${STATE}/boots" 2>/dev/null)${crashed}
+[ "${#boots}" -gt "${BOOTS}" ] && boots=${boots: -BOOTS}
+[ "${crashed}" = 1 ] || { echo "${boots}" >"${STATE}/boots"; exit 0; }
+count=${boots//0/}
+count=${#count}
+log "the kernel crashed in the last boot: ${count} of the last ${#boots} boots"
+
+if [ "${count}" -ge "${CRASHES}" ]; then
+  boots=	# taken back by the user, it needs as many new crashes
+  cap=$(get_setting system.cpu.max_khz 2>/dev/null)
+  [[ "${cap}" =~ ^[0-9]+$ ]] || cap=
+  if [ -n "${cap}" ] && [ "${cap}" -le "${SAFE_KHZ}" ]; then
+    log "the CPU already stays at ${cap} kHz"
+  elif archr-perf-limits cpu "${SAFE_KHZ}"; then
+    log "the CPU is limited to ${SAFE_KHZ} kHz"
+    notice
+  fi
+fi
+echo "${boots}" >"${STATE}/boots"
+sync
+exit 0

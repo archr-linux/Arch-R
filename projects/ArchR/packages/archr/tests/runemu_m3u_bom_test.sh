@@ -16,7 +16,7 @@ trap 'rm -rf "${TMP}"' EXIT
 FAILED=0
 if bash -n "${RUNEMU}"; then echo "ok   bash -n"; else echo "FAIL bash -n"; FAILED=1; fi
 
-eval "$(sed -n '/^m3u_strip_bom() {/,/^}/p' "${RUNEMU}")"
+eval "$(sed -n '/^m3u_write() {/,/^}/p; /^m3u_strip_bom() {/,/^}/p' "${RUNEMU}")"
 log() { :; }
 
 check() {
@@ -42,6 +42,12 @@ check "upper-case extension" "$(cat "${TMP}/Upper.M3U")" "disc"
 printf '\xef\xbb\xbfrom\n' >"${TMP}/Game.bin"
 ROMNAME="${TMP}/Game.bin" m3u_strip_bom
 check "only playlists" "$(od -An -tx1 -N3 "${TMP}/Game.bin" | tr -d ' ')" "efbbbf"
+
+echo keep >"${TMP}/system"
+ln -s "${TMP}/system" "${TMP}/Link.m3u.nobom"
+printf '\xef\xbb\xbfdisc\n' >"${TMP}/Link.m3u"
+ROMNAME="${TMP}/Link.m3u" m3u_strip_bom
+check "a planted link is not written through" "$(cat "${TMP}/Link.m3u" "${TMP}/system" | tr '\n' ' ')" "disc keep "
 
 ROMNAME="${TMP}/Missing.m3u" m3u_strip_bom
 check "a missing playlist does not stop the launch" "$?" "0"

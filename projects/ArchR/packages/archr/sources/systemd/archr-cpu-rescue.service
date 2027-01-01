@@ -1,0 +1,15 @@
+[Unit]
+Description=ArcherOS: a CPU that keeps crashing the kernel runs slower
+RequiresMountsFor=/storage
+ConditionPathExists=/sys/devices/system/cpu/cpufreq/policy0
+# The saved ceiling is applied there: a new one comes after it.
+After=archr-autostart.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/archr-cpu-rescue
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

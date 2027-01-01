@@ -325,6 +325,9 @@ EOF
   # update brings it enabled.
   cp ${PKG_DIR}/sources/systemd/archr-battery-learn.service ${units}
   ln -sf ../archr-battery-learn.service ${units}/multi-user.target.wants/archr-battery-learn.service
+  # Repeated kernel crashes: the CPU's ceiling drops to 1296 MHz.
+  cp ${PKG_DIR}/sources/systemd/archr-cpu-rescue.service ${units}
+  ln -sf ../archr-cpu-rescue.service ${units}/multi-user.target.wants/archr-cpu-rescue.service
   # The RAM speed on the RK3326 (archr-ddr-speed): px30_dmc boots capped
   # at 528 and this lifts the cap to the user's choice (system.ddr.mhz,
   # 666 by default) once the board has shown it takes it.
