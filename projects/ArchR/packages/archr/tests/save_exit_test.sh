@@ -98,6 +98,13 @@ bash -c "\"${TMP}/bin/fileman\"; exit 0" & EMU=$!
 echo fileman >"${KILL_DATA}"; sleep 0.2
 check "a tool writing a file: FN leaves it" "$(tap)" "3 running"
 pkill -f "${TMP}/bin/fileman"; stop
+# PortMaster keeps its record open for writing all the time it is open.
+mkdir -p "${TOOL_FILES}/ports/PortMaster"
+printf '#!/bin/bash\nexec 7>"%s"\nwhile :; do sleep 0.05; done\n' "${TOOL_FILES}/ports/PortMaster/pugwash.txt" >"${TMP}/bin/PortMaster.sh"
+bash -c "\"${TMP}/bin/PortMaster.sh\"; exit 0" & EMU=$!
+echo PortMaster.sh >"${KILL_DATA}"; sleep 0.2
+check "PortMaster with nothing to install: FN closes it" "$(tap)" "0 closed"
+pkill -f "${TMP}/bin/PortMaster.sh"; stop
 emulator PortMaster.sh ":"
 "${SAVE_EXIT}" battery >/dev/null 2>&1
 check "the battery with a tool open: still no game" "$? $(running)" "1 running"
