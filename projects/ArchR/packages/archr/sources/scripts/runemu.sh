@@ -1172,6 +1172,27 @@ function mame_romset_check() { # EXIT_STATUS
   esac
 }
 
+# A game that closed as soon as it opened, on a system that does not start
+# without its BIOS and has none: the core only says so in its log, and the
+# player saw the screen blink and nothing else.
+function bios_check() { # EXIT_STATUS ELAPSED_SECONDS
+  local file game
+  [ "$1" != 0 ] && [ "$2" -lt 15 ] || return 0
+  case "${PLATFORM}" in ports | windows) return 0 ;; esac
+  file=$(archr-systems --missing "${PLATFORM}" "${ROMNAME%/*}" 2>/dev/null)
+  [ -n "${file}" ] || return 0
+  game=${ROMNAME##*/}
+  game=${game%.*}
+  case "$(get_setting system.language)" in
+    pt*) archr-toast error errors "${game}: falta a BIOS" "Copie a BIOS do sistema (${file}) para a pasta bios. A lista está em Configurações › Jogos › BIOS." ;;
+    es*) archr-toast error errors "${game}: falta la BIOS" "Copia la BIOS del sistema (${file}) a la carpeta bios. La lista está en Configuración › Juegos › BIOS." ;;
+    ru*) archr-toast error errors "${game}: нет BIOS" "Скопируйте BIOS системы (${file}) в папку bios. Список: Настройки › Игры › BIOS." ;;
+    de*) archr-toast error errors "${game}: BIOS fehlt" "Das BIOS des Systems (${file}) in den Ordner bios kopieren. Liste: Einstellungen › Spiele › BIOS." ;;
+    zh*) archr-toast error errors "${game}：缺少 BIOS" "请把系统 BIOS（${file}）复制到 bios 文件夹。列表见 设置 › 游戏 › BIOS。" ;;
+    *) archr-toast error errors "${game}: the BIOS is missing" "Copy the system's BIOS (${file}) to the bios folder. The list is in Settings › Games › BIOS." ;;
+  esac
+}
+
 function azahar_check_exit() { # EXIT_STATUS ELAPSED_SECONDS
   if [ "${CORE}" = azahar ] && [ "$1" != 0 ] && [ "$2" -lt 30 ] &&
      [ -d "${AZAHAR_PANFROST:-/sys/module/panfrost}" ]; then
@@ -1688,6 +1709,7 @@ elif ultra64_retry "$ret_error" "${EMU_SECONDS:-15}"; then
 fi
 azahar_check_exit "${ret_error}" "$((SECONDS - RUN_START))"
 mame_romset_check "${ret_error}"
+bios_check "${ret_error}" "$((SECONDS - RUN_START))"
 rm -f "${EXIT_SHORTCUT}"
 [ -n "${NPU_SPEC}" ] && npu-upscale down
 # After the pause (a game that ends at once), and in the background: Wi-Fi
