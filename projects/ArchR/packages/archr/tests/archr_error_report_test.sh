@@ -798,6 +798,23 @@ report unit archr-update.service
 check "a failed update brings the end of its log" \
   "$(cat "${Q}"/*.txt 2>/dev/null | grep -A2 -- '--- archr-update.log' | grep -c 'archr.gpg not found')" "1"
 
+# --- sway down: why, in its own log, and who has the display ---
+rm -f "${Q:?}"/*.txt "${R:?}/storage/.cache/error-reports/seen" "${R:?}/storage/.cache/error-reports/today"
+fake systemctl 'printf "Result=exit-code\nExecMainCode=1\nExecMainStatus=1\nNRestarts=3\nFragmentPath=/usr/lib/systemd/system/sway.service\n"'
+printf 'sway.service: Main process exited, code=exited, status=1/FAILURE\n' >"${TMP}/journal"
+printf '00:00:00.101 [ERROR] [wlr] [libseat] Could not open seat\n' >"${R}/var/log/sway.log"
+mkdir -p "${R}/proc/4321/fd" "${R}/proc/4400/fd"
+ln -s /dev/dri/card0 "${R}/proc/4321/fd/9"; ln -s /dev/null "${R}/proc/4400/fd/0"
+printf '/usr/bin/sway\0-V\0' >"${R}/proc/4321/cmdline"; printf 'Name:\tsway\nPPid:\t77\n' >"${R}/proc/4321/status"
+printf '0::/system.slice/other.service\n' >"${R}/proc/4321/cgroup"
+printf 'sleep\0' >"${R}/proc/4400/cmdline"
+report unit sway.service
+check "sway down: the end of its log" "$(cat "${Q}"/*.txt | grep -A2 -- '--- sway.log' | grep -c 'Could not open seat')" "1"
+check "sway down: who has the display" "$(cat "${Q}"/*.txt | sed -n '/^--- display held by/{n;p}')" "4321 (parent 77, /system.slice/other.service): /usr/bin/sway -V"
+check "sway down: nobody else listed" "$(cat "${Q}"/*.txt | grep -c '^4400 ')" "0"
+check "sway down: seatd's lines" "$(grep -c -- '--- journal of seatd.service' "${Q}"/*.txt)" "1"
+rm -rf "${R:?}/proc/4321" "${R:?}/proc/4400"
+
 # --- the launcher's black box: its last lines in a section of their own ---
 rm -f "${Q:?}"/*.txt "${R:?}/storage/.cache/error-reports/seen" "${R:?}/storage/.cache/error-reports/today"
 fake systemctl 'printf "Result=exit-code\nExecMainCode=1\nExecMainStatus=1\nNRestarts=0\nFragmentPath=/usr/lib/systemd/system/archr-x.service\n"'
