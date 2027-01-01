@@ -7,7 +7,7 @@
 # github.com/andr36oid/flycast 5cb7eeb, patches 0001-0017 by itskenny0) with
 # the ArcherOS work on top: threaded sound made deterministic, the wait loop
 # skip made exact, frame pacing on the host clock, Naomi files found in
-# more places, L1/R1 triggers. Beta, next to flycast-sa. Crazy Taxi 2 in a
+# more places, L1/R1 triggers. The default since 20261228.84; flycast-sa stays. Crazy Taxi 2 in a
 # race at 640x480: 95-99 % of a Dreamcast's speed (rev 2: 79-84 %,
 # andr36oid's own build: 88-92 %), emulated state identical to rev 2.
 # The patches come from archr-linux/flycast-archr, branch
