@@ -54,5 +54,23 @@ check "a port has no BIOS" "$(cat "${TMP}/toast" "${TMP}/asked" 2>/dev/null)" ""
 PLATFORM=fds
 for LANGUAGE_SET in pt_BR en_US es_ES ru_RU de_DE zh_CN; do run 1 2; cat "${TMP}/toast"; done >"${TMP}/all"
 check "six languages" "$(sort -u "${TMP}/all" | grep -c disksys.rom)" 6
+ANSWER=disksys.rom EXPLAINED=""
+run 1 2
+check "a run that was explained is marked" "${EXPLAINED}" 1
+ANSWER="" EXPLAINED=""
+run 1 2
+check "... and only then" "${EXPLAINED}" ""
+# The end of runemu.sh: what it tells the launcher.
+ending() { # ret_error, REPORT[0], EXPLAINED
+  (
+    ret_error=$1 REPORT=("$2") EXPLAINED=$3 VERBOSE=false
+    log() { :; }
+    quit() { echo "$1"; }
+    eval "$(sed -n '/^### A port (or Windows game) that failed is explained/,$p' "${RUNEMU}")"
+  )
+}
+check "no second message from the launcher" "$(ending 1 game 1)" 0
+check "a failure nobody explained is still told" "$(ending 1 game "")" 1
+check "a port, as before" "$(ending 1 port "")" 0
 check "runemu.sh calls it after the run" "$(grep -c '^bios_check "${ret_error}" ' "${RUNEMU}")" 1
 exit ${FAILED}
