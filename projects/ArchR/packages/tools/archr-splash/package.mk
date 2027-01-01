@@ -2,8 +2,8 @@
 # Copyright (C) 2025 ArchR (https://github.com/archr-linux/Arch-R)
 
 PKG_NAME="archr-splash"
-PKG_VERSION="b897a9e6bfa143d920433366b984642814fe4769"
-PKG_SHA256="e6e7cbdc730ba21afeb5f54dfc86ed875236bdfc93be5afa712fb61b7df0f667"
+PKG_VERSION="83991e73321e26ffcf523c79738b3d800365ba9b"
+PKG_SHA256="e17759d5ac6a828fd91bcbfa854d9bf4148cb89796dea0c3d0b8b97321fe2cbb"
 PKG_LICENSE="GPL"
 PKG_SITE="https://arch-r.io"
 PKG_URL="https://github.com/archr-linux/${PKG_NAME}/archive/${PKG_VERSION}.tar.gz"
