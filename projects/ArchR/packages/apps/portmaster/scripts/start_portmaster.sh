@@ -5,7 +5,9 @@
 
 . /etc/profile
 . /etc/os-release
-set_kill set "PortMaster"
+# The process name, for killall: with "PortMaster" no button closed it until
+# its own menu answered, and people reset the console (2027-01-01).
+set_kill set "PortMaster.sh"
 
 # Unpack and refresh PortMaster (shared with archr-port-install).
 . /usr/bin/portmaster_prepare

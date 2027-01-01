@@ -127,6 +127,8 @@ function set_kill() {
     cat <<EOF >/tmp/.process-kill-data
 ${2}
 EOF
+    # What was open, for the report of a boot that ended in a reset.
+    logger -t archr-app -- "opened: ${2}" 2>/dev/null
   elif [ "${1}" = "stop" ]
   then
     if [ -e "/tmp/.process-kill-data" ]
