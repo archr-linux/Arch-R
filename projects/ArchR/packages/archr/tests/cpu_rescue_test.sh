@@ -25,7 +25,7 @@ P
 printf '#!/bin/bash\necho "$*" >>"${ARCHR_RESCUE_ROOT}/toast"\n' >"${TMP}/bin/archr-toast"
 chmod 755 "${TMP}/bin/"*
 
-N=0
+N=0 T=0
 fresh() { # frequencies, settings
   ROOT="${TMP}/$((N += 1))"
   CPU="${ROOT}/sys/devices/system/cpu/cpufreq/policy0"
@@ -34,12 +34,21 @@ fresh() { # frequencies, settings
   printf '%s\n' "system.language=pt_BR" "${2:-}" >"${ROOT}/system.cfg"
   touch "${ROOT}/limits" "${ROOT}/toast"
 }
-boot() { # a letter per boot: p a new panic, o an old record still there, - nothing
-  local b
+# As seen on a G80CA: the RAM loses bits over the reset, so a record comes
+# as "*.enc.z" that does not decompress, or not at all, and an old one
+# reads a little different at each boot.
+boot() { # a letter per boot: p a new panic, c one only the console kept, o an old record, r a reset, - a clean boot
+  local b rec con
+  rec="${ROOT}/sys/fs/pstore/dmesg-ramoops-0.enc.z" con="${ROOT}/sys/fs/pstore/console-ramoops-0"
   for b in $(sed 's/./& /g' <<<"$1"); do
+    echo '[   36.9] systemd-shutdown: Rebooting.' >"${con}"
     case "${b}" in
-      p) printf 'Oops#1 Part1\n<0>[ %s ] Kernel panic - not syncing: %s\n' "${RANDOM}" "${RANDOM}${RANDOM}" >"${ROOT}/sys/fs/pstore/dmesg-ramoops-0" ;;
-      -) rm -f "${ROOT}/sys/fs/pstore/dmesg-ramoops-0" ;;
+      p) head -c $((14000 + (T += 1))) /dev/urandom >"${rec}"; touch -d "@$((1798800000 + T * 60))" "${rec}"
+         echo '[   36&91764] Kernel panic - not syncing; sysrq triggered craqh' >"${con}" ;;
+      c) rm -f "${rec}"; echo '[   36&91764] Kernel panic - not syncing; sysrq triggered craqh' >"${con}" ;;
+      o) was=$(stat -c %Y "${rec}"); head -c 8 /dev/urandom | dd of="${rec}" bs=1 seek=$((RANDOM % 14000)) conv=notrunc status=none; touch -d "@${was}" "${rec}" ;;
+      r) echo '[   99.1] last words' >"${con}" ;;
+      -) rm -f "${rec}" ;;
     esac
     ARCHR_RESCUE_ROOT="${ROOT}" ARCHR_RESCUE_PROFILE="${TMP}/profile" PATH="${TMP}/bin:${PATH}" \
       bash "${PKG}/sources/scripts/archr-cpu-rescue" >>"${ROOT}/log" 2>&1
@@ -73,8 +82,10 @@ check "a broken page: the CPU drops all the same" "$(boot ppp) $(cat "${PAGE}") 
 fresh "408000 1200000 1416000 2016000"; check "a CPU without the step (RK3562)" "$(boot pppp)" "0 0"
 fresh "600000 1296000"; check "a CPU that stops at it already" "$(boot pppp)" "0 0"
 fresh "${RK3326}"
-for b in 1 2 3 4; do echo "last words ${b}" >"${ROOT}/sys/fs/pstore/console-ramoops-0"; boot o >/dev/null; done
-check "a reset without a crash record does not count" "$(cat "${ROOT}/limits")" ""
+check "a reset without a crash record does not count" "$(boot rrrr)" "0 0"
+fresh "${RK3326}"; check "a crash only the console kept counts" "$(boot pcp)" "1 1"
+fresh "${RK3326}"; check "... once" "$(boot c-----)" "0 0"
+fresh "${RK3326}"; boot - >/dev/null; check "the first boot says nothing" "$(cat "${ROOT}/log")" ""
 for l in pt_BR en_US es_ES ru_RU de_DE zh_CN; do fresh "${RK3326}"; echo "system.language=${l}" >"${ROOT}/system.cfg"; boot ppp >/dev/null; cat "${ROOT}/toast"; done >"${TMP}/all"
 check "six languages" "$(sort -u "${TMP}/all" | wc -l)" 6
 check "the unit runs it" "$(grep -c '^ExecStart=/usr/bin/archr-cpu-rescue$' "${PKG}/sources/systemd/archr-cpu-rescue.service")" 1
