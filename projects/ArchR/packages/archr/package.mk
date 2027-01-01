@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="201"
+PKG_REV="202"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -280,6 +280,10 @@ EOF
   # (see archr-seatd-check): seatd starts again first.
   printf '[Service]\nExecStartPre=-/usr/bin/archr-seatd-check\n' \
     >${INSTALL}/usr/lib/systemd/system/sway.service.d/20-seatd.conf
+  # A game whose runner died too left sway without the screen: the launcher
+  # would start and stop for ever (see archr-vt-back).
+  printf '[Service]\nExecStartPre=-/usr/bin/archr-vt-back\n' \
+    >${INSTALL}/usr/lib/systemd/system/archr-launcher-session.service.d/20-vt-back.conf
   # pipewire-pulse talks to one pipewire: when that one goes, it goes too,
   # and its socket starts a new one for the next client.
   printf '[Unit]\nBindsTo=pipewire.service\nAfter=pipewire.service\n' \

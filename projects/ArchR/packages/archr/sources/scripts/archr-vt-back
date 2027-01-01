@@ -1,0 +1,38 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2027-present ArchR (https://github.com/archr-linux/Arch-R)
+# The screen goes back to sway. A port that draws by itself (KMS) opens a
+# virtual terminal of its own and puts it in graphics mode; seatd takes the
+# screen from sway meanwhile. Closed by force (the memory guard, the exit
+# buttons), it gives nothing back: sway stays without an output and nothing
+# opens any more ("The video driver did not add any displays"). The kernel
+# does not leave a terminal in graphics mode, so chvt would wait for ever:
+# that terminal goes to text mode first.
+
+SWAY_TTY=tty1
+ACTIVE_FILE=${ARCHR_VT_ACTIVE:-/sys/class/tty/tty0/active}
+
+active=$(cat "${ACTIVE_FILE}" 2>/dev/null)
+case "${active}" in
+  "" | "${SWAY_TTY}") exit 0 ;;
+esac
+echo "archr-vt-back: ${active} was left active, the screen goes back to sway (${SWAY_TTY})" >&2
+
+python3 -I - "${active}" "${SWAY_TTY}" <<'PY' || exit 1
+import fcntl, os, sys
+KDSETMODE, KD_TEXT, VT_ACTIVATE = 0x4B3A, 0, 0x5606
+left, sway = sys.argv[1:]
+fd = os.open("/dev/" + left, os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+fcntl.ioctl(fd, KDSETMODE, KD_TEXT)
+fcntl.ioctl(fd, VT_ACTIVATE, int(sway[3:]))
+PY
+
+# sway has its output back a moment later: what comes next draws on it.
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/var/run/0-runtime-dir}
+export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}
+for _ in {1..30}; do
+  wlr-randr 2>/dev/null | grep -q 'Enabled: yes' && exit 0
+  sleep 0.1
+done
+echo "archr-vt-back: sway has no screen after 3 s" >&2
+exit 1
