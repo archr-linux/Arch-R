@@ -14,6 +14,7 @@ type mame_romset_check >/dev/null
 OUTPUT_LOG=$tmp/exec.log
 printf 'an earlier game\n[libretro ERROR] [MAME 2003+] Required files are missing, the game cannot be run.\n' >"$OUTPUT_LOG"
 RUN_OFFSET=$(stat -c %s "$OUTPUT_LOG")
+EXPLAINED=""
 lang=pt_BR CORE=mame2003_plus ROMNAME=/storage/roms/mame/shinobi.zip
 mame_romset_check 1
 test ! -s "$tmp/toast"
@@ -25,6 +26,7 @@ test "$(wc -l <"$tmp/toast")" = 1
 grep -q 'error errors shinobi' "$tmp/toast"
 grep -q '0.78' "$tmp/toast"
 grep -q 'FBNeo' "$tmp/toast"
+test "$EXPLAINED" = 1
 echo 'ok missing files: one toast (none for a clean exit), set version and other cores'
 : >"$tmp/toast"
 printf '[libretro ERROR] [MAME 2003+] Driver index counter: 5245. Game driver not found for smgp5!\n' >>"$OUTPUT_LOG"

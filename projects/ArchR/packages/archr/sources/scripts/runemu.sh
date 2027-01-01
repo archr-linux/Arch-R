@@ -1170,6 +1170,7 @@ function mame_romset_check() { # EXIT_STATUS
     zh*) archr-toast error errors "${game}：ROM 来自其他 MAME 版本" "${core} 使用 ${set} 版本的 ROM。请在游戏选项中把核心改为 FBNeo 或 MAME。" ;;
     *) archr-toast error errors "${game}: ROM from another MAME version" "${core} takes ROMs from version ${set}. In the game's options, switch the core to FBNeo or MAME." ;;
   esac
+  EXPLAINED=1
 }
 
 # A game that closed as soon as it opened, on a system that does not start
@@ -1191,6 +1192,7 @@ function bios_check() { # EXIT_STATUS ELAPSED_SECONDS
     zh*) archr-toast error errors "${game}：缺少 BIOS" "请把系统 BIOS（${file}）复制到 bios 文件夹。列表见 设置 › 游戏 › BIOS。" ;;
     *) archr-toast error errors "${game}: the BIOS is missing" "Copy the system's BIOS (${file}) to the bios folder. The list is in Settings › Games › BIOS." ;;
   esac
+  EXPLAINED=1
 }
 
 function azahar_check_exit() { # EXIT_STATUS ELAPSED_SECONDS
@@ -1708,6 +1710,7 @@ elif ultra64_retry "$ret_error" "${EMU_SECONDS:-15}"; then
   RETRY_WITH=mupen64plus
 fi
 azahar_check_exit "${ret_error}" "$((SECONDS - RUN_START))"
+EXPLAINED=""
 mame_romset_check "${ret_error}"
 bios_check "${ret_error}" "$((SECONDS - RUN_START))"
 rm -f "${EXIT_SHORTCUT}"
@@ -1863,7 +1866,12 @@ fi
 ${VERBOSE} && log $0 "Checking errors: ${ret_error} "
 ### A port (or Windows game) that failed is explained by archr-error-report's
 ### toast, which names the port's own error: the launcher's "ended with an
-### error (N)" would only blame the system for it.
+### error (N)" would only blame the system for it. The same for a game whose
+### toast already says what is missing: the launcher's box covered it.
+if [ "${ret_error}" != "0" ] && [ -n "${EXPLAINED}" ]; then
+        log $0 "exited with ${ret_error}: the notice on the screen says why"
+        ret_error=0
+fi
 if [ "${ret_error}" != "0" ] && [ "${REPORT[0]}" = port ]; then
         log $0 "port exited with ${ret_error}: archr-error-report says why"
         ret_error=0
