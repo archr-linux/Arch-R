@@ -145,7 +145,8 @@ tool_busy() {
   [ -n "$(find "${TOOL_TMP}" -maxdepth 2 -name '*.zip' -newer "${KILL_DATA}" -print -quit 2>/dev/null)" ] && return 0
   for pid in $(pidof "${TOOL}" python3 cp mv tar unzip 7zzs; pgrep -x "${TOOL}"); do
     # An entry of fd/ has the write bit when the file is open for writing.
-    [ -n "$(find "/proc/${pid}/fd" -type l \( -lname '*.zip' -o -perm /200 -lname "${TOOL_FILES}/*" ! -lname '*log*' \) -print -quit 2>/dev/null)" ] && return 0
+    # Records do not count; pugwash.txt is PortMaster's, open all the time.
+    [ -n "$(find "/proc/${pid}/fd" -type l \( -lname '*.zip' -o -perm /200 -lname "${TOOL_FILES}/*" ! -lname '*log*' ! -lname '*/pugwash.txt' \) -print -quit 2>/dev/null)" ] && return 0
   done
   return 1
 }
