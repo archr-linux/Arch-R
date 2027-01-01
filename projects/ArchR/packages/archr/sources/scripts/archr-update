@@ -159,7 +159,10 @@
 #   package whose local db entry lacks desc or files (the entry is set
 #   aside in MOVED_DIR). A cached package pacman cannot read ("Unrecognized
 #   archive format", a power cut while it was written) is removed and
-#   downloaded once more before the install gives up.
+#   downloaded once more before the install gives up. One that reads wrong
+#   while pacman extracts it ("Truncated tar archive", some packages already
+#   replaced) stops the transaction halfway: the cached files are tested, the
+#   bad ones downloaded again, and the whole transaction installed at once.
 #
 #   Everything, pacman's output included, is appended to
 #   /storage/.config/archr-update.log. Check and update hold
@@ -873,7 +876,8 @@ run_install() {
     trap '' TERM HUP INT
     # Whether this transaction (the kernel's may have run before) changed
     # anything: pacman's file conflicts stop it before it does.
-    TX_CHANGED=false
+    # A transaction run again after one that did stays recorded.
+    TX_CHANGED="${RETRIED:-false}"
     (trap '' TERM HUP INT; LC_ALL=C exec pacman "${INSTALL_ARGS[@]}" --noconfirm --noprogressbar --color never "${PACMAN_ARGS[@]}" "${OVERWRITE[@]}") \
         >"${WORK}/install" 2>&1 </dev/null &
     PID=$!
@@ -905,6 +909,18 @@ run_install() {
        drop_corrupt "${WORK}/install"; then
         CORRUPT_ONCE=1
         run_download
+        run_install
+        return
+    fi
+    # A package that read wrong halfway through: everything again, once.
+    if [ -z "${OFFLINE}" ] && [ -z "${RETRIED:-}" ] &&
+       cut_while_extracting "${WORK}/install" && retry_transaction; then
+        RETRIED=true
+        logf "a package read wrong while installing; installing again: ${REPAIR}"
+        COUNT=$(wc -w <<<"${REPAIR}")
+        CURRENT=0
+        # shellcheck disable=SC2206
+        INSTALL_ARGS=(-S --overwrite '*' ${REPAIR})
         run_install
         return
     fi
@@ -966,6 +982,32 @@ drop_corrupt() {
         logf "removed the corrupt ${PACMAN_CACHE}/${file}; downloading it again"
     done < <(grep -E "${CORRUPT_RE}" "$1" | grep -oE '[A-Za-z0-9@._+-]+\.pkg\.tar\.[a-z0-9]+' | sort -u)
     return ${found}
+}
+
+# A package that read wrong while pacman extracted it, with others already
+# replaced (reports 6b3511880446, 8ca28c3d2e92: "could not extract
+# /usr/lib/compat/libavcodec.so.58 (Truncated tar archive detected while
+# reading data)", the published package being whole). pacman aborts there,
+# runs no hook, and the system is half updated until a repair at boot.
+# True when $1 shows that; a failed write (a full card) is not it.
+EXTRACT_RE="could not extract .*\\((Truncated|Damaged|.*[Dd]ecompress|.*[Cc]orrupt)"
+cut_while_extracting() {
+    grep -qE "${EXTRACT_RE}" "$1" && [ -s "${UPDATE_STATE}/pending-install" ]
+}
+
+# Makes the recorded transaction ready to run again: the cached files that
+# do not read whole go (pacman downloads them), and so do the db entries
+# pacman left half-written. Its names go in REPAIR.
+retry_transaction() {
+    local name version file
+    while read -r name version file; do
+        [ -f "${file}" ] || continue
+        zstd -q -t -- "${file}" >/dev/null 2>&1 && continue
+        rm -f -- "${file}"
+        logf "${name} ${version}: ${file} does not read whole; downloading it again"
+    done <"${UPDATE_STATE}/pending-install"
+    collect_repairs
+    [ -n "${REPAIR}" ]
 }
 
 # What this update reinstalls besides the upgrade, in REPAIR: the packages a
