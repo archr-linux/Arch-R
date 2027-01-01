@@ -96,6 +96,10 @@ unpack() {
 
 pre_configure_target() {
   if [ "${LIBMALI_NEXT}" = "yes" ]; then
+    # Ports that load the blob itself, past our libEGL.so.1 and its hook, get
+    # their Wayland display from eglGetDisplay too.
+    ${TOOLCHAIN}/bin/python3 "${PKG_DIR}/scripts/egl-display-fallback.py" \
+      "${PKG_BUILD}"/lib/aarch64-linux-gnu/libmali-${MALI_FAMILY}-${DRIVER_VERSION}.so
     # meson links the wrappers with the hook and the hook with libmali, but
     # the toolchain's --as-needed drops both (they are reached by dlsym);
     # linking them for real replaces the patchelf below, whose relocated
