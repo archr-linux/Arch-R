@@ -1249,12 +1249,12 @@ function m3u_check() { # EXIT_STATUS ELAPSED_SECONDS
   game=${ROMNAME##*/}
   game=${game%.*}
   case "$(get_setting system.language)" in
-    pt*) archr-toast error errors "${game}: falta um disco" "A lista .m3u pede ${file}, que não está no cartão. Copie o arquivo para a pasta da lista." ;;
-    es*) archr-toast error errors "${game}: falta un disco" "La lista .m3u pide ${file}, que no está en la tarjeta. Copia el archivo a la carpeta de la lista." ;;
-    ru*) archr-toast error errors "${game}: нет диска" "В списке .m3u указан ${file}, но его нет на карте. Скопируйте файл в папку списка." ;;
-    de*) archr-toast error errors "${game}: eine Disc fehlt" "Die .m3u-Liste nennt ${file}, aber die Datei ist nicht auf der Karte. Bitte in den Ordner der Liste kopieren." ;;
-    zh*) archr-toast error errors "${game}：缺少光盘文件" ".m3u 列表需要 ${file}，但卡上没有。请把文件复制到列表所在文件夹。" ;;
-    *) archr-toast error errors "${game}: a disc is missing" "The .m3u list asks for ${file}, which is not on the card. Copy it to the list's folder." ;;
+    pt*) archr-toast error errors "${game}: falta um disco" "Copie ${file} para a pasta da lista .m3u." ;;
+    es*) archr-toast error errors "${game}: falta un disco" "Copia ${file} a la carpeta de la lista .m3u." ;;
+    ru*) archr-toast error errors "${game}: нет диска" "Скопируйте ${file} в папку списка .m3u." ;;
+    de*) archr-toast error errors "${game}: eine Disc fehlt" "Bitte ${file} in den Ordner der .m3u-Liste kopieren." ;;
+    zh*) archr-toast error errors "${game}：缺少光盘文件" "请把 ${file} 复制到 .m3u 列表所在文件夹。" ;;
+    *) archr-toast error errors "${game}: a disc is missing" "Copy ${file} to the folder of the .m3u list." ;;
   esac
   EXPLAINED=1
 }
