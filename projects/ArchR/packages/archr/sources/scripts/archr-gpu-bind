@@ -7,7 +7,8 @@
 # packages own: on libmali, every /usr/{lib,lib32}/mali library over the
 # Mesa/libglvnd/wayland one (libEGL, libGLES*, libgbm, libwayland-egl),
 # /dev/null over libGL.so and over the panfrost Vulkan ICD; on panfrost,
-# /dev/null over the mali Vulkan ICD. pacman could not replace a file
+# /dev/null over the mali Vulkan ICDs and libmali's stand-in
+# (/usr/{lib,lib32}/mali-mesa) over the blob. pacman could not replace a file
 # under a mount ("Device or resource busy") and an update of mesa kept
 # the old libgbm. unbind notes the mode and lazily lifts the mounts
 # (programs that have a library open keep it); bind puts back the set
@@ -25,7 +26,7 @@ ICDS=/usr/share/vulkan/icd.d
 # /dev/null over libGL or a Vulkan ICD. The GLES-only SDL2 binds belong
 # to archr-sdl-bind.
 driver_mounts() {
-  awk '$4 ~ "^/usr/lib(32)?/mali/" { print $5; next }
+  awk '$4 ~ "^/usr/lib(32)?/mali(-mesa)?/" { print $5; next }
        $4 == "/null" && $5 ~ "^(/usr/lib(32)?/libGL\\.so|/usr/share/vulkan/icd\\.d/)" { print $5 }' \
     /proc/self/mountinfo
 }
@@ -73,8 +74,14 @@ bind() {
       done
       ;;
     panfrost)
-      [ -f "${ICDS}/mali.json" ] && ! mounted "${ICDS}/mali.json" &&
-        mount --bind /dev/null "${ICDS}/mali.json"
+      for icd in "${ICDS}"/mali*.json; do
+        [ -f "${icd}" ] && ! mounted "${icd}" && mount --bind /dev/null "${icd}"
+      done
+      for dir in /usr/lib /usr/lib32; do
+        [ -f "${dir}/mali-mesa/libmali.so.1" ] && [ -e "${dir}/libmali.so.1" ] &&
+          ! mounted "${dir}/libmali.so.1" &&
+          mount --bind "${dir}/mali-mesa/libmali.so.1" "${dir}/libmali.so.1"
+      done
       ;;
   esac
   return 0

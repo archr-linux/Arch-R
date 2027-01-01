@@ -196,6 +196,11 @@ load_driver() {
       fi
       modprobe mali_kbase
 
+      # Panfrost came first and failed: uncover the blob.
+      if mount | grep -q "on /usr/lib.*/libmali.so"; then
+        umount "/usr/lib/libmali.so.1" "/usr/lib32/libmali.so.1" 2>/dev/null
+      fi
+
       # libmali-next (g29p1) has no wl_egl_*: wayland's own libwayland-egl
       # must stay. The old libmali left /usr/lib*/mali/libwayland-egl.so*
       # behind (images shipped it outside any package, so pacman never
@@ -315,6 +320,15 @@ load_driver() {
       # library; on panfrost we WANT Mesa's libGL to be visible.
       mount | grep -q "on /usr/lib/libGL.so"   && umount /usr/lib/libGL.so   2>/dev/null
       mount | grep -q "on /usr/lib32/libGL.so" && umount /usr/lib32/libGL.so 2>/dev/null
+
+      # Ports that link their own libEGL.so.1 to the blob whenever the file
+      # exists (Need for Speed: Most Wanted) had no display here: cover it
+      # with libmali's stand-in, which leads to Mesa.
+      for lib in lib lib32; do
+        [ -f "/usr/${lib}/mali-mesa/libmali.so.1" ] && [ -e "/usr/${lib}/libmali.so.1" ] || continue
+        mount | grep -q "on /usr/${lib}/libmali.so" ||
+          mount --bind "/usr/${lib}/mali-mesa/libmali.so.1" "/usr/${lib}/libmali.so.1"
+      done
 
       # Unmask panfrost Vulkan ICD entries that the libmali path masked,
       # then mask the mali ICD so the loader picks up panfrost only.

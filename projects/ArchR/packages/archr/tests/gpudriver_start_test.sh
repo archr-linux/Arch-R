@@ -20,6 +20,8 @@ echo libmali >"$cache/ld.so.cache.driver"
 touch "$cache/ld.so.cache" "$root/dev/mali0" "$root/usr/share/vulkan/icd.d/panfrost_icd.aarch64.json"
 touch "$root"/usr/{lib,lib32}/mali/{libEGL,libGLESv2}.so "$root"/usr/{lib,lib32}/glesonly/libSDL2.so
 ln -s libEGL.so "$root/usr/lib/mali/alias.so"
+mkdir -p "$root"/usr/{lib,lib32}/mali-mesa
+touch "$root"/usr/{lib,lib32}/{libmali.so.1,mali-mesa/libmali.so.1}
 sed "s|/usr/bin/gpudriver|$root/usr/bin/gpudriver|" "$gpu/autostart/003-gpudriver" >"$root/start"
 sed -E -e "s@/(storage|etc|sys|usr|flash)/@$root/\\1/@g" -e "s@/dev/mali0@$root/dev/mali0@g" \
     -e 's/@DEFAULT_DRIVER@/libmali/g;s/@PAN@/panfrost/g;s/@DTB_OVERLAY_GPU@//g' \
@@ -131,6 +133,10 @@ for f in icd.d/mali.json icd.d/mali_32.json implicit_layer.d/VkLayer_window_syst
          implicit_layer.d/VkLayer_window_system_integration_32.json; do
     expect "$events" "mount --bind /dev/null $root/usr/share/vulkan/$f"
 done
+# A port that links libEGL.so.1 to the blob gets Mesa through it.
+for lib in "$root"/usr/{lib,lib32}; do
+    expect "$events" "mount --bind $lib/mali-mesa/libmali.so.1 $lib/libmali.so.1"
+done
 rm "$root"/usr/share/vulkan/icd.d/mali{,_32}.json "$root"/usr/share/vulkan/implicit_layer.d/*.json
 expect "$events" 'ldconfig -X'
 expect "$cache/ld.so.cache.driver" panfrost
@@ -140,7 +146,10 @@ grep -q 'fallback to panfrost succeeded' "$log"
 # A failed panfrost probe must still recover via libmali.
 rm "$pan/ff400000.gpu"
 touch "$root/dev/mali0"
+printf 'dev on %s/usr/%s/libmali.so.1.10.0\n' "$root" lib "$root" lib32 >>"$root/mounts"
 run
+# The blob comes back before libmali uses it.
+expect "$events" "umount $root/usr/lib/libmali.so.1 $root/usr/lib32/libmali.so.1"
 expect "$events" 'probe mali_kbase with panfrost'
 expect "$root/driver" libmali
 expect "$cache/ld.so.cache.driver" libmali

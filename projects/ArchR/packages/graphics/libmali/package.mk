@@ -145,6 +145,10 @@ post_makeinstall_target() {
         "${INSTALL}"/usr/share/vulkan/icd.d/mali.json
     fi
   fi
+  # What gpudriver binds over the blob on panfrost (/usr/lib32 on the arm pass).
+  local STUB_DIR="/usr/lib"
+  [ "${ARCH}" = "arm" ] && STUB_DIR="/usr/lib32"
+  sh "${PKG_DIR}/scripts/mesa-stub.sh" "${CC}" "${STUB_DIR}" "${INSTALL}${STUB_DIR}/mali-mesa/libmali.so.1"
   # S922X - mali vulkan libs need moving
   if [ "${DEVICE}" = "S922X" ] && [ "${ARCH}" = "aarch64" ]; then
     mv "${INSTALL}"/usr/lib/mali/libMaliVulkan.* "${INSTALL}"/usr/lib/
