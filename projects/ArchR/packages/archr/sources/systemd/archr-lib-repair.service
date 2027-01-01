@@ -1,12 +1,18 @@
 [Unit]
 Description=ArcherOS: install again the package of a library the launcher misses
 Documentation=file:///usr/bin/archr-lib-repair
-# Started by archr-error-report when the launcher exits with 127; no boot
-# starts it on its own.
+# Started by archr-error-report when the launcher exits with 127 or
+# crashes; no boot starts it on its own.
 After=local-fs.target
+# The first try of a boot may come before the network: again in 65 s (the
+# script waits 60 s between tries), five times at most.
+StartLimitIntervalSec=15min
+StartLimitBurst=5
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/archr-lib-repair
 Nice=10
+Restart=on-failure
+RestartSec=65
 TimeoutStartSec=10min
