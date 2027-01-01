@@ -89,6 +89,8 @@ unpack() {
 }
 
 pre_configure_target() {
+  local LIBMALI_ARCH="aarch64-linux-gnu"
+  [ "${ARCH}" = "arm" ] && LIBMALI_ARCH="arm-linux-gnueabihf"
   if [ "${LIBMALI_NEXT}" = "yes" ] && [ "${ARCH}" = "arm" ]; then
     # The mirror's patchelf left the 32-bit blob's build-id note pointer
     # (PT_NOTE and a GOT slot) on the program headers; the driver hashes
@@ -99,6 +101,10 @@ pre_configure_target() {
       "${PKG_BUILD}"/lib/arm-linux-gnueabihf/libmali-${MALI_FAMILY}-${DRIVER_VERSION}.so
   fi
   if [ "${LIBMALI_NEXT}" = "yes" ]; then
+    # Ports that load the blob itself, past our libEGL.so.1 and its hook, get
+    # their Wayland display from eglGetDisplay too.
+    ${TOOLCHAIN}/bin/python3 "${PKG_DIR}/scripts/egl-display-fallback.py" \
+      "${PKG_BUILD}"/lib/${LIBMALI_ARCH}/libmali-${MALI_FAMILY}-${DRIVER_VERSION}.so
     # meson links the wrappers with the hook and the hook with libmali, but
     # the toolchain's --as-needed drops both (they are reached by dlsym);
     # linking them for real replaces the patchelf below, whose relocated
