@@ -38,10 +38,13 @@ sleep 300 &
 wait
 PORT
 # The runner: a helper beside the game (the memory guard holds only the
-# file's name) and the port's script, as runemu.sh has them.
+# file's name), a copy of itself that only waits for another command (the
+# time played), with the ROM in its arguments as the runner has, and the
+# port's script, as runemu.sh has them.
 cat >"${TMP}/runner" <<RUN
 #!/bin/bash
 bash -c "sleep 300; :" "My Port.sh" &
+command -v sleep >/dev/null && nice -n 1 sleep 301 >/dev/null &
 bash "\${1}"
 echo done >"${TMP}/runner-after"
 sleep 300
@@ -51,7 +54,8 @@ RUNNER=$!
 RUNNERS="${RUNNER}"
 sleep 0.5
 printf '%s\n%s\nports\nportmaster\n\n' "${ROM}" "${RUNNER}" >"${CURRENT_GAME}"
-PORT_PID=$(pgrep -P "${RUNNER}" -f "/My Port.sh$" | head -1)
+PORT_PID=$(pgrep -P "${RUNNER}" -f "^bash [^ ]*/roms .ports./My Port.sh$" | head -1)
+COPY=$(pgrep -P "${RUNNER}" -f "/runner " | head -1)
 HELPER=$(pgrep -P "${RUNNER}" -f "^bash -c sleep 300; :" | head -1)
 KIDS=$(pgrep -P "${PORT_PID}" | tr '\n' ' ')
 
@@ -64,6 +68,7 @@ for k in ${KIDS}; do check "child ${k} is gone (TERM or KILL)" "$(alive "${k}")"
 check "the runner goes on" "$(alive "${RUNNER}")" alive
 check "the runner reaches its next line" "$(cat "${TMP}/runner-after" 2>/dev/null)" done
 check "the helper beside the game stays" "$(alive "${HELPER}")" alive
+check "the runner's own copy stays" "$(alive "${COPY}")" alive
 
 # No port running: the runner has no child holding the ROM.
 bash "${STOP}"
@@ -79,7 +84,7 @@ R2=$!
 RUNNERS="${RUNNERS} ${R2}"
 sleep 0.5
 printf '%s\n%s\nports\n' "${ROM}" "${R2}" >"${CURRENT_GAME}"
-P2=$(pgrep -P "${R2}" -f "/My Port.sh$" | head -1)
+P2=$(pgrep -P "${R2}" -f "^bash [^ ]*/roms .ports./My Port.sh$" | head -1)
 STUCK=$(pgrep -P "${P2}" -f 'trap' | head -1)
 check "the stuck child is there" "$(alive "${STUCK}")" alive
 bash "${STOP}" 2>"${TMP}/err"
