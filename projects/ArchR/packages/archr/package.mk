@@ -304,6 +304,9 @@ EOF
   # update brings it enabled.
   cp ${PKG_DIR}/sources/systemd/archr-battery-learn.service ${units}
   ln -sf ../archr-battery-learn.service ${units}/multi-user.target.wants/archr-battery-learn.service
+  # Repeated kernel crashes: the CPU's ceiling drops to 1296 MHz.
+  cp ${PKG_DIR}/sources/systemd/archr-cpu-rescue.service ${units}
+  ln -sf ../archr-cpu-rescue.service ${units}/multi-user.target.wants/archr-cpu-rescue.service
   # Boot tuning (archr-boot-tuning): its stop at a clean shutdown tells the
   # initramfs guard that the voltages held.
   cp ${PKG_DIR}/sources/systemd/archr-boot-tuning.service ${units}

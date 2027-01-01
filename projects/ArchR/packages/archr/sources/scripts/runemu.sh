@@ -1020,18 +1020,27 @@ case $(get_setting system.loglevel) in
   ;;
 esac
 
+### The playlist's new text (stdin), by way of a file of its own beside it:
+### a fixed name could be a link somebody left on the card.
+m3u_write() {
+  local tmp
+  tmp=$(mktemp "${ROMNAME%/*}/.m3u.XXXXXX" 2>/dev/null) || return 1
+  if cat >"${tmp}" 2>/dev/null && chmod --reference="${ROMNAME}" "${tmp}" 2>/dev/null &&
+     mv -f -- "${tmp}" "${ROMNAME}"; then
+    return 0
+  fi
+  rm -f -- "${tmp}"
+  return 1
+}
+
 ### A playlist saved by Windows Notepad starts with a UTF-8 BOM, which the
 ### cores read as part of the first disc's name, so that disc is "not
 ### found" and the game does not start. The BOM is taken out of the file.
 m3u_strip_bom() {
   case "${ROMNAME,,}" in *.m3u) ;; *) return 0 ;; esac
   [ "$(head -c 3 -- "${ROMNAME}" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = efbbbf ] || return 0
-  if tail -c +4 -- "${ROMNAME}" >"${ROMNAME}.nobom" 2>/dev/null &&
-     mv -f -- "${ROMNAME}.nobom" "${ROMNAME}"; then
+  tail -c +4 -- "${ROMNAME}" 2>/dev/null | m3u_write &&
     log $0 "Playlist: UTF-8 BOM taken out of ${ROMNAME}"
-  else
-    rm -f -- "${ROMNAME}.nobom"
-  fi
   return 0
 }
 m3u_strip_bom
@@ -1085,12 +1094,8 @@ m3u_find_discs() {
     out+=${line}$'\n'
   done <"${ROMNAME}"
   [ -n "${changed}" ] || return 0
-  if printf '%s' "${out}" >"${ROMNAME}.discs" 2>/dev/null &&
-     mv -f -- "${ROMNAME}.discs" "${ROMNAME}"; then
+  printf '%s' "${out}" | m3u_write &&
     log $0 "Playlist: the discs' paths in ${ROMNAME} now point to this card"
-  else
-    rm -f -- "${ROMNAME}.discs"
-  fi
   return 0
 }
 m3u_find_discs

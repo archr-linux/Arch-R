@@ -15,7 +15,7 @@ RUNEMU="$(dirname "${HERE}")/sources/scripts/runemu.sh"
 TMP=$(mktemp -d)
 trap 'rm -rf "${TMP}"' EXIT
 FAILED=0
-eval "$(sed -n '/^m3u_missing() {/,/^}/p; /^m3u_find_discs() {/,/^}/p; /^function m3u_check() {/,/^}/p' "${RUNEMU}")"
+eval "$(sed -n '/^m3u_write() {/,/^}/p; /^m3u_missing() {/,/^}/p; /^m3u_find_discs() {/,/^}/p; /^function m3u_check() {/,/^}/p' "${RUNEMU}")"
 log() { :; }
 archr-toast() { echo "$*" >>"${TMP}/toast"; }
 get_setting() { echo "${LANGUAGE_SET:-pt_BR}"; }
@@ -60,6 +60,12 @@ check "a missing playlist does not stop the launch" "$?" 0
 printf '/x/A (Disc 1).chd\n' >"${PSX}/Game.cue"
 ROMNAME="${PSX}/Game.cue" m3u_find_discs
 check "only playlists" "$(cat "${PSX}/Game.cue")" '/x/A (Disc 1).chd'
+
+# A card from someone else: a link with the temporary file's name.
+echo keep >"${TMP}/system"
+ln -s "${TMP}/system" "${PSX}/Game.m3u.discs"
+check "a planted link is not written through" "$(find_discs '/x/A (Disc 1).chd\n') $(cat "${TMP}/system")" "A (Disc 1).chd keep"
+check "nothing is left behind" "$(ls -A "${PSX}" | grep -vxE 'A .*|discs|Game\.(m3u|m3u\.discs|cue)')" ""
 
 # The notice.
 run() { # playlist, EXIT, SECONDS
