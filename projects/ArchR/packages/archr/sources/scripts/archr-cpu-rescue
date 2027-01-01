@@ -58,18 +58,23 @@ grep -qx "${SAFE_KHZ}" <<<"${opps}" || exit 0
 [ "$(tail -n 1 <<<"${opps}")" -gt "${SAFE_KHZ}" ] || exit 0
 mkdir -p "${STATE}" || exit 0
 
-# Did the kernel crash in the boot before? pstore keeps its record until
-# the next one, so a record already counted is an old crash.
+# Did the kernel crash in the boot before? It writes a dmesg record only
+# then. The record stays until the next crash and the RAM loses bits over
+# each reset: the text may not read, and a checksum would take an old
+# record for a new one, so its size and time tell it. Some records do not
+# make it at all; the console's, always of the boot before, may.
 crashed=0
-mark=$(cat "${R}"/sys/fs/pstore/dmesg-* 2>/dev/null | sha1sum | cut -c1-16)
-if grep -aqsE 'Kernel panic|Internal error:|Unable to handle kernel|BUG:' "${R}"/sys/fs/pstore/dmesg-* &&
-   [ "${mark}" != "$(cat "${STATE}/mark" 2>/dev/null)" ]; then
+mark=$(stat -c '%n %s %Y' "${R}"/sys/fs/pstore/dmesg-* 2>/dev/null)
+if [ -n "${mark}" ] && [ "${mark}" != "$(cat "${STATE}/mark" 2>/dev/null)" ]; then
   crashed=1
   echo "${mark}" >"${STATE}/mark"
+elif grep -aqsE 'Kernel panic|Internal error:' "${R}"/sys/fs/pstore/console-*; then
+  crashed=1
 fi
 
 # One digit per boot, the newest last.
-boots=$(tr -cd '01' <"${STATE}/boots" 2>/dev/null)${crashed}
+boots=$(cat "${STATE}/boots" 2>/dev/null)
+boots=${boots//[^01]/}${crashed}
 [ "${#boots}" -gt "${BOOTS}" ] && boots=${boots: -BOOTS}
 [ "${crashed}" = 1 ] || { echo "${boots}" >"${STATE}/boots"; exit 0; }
 count=${boots//0/}
