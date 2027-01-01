@@ -1670,6 +1670,9 @@ fi
 rm -f "${FASTFORWARD_MARK}"
 
 [ -n "${MEMORY_GUARD}" ] && kill "${MEMORY_GUARD}" 2>/dev/null
+### A port that draws by itself and was closed by force leaves sway without
+### the screen: it goes back before anything below draws or asks for it.
+archr-vt-back &>>${OUTPUT_LOG}
 ### The exit shortcut (Select + Start, input_sense) closed the game: the
 ### player asked for it, so a port's script or an emulator ended by a
 ### signal is no error for the launcher ("ended with an error (1)").
