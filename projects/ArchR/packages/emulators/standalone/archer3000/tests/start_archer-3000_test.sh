@@ -89,6 +89,18 @@ sed -i -e '/^UIScaleFactor/d' -e '1s/^/\xef\xbb\xbf/' "$sys/ppsspp.ini"; launch;
 rm -f "$sys/.archr-ui-scale-v1"
 sed -i 's/^UIScaleFactor = .*/UIScaleFactor = 2/' "$sys/ppsspp.ini"; launch; [[ "$(scale)" = 2 ]]
 sed -i 's/^UIScaleFactor = .*/UIScaleFactor = -4/' "$sys/ppsspp.ini"
+# Select+Start quits at any time: PPSSPP's question after 300 seconds without
+# a save (its default) goes away once, in the per-game configs too; a time
+# the player chose stays.
+ask() { sed -n 's/^AskForExitConfirmationAfterSeconds = //p' "${1:-$sys/ppsspp.ini}"; }
+[[ "$(ask)" = 0 ]] || { echo "new install still asks: '$(ask)'" >&2; exit 1; }
+rm -f "$sys/.archr-exit-ask-v1"
+printf '[General]\nAskForExitConfirmationAfterSeconds = 300\n' > "$sys/ULUS10000_ppsspp.ini"
+sed -i 's/^\(AskForExitConfirmationAfterSeconds\) = .*/\1 = 300/' "$sys/ppsspp.ini"; launch
+[[ "$(ask)" = 0 && "$(ask "$sys/ULUS10000_ppsspp.ini")" = 0 ]]
+sed -i 's/^\(AskForExitConfirmationAfterSeconds\) = .*/\1 = 300/' "$sys/ppsspp.ini"; launch; [[ "$(ask)" = 300 ]]
+rm -f "$sys/.archr-exit-ask-v1" "$sys/ULUS10000_ppsspp.ini"
+sed -i 's/^\(AskForExitConfirmationAfterSeconds\) = .*/\1 = 600/' "$sys/ppsspp.ini"; launch; [[ "$(ask)" = 600 ]]
 echo '# user control' >> "$sys/controls.ini"
 echo '# user setting' >> "$sys/ppsspp.ini"
 cp "$sys/ppsspp.ini" "$tmp/saved"

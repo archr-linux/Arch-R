@@ -79,6 +79,21 @@ if [ -f "${INI}" ] && [ ! -e "${SCALE_MARK}" ] &&
   fi
   touch "${SCALE_MARK}"
 fi
+# Select+Start quits the game, but 300 seconds after the last save PPSSPP asks
+# first, and pressing the pair again does not answer: people thought the game
+# was stuck and reset the console. Once, a config still on that default stops
+# asking, the per-game ones too; a time the player chose stays.
+EXIT_MARK="${CONF_DIR}/.exit-ask-20270101"
+if [ -f "${INI}" ] && [ ! -e "${EXIT_MARK}" ]; then
+  if ! grep -q '^AskForExitConfirmationAfterSeconds =' "${INI}"; then
+    sed -i '0,/\[General\]/s//&\nAskForExitConfirmationAfterSeconds = 0/' "${INI}"
+  fi
+  for ini in "${INI}" "${INI%/*}"/*_ppsspp.ini; do
+    [ -f "${ini}" ] || continue
+    sed -i 's/^AskForExitConfirmationAfterSeconds = 300\r\{0,1\}$/AskForExitConfirmationAfterSeconds = 0/' "${ini}"
+  done
+  touch "${EXIT_MARK}"
+fi
 ASKIP=$(get_setting auto_frame_skip "${PLATFORM}" "${GAME}")
 FSKIP=$(get_setting frame_skip "${PLATFORM}" "${GAME}")
 FSKIP_USER=${FSKIP}

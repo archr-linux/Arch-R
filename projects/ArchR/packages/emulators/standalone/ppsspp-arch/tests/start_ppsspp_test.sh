@@ -92,6 +92,23 @@ ini TextureBackoffCache True
 run
 expect "migration runs once" "True" "$(key TextureBackoffCache "${INI}")"
 
+# Select+Start quits at any time: PPSSPP's question after 300 seconds without
+# a save (its default) goes away once, in the per-game configs too; a time
+# the player chose stays.
+ASK=AskForExitConfirmationAfterSeconds
+GAMEINI="${TMP}/conf/PSP/SYSTEM/ULUS10000_ppsspp.ini"
+expect "new install: no exit question" "0" "$(key ${ASK} "${INI}")"
+rm -f "${TMP}/conf/.exit-ask-20270101"
+printf '[General]\n%s = 300\n' "${ASK}" >"${GAMEINI}"
+ini ${ASK} 300; run
+expect "exit question off" "0" "$(key ${ASK} "${INI}")"
+expect "exit question off per game" "0" "$(key ${ASK} "${GAMEINI}")"
+ini ${ASK} 300; run
+expect "exit question back on by the player" "300" "$(key ${ASK} "${INI}")"
+rm -f "${TMP}/conf/.exit-ask-20270101" "${GAMEINI}"
+ini ${ASK} 600; run
+expect "the player's own exit question" "600" "$(key ${ASK} "${INI}")"
+
 # A second start adds no second Exit App; the user's own Exit App stays.
 run
 expect "one exit app" "1" "$(grep -c '^Exit App = ' "${CTL}")"
