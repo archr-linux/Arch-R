@@ -73,6 +73,36 @@ chmod +x "${TMP}/bin/"*
 
 "${SAVE_EXIT}" switch >/dev/null 2>&1
 check "no game: exit 1" "$?" "1"
+# FN with a tool open and no game: it closes the tool, as Select + Start
+# does, but never in the middle of a port's installation or of a copy.
+export TOOL_TMP="${TMP}/tooltmp" TOOL_FILES="${TMP}/roms"
+mkdir -p "${TOOL_TMP}/tmpab12" "${TOOL_FILES}/ports"
+tap() { "${SAVE_EXIT}" switch >/dev/null 2>&1; echo "$? $(sleep 0.3; running)"; }
+for tool in PortMaster.sh commander fileman; do
+  emulator "${tool}" ":"
+  check "tool ${tool}: FN closes it" "$(tap)" "0 closed"
+  stop
+done
+emulator scummvm ":"
+check "an emulator's own menu: FN leaves it" "$(tap)" "1 running"
+stop
+emulator PortMaster.sh ":"
+echo zip >"${TOOL_TMP}/tmpab12/port.zip"
+check "PortMaster downloading or installing a port: FN leaves it" "$(tap)" "3 running"
+touch -d '1 hour ago' "${TOOL_TMP}/tmpab12/port.zip"
+check "a port's file left by an earlier PortMaster: FN closes it" "$(tap)" "0 closed"
+stop
+rm -f "${TOOL_TMP}/tmpab12/port.zip"
+printf '#!/bin/bash\nexec 7>"%s"\nwhile :; do sleep 0.05; done\n' "${TOOL_FILES}/ports/copy.bin" >"${TMP}/bin/fileman"
+bash -c "\"${TMP}/bin/fileman\"; exit 0" & EMU=$!
+echo fileman >"${KILL_DATA}"; sleep 0.2
+check "a tool writing a file: FN leaves it" "$(tap)" "3 running"
+pkill -f "${TMP}/bin/fileman"; stop
+emulator PortMaster.sh ":"
+"${SAVE_EXIT}" battery >/dev/null 2>&1
+check "the battery with a tool open: still no game" "$? $(running)" "1 running"
+stop
+rm -f "${KILL_DATA}"
 "${SAVE_EXIT}" nonsense >/dev/null 2>&1
 check "a wrong reason: exit 2" "$?" "2"
 "${SAVE_EXIT}" shutdown >/dev/null 2>&1

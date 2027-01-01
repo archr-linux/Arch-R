@@ -74,6 +74,8 @@
 : "${GRIM:=grim}"
 : "${KILL_DATA:=/tmp/.process-kill-data}"
 : "${PORT_STOP:=/usr/bin/archr-port-stop}"
+: "${TOOL_TMP:=/tmp}"
+: "${TOOL_FILES:=/storage}"
 # Tenths of a second: for a state file to appear, for the game to close
 # after the signal (RetroArch takes about 1 s with its state on the R36S),
 # and for another run holding the lock (battery, suspend).
@@ -133,6 +135,35 @@ wait_state() {
 
 alive() {
   kill -0 "$1" 2>/dev/null
+}
+
+# The tool open (TOOL) is installing a port or writing files: closing it now
+# would leave them half done. PortMaster downloads a port as a .zip into its
+# temporary folder and keeps it there until the port is installed.
+tool_busy() {
+  local pid
+  [ -n "$(find "${TOOL_TMP}" -maxdepth 2 -name '*.zip' -newer "${KILL_DATA}" -print -quit 2>/dev/null)" ] && return 0
+  for pid in $(pidof "${TOOL}" python3 cp mv tar unzip 7zzs; pgrep -x "${TOOL}"); do
+    # An entry of fd/ has the write bit when the file is open for writing.
+    [ -n "$(find "/proc/${pid}/fd" -type l \( -lname '*.zip' -o -perm /200 -lname "${TOOL_FILES}/*" ! -lname '*log*' \) -print -quit 2>/dev/null)" ] && return 0
+  done
+  return 1
+}
+
+# Closes the tool set_kill named and ends; returns when what is open is not
+# one (the launcher, an emulator's own menu, which may have a game inside).
+close_tool() {
+  TOOL="$(cat "${KILL_DATA}" 2>/dev/null)"
+  case "${TOOL}" in
+    PortMaster.sh|commander|fileman|foot|qterminal) ;;
+    *) return 0 ;;
+  esac
+  if tool_busy; then
+    echo "archr-game-save-exit: ${TOOL} is installing or writing files, it stays open" >&2
+    exit 3
+  fi
+  killall "${TOOL}" 2>/dev/null
+  exit 0
 }
 
 # A card on screen saying the emulator saves no state; the game stays.
@@ -203,6 +234,9 @@ if [ -r "${CURRENT_GAME}" ]; then
   { IFS= read -r ROM; IFS= read -r PID; IFS= read -r PLATFORM; IFS= read -r EMULATOR; IFS= read -r CORE; } <"${CURRENT_GAME}"
 fi
 if [ -z "${ROM}" ] || [[ ! "${PID}" =~ ^[0-9]+$ ]] || ! alive "${PID}"; then
+  # A tool opened from the launcher: the tap closes it. People pressed FN
+  # there and, stuck, reset the console.
+  [ "${REASON}" = switch ] && close_tool
   echo "archr-game-save-exit: no game is running" >&2
   exit 1
 fi

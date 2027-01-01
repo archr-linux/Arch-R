@@ -1,0 +1,139 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2027-present ArchR (https://github.com/archr-linux/Arch-R)
+# archr-refresh-rate: the screen's refresh rate, only among the ones the
+# panel lists (Sound and screen › Refresh rate, and a module's refresh-rate
+# permission). A change goes back by itself unless it is kept: a panel may
+# list a rate it does not show well, and then the question is not readable.
+#
+#   archr-refresh-rate list      the rates, one a line, the panel's own first:
+#                                "<Hz> [preferred] [current]"; exit 1 (nothing
+#                                printed) where there is a single one
+#   archr-refresh-rate status    "<now> <the panel's own> <rate,rate,...>", one
+#                                line, also where there is a single rate
+#   archr-refresh-rate try RATE  change now; back in REFRESH_BACK seconds
+#   archr-refresh-rate keep      keep the rate being tried and save it
+#                                (system.display_mode, read at boot)
+#   archr-refresh-rate undo      back now
+#
+# A game's own rate is <system>["<rom>"].display_mode, which runemu.sh applies.
+
+. "${REFRESH_PROFILE:-/etc/profile.d/001-functions}"
+
+# Rates are written with a dot whatever the language.
+export LC_ALL=C
+
+: "${REFRESH_TRIAL:=/run/archr/refresh-trial}"
+: "${REFRESH_BACK:=10}"
+BACK_UNIT=archr-refresh-back
+
+# The timer runs outside the session.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/var/run/0-runtime-dir}"
+if [ -z "${WAYLAND_DISPLAY}" ]; then
+  for s in "${XDG_RUNTIME_DIR}"/wayland-*; do
+    [ -S "${s}" ] && export WAYLAND_DISPLAY="${s##*/}" && break
+  done
+fi
+
+# "<output> <size> <Hz> [preferred] [current]" for each mode of the size in
+# use on the output that is on.
+modes() {
+  wlr-randr 2>/dev/null | awk '
+    /^[^ ]/ { out = $1; on = 0; next }
+    $1 == "Enabled:" { on = ($2 == "yes" && !done); if (on) done = 1; next }
+    on && $2 == "px," {
+      n++; o[n] = out; size[n] = $1
+      r = sprintf("%.3f", $3); sub(/0+$/, "", r); sub(/\.$/, "", r); rate[n] = r
+      flags[n] = (/preferred/ ? " preferred" : "") (/current/ ? " current" : "")
+      if (/current/) cur = $1
+    }
+    END { for (i = 1; i <= n; i++) if (size[i] == cur) print o[i], size[i], rate[i] flags[i] }'
+}
+
+# Without twins (50.007 beside 50): of two rates this close, the panel's own
+# stays, then the one in use, then the round one.
+list() {
+  modes | awk '
+    {
+      rank = (/preferred/ ? 0 : / current/ ? 1 : $3 == int($3) ? 2 : 3)
+      line = $3; for (i = 4; i <= NF; i++) line = line " " $i
+      print rank, $3, line
+    }' | sort -k1,1n -k2,2nr | awk '
+    {
+      for (i in kept) { d = kept[i] - $2; if (d < 0) d = -d; if (d < 0.055) next }
+      kept[NR] = $2
+      line = $3; for (i = 4; i <= NF; i++) line = line " " $i
+      print ($1 == 0 ? 0 : 1), $2, line
+    }' | sort -k1,1n -k2,2nr | cut -d' ' -f3-
+}
+
+# Changes to RATE, which must be one of the screen's.
+apply() {
+  local out size rate
+  read -r out size rate _ < <(modes | awk -v want="$1" '$3 == want')
+  [ -n "${rate}" ] || return 1
+  wlr-randr --output "${out}" --mode "${size}@${rate}" >/dev/null 2>&1
+}
+
+call_off() {
+  systemctl stop "${BACK_UNIT}.timer" >/dev/null 2>&1
+}
+
+case "$1" in
+  list)
+    rates=$(list)
+    [ "$(printf '%s\n' "${rates}" | wc -l)" -gt 1 ] || exit 1
+    printf '%s\n' "${rates}"
+    ;;
+  status)
+    list | awk '
+      / current/ { now = $1 }
+      / preferred/ { own = $1 }
+      { all = all (NR > 1 ? "," : "") $1 }
+      END { if (!NR) exit 1; print now, (own ? own : now), all }'
+    ;;
+  try)
+    [[ "$2" =~ ^[0-9]+(\.[0-9]+)?$ ]] && modes | awk -v want="$2" '$3 == want { f = 1 } END { exit !f }' || {
+      echo "archr-refresh-rate: '$2' is not one of the screen's rates" >&2
+      exit 2
+    }
+    # A second try before an answer keeps the first way back.
+    if [ -r "${REFRESH_TRIAL}" ]; then
+      before=$(cut -d' ' -f2 "${REFRESH_TRIAL}")
+    else
+      before=$(modes | awk '/ current/ { print $3; exit }')
+    fi
+    call_off
+    mkdir -p "${REFRESH_TRIAL%/*}"
+    echo "$2 ${before}" >"${REFRESH_TRIAL}"
+    # The way back is armed before the change.
+    if ! systemd-run --quiet --collect --unit="${BACK_UNIT}" --on-active="${REFRESH_BACK}s" \
+      --timer-property=AccuracySec=200ms "$(command -v archr-refresh-rate || echo "$0")" undo ||
+      ! apply "$2"; then
+      call_off
+      rm -f "${REFRESH_TRIAL}"
+      exit 1
+    fi
+    ;;
+  keep)
+    # Taken by rename: the timer and the answer may come together.
+    mv "${REFRESH_TRIAL}" "${REFRESH_TRIAL}.keep" 2>/dev/null || exit 1
+    call_off
+    rate=$(cut -d' ' -f1 "${REFRESH_TRIAL}.keep")
+    rm -f "${REFRESH_TRIAL}.keep"
+    # The panel's own rate is the one without a setting.
+    modes | awk -v want="${rate}" '$3 == want && / preferred/ { f = 1 } END { exit !f }' && rate=default
+    set_setting system.display_mode "${rate}"
+    ;;
+  undo)
+    mv "${REFRESH_TRIAL}" "${REFRESH_TRIAL}.undo" 2>/dev/null || exit 1
+    call_off
+    before=$(cut -d' ' -f2 "${REFRESH_TRIAL}.undo")
+    rm -f "${REFRESH_TRIAL}.undo"
+    apply "${before}"
+    ;;
+  *)
+    echo "usage: $0 list | status | try RATE | keep | undo" >&2
+    exit 2
+    ;;
+esac

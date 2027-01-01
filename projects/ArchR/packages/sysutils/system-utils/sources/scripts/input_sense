@@ -585,6 +585,27 @@ port_exit_stop() {
   wait "${PORT_EXIT_TIMER}" 2>/dev/null
   PORT_EXIT_TIMER=""
 }
+# One of the two let go before the time: a notice says to hold them, once in
+# the port's run. Some ports close with a tap of the two: it waits, and a
+# port that is gone by then says nothing.
+: "${PORT_EXIT_HINT:=1}"
+: "${PORT_EXIT_HINTED:=/run/archr/port-exit-hinted}"
+port_exit_release() {
+  local run
+  [ -n "${PORT_EXIT_TIMER}" ] || return 0
+  # Held all the time: the port is already closing.
+  kill -0 "${PORT_EXIT_TIMER}" 2>/dev/null || { port_exit_stop; return 0; }
+  port_exit_stop
+  port_runs || return 0
+  run="$(cat "${CURRENT_GAME}")"
+  [ "${run}" != "$(cat "${PORT_EXIT_HINTED}" 2>/dev/null)" ] || return 0
+  printf '%s\n' "${run}" >"${PORT_EXIT_HINTED}"
+  (
+    sleep "${PORT_EXIT_HINT}"
+    port_runs || exit 0
+    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/var/run/0-runtime-dir}" archr-osd send port-exit >/dev/null 2>&1
+  ) &
+}
 port_exit_start() {
   port_exit_stop
   port_runs || return 0
@@ -1028,7 +1049,7 @@ watch_inputs | grep --line-buffered "EV_KEY\|EV_SW\|error reading" | while next_
         elif [[ "${line}" =~ ${RELEASE} ]]; then
           ${DEBUG} && log $0 "${FUNCTION_HOTKEY_B_EVENT}: Released"
           HOTKEY_B_PRESSED=false
-          port_exit_stop
+          port_exit_release
         fi
       ;;
       (${FUNCTION_HOTKEY_C_EVENT})
@@ -1046,7 +1067,7 @@ watch_inputs | grep --line-buffered "EV_KEY\|EV_SW\|error reading" | while next_
         elif [[ "${line}" =~ ${RELEASE} ]]; then
           ${DEBUG} && log $0 "${FUNCTION_HOTKEY_C_EVENT}: Released"
           HOTKEY_C_PRESSED=false
-          port_exit_stop
+          port_exit_release
         fi
       ;;
       (${FUNCTION_HOTKEY_DPAD_UP_EVENT}|${FUNCTION_HOTKEY_HAT_UP_EVENT})
