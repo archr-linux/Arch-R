@@ -1,0 +1,10 @@
+[Unit]
+Description=ArcherOS memory: how soon a game that fills it is closed, by the card's speed
+ConditionPathExists=/sys/kernel/mm/lru_gen/min_ttl_ms
+
+[Service]
+Type=exec
+Nice=10
+# A game's own reads come first; a busy card is asked again 30 s later.
+IOSchedulingClass=idle
+ExecStart=/usr/bin/archr-memory-ttl
