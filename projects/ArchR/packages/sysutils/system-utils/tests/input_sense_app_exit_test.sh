@@ -45,6 +45,8 @@ KILL_DATA="${d}/kill-data"
 CURRENT_GAME="${d}/current-game"
 EXIT_SHORTCUT="${d}/exit-shortcut"
 PORT_EXIT_HOLD=1
+PORT_EXIT_HINT=0.2
+PORT_EXIT_HINTED="${d}/hinted"
 PATH="${d}/bin:\${PATH}"
 PROFILE
   cat >"${d}/bin/udevadm" <<STUB
@@ -62,6 +64,7 @@ exec sleep 600
 STUB
   printf '#!/bin/sh\necho "$*" >>"%s/calls"\n' "${d}" >"${d}/bin/killall"
   printf '#!/bin/sh\necho port-stop >>"%s/calls"\n' "${d}" >"${d}/bin/archr-port-stop"
+  printf '#!/bin/sh\necho "osd $*" >>"%s/calls"\n' "${d}" >"${d}/bin/archr-osd"
   printf '#!/bin/sh\nexit 0\n' | tee "${d}/bin/mkcontroller" >"${d}/bin/systemd-run"
   chmod +x "${d}/bin/"*
   INPUT_SENSE_PROFILE="${d}/profile" setsid bash "${SCRIPT}" >/dev/null 2>&1 &
@@ -83,10 +86,12 @@ BOTH=("${SEL1}" "${STA1}" "${SEL0}" "${STA0}")
   scene "app: the exit shortcut turned off" "" "" "scummvm" "hotkey.exit.enabled=0" "${BOTH[@]}" &
   scene "game: Select + Start stays the game's" "" "/roms/psp/a.iso" "-9 ppsspp" "" "${BOTH[@]}" &
   scene "game: L1 + Select + Start closes it" "-9 ppsspp" "/roms/psp/a.iso" "-9 ppsspp" "" "${L11}" "${SEL1}" "${STA1}" &
-  scene "port: Select + Start stays the port's" "" "/roms/ports/a.sh" "@port" "" "${BOTH[@]}" &
+  scene "port: Select + Start stays the port's, and says to hold them" "osd send port-exit" "/roms/ports/a.sh" "@port" "" "${BOTH[@]}" &
   scene "port: the two held alone close it, once" "port-stop" "/roms/ports/a.sh" "@port" "" "${SEL1}" "${STA1}" "sleep 1.6" "${SEL0}" "${STA0}" &
-  scene "port: let go before the time" "" "/roms/ports/a.sh" "@port" "" "${SEL1}" "${STA1}" "sleep 0.5" "${STA0}" "sleep 1" "${SEL0}" &
+  scene "port: let go before the time" "osd send port-exit" "/roms/ports/a.sh" "@port" "" "${SEL1}" "${STA1}" "sleep 0.5" "${STA0}" "sleep 1" "${SEL0}" &
   scene "port: another button meanwhile is the port's" "" "/roms/ports/a.sh" "@port" "" "${SEL1}" "${STA1}" "sleep 0.3" "${A1}" "sleep 1.3" "${STA0}" &
+  scene "port: the notice comes once in a run" "osd send port-exit" "/roms/ports/a.sh" "@port" "" "${BOTH[@]}" "sleep 0.5" "${BOTH[@]}" &
+  scene "port: tapped with the exit shortcut turned off" "" "/roms/ports/a.sh" "@port" "hotkey.exit.enabled=0" "${BOTH[@]}" &
   scene "port: held, the exit shortcut turned off" "" "/roms/ports/a.sh" "@port" "hotkey.exit.enabled=0" "${SEL1}" "${STA1}" "sleep 1.6" &
   scene "port: L1 + Select + Start closes it at once" "port-stop" "/roms/ports/a.sh" "@port" "" "${L11}" "${SEL1}" "${STA1}" "sleep 1.6" &
   scene "game: the two held stay the game's" "" "/roms/psp/a.iso" "-9 ppsspp" "" "${SEL1}" "${STA1}" "sleep 1.6" &
@@ -100,4 +105,4 @@ BOTH=("${SEL1}" "${STA1}" "${SEL0}" "${STA0}")
   scene "installer: never by accident" "" "" "installer" "" "${BOTH[@]}" &
   wait
 } | tee "${TMP}/out"
-[ "$(grep -c '^ok ' "${TMP}/out")" = 22 ] || exit 1
+[ "$(grep -c '^ok ' "${TMP}/out")" = 24 ] || exit 1
