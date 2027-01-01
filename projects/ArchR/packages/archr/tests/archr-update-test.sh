@@ -71,6 +71,21 @@ for ((i = 1; i < $#; i++)); do
   [ "${!i}" = --config ] && { j=$((i + 1)); CONF="${!j}"; }
 done
 [ -n "${CONF}" ] && cp "${CONF}" "${FAKE}/conf-used"
+# A package whose file reads wrong while pacman extracts it, after others
+# were replaced (reports 6b3511880446, 8ca28c3d2e92): pacman stops there,
+# and the package's db entry is left without desc.
+truncated() {
+  [ "$1" = "${FAKE_TRUNC:-}" ] || return 0
+  [ "$(cat "${FAKE}/trunc-count" 2>/dev/null || echo 0)" -lt "${FAKE_TRUNC_TIMES:-1}" ] || return 0
+  echo $(($(cat "${FAKE}/trunc-count" 2>/dev/null || echo 0) + 1)) >"${FAKE}/trunc-count"
+  mkdir -p "${PACMAN_DB}/local/$1-9-9"
+  echo "error: could not extract /usr/lib/compat/libavcodec.so.58 (${FAKE_TRUNC_MSG:-Truncated tar archive detected while reading data})"
+  echo "error: problem occurred while upgrading $1"
+  echo "error: could not commit transaction"
+  echo "error: failed to commit transaction (transaction aborted)"
+  echo "Errors occurred, no packages were upgraded."
+  exit 1
+}
 case "$1" in
   -Qlq) cat "${FAKE}/files-$2" 2>/dev/null ;;
   -Q) cat "${FAKE}/installed" ;;
@@ -129,9 +144,15 @@ case "$1" in
   -S)
     # A reinstall of named packages (a repair): each one, nothing else.
     if [ "$2" = --overwrite ]; then
+      [ -n "${FAKE_REPAIR_NET:-}" ] && {
+        echo "error: failed retrieving file 'x.pkg.tar.zst' from github.com : Could not resolve host: github.com"
+        echo "error: failed to commit transaction (invalid url for server)"; exit 1; }
+      # What is left in the cache when the reinstall starts.
+      ls "${PACMAN_CACHE}" >"${FAKE}/cache-seen"
       for n in "${@:4}"; do
         case "$n" in -*) break ;; esac
         echo "reinstalling $n..."
+        truncated "$n"
         echo "$n" >>"${FAKE}/repaired"
       done
       exit 0
@@ -220,6 +241,7 @@ case "$1" in
         echo "error: failed retrieving file '$n-$v-aarch64.pkg.tar.zst' from github.com : Could not resolve host: github.com"
         echo "error: failed to commit transaction (invalid url for server)"; exit 1; }
       echo "upgrading $n..."
+      truncated "$n"
       [ -n "${FAKE_INSTALL_FAIL:-}" ] && { echo "error: failed to commit transaction (conflicting files)"; exit 1; }
       sleep "${FAKE_STEP:-0.3}"
     done <"${FAKE}/offered"
@@ -230,6 +252,13 @@ case "$1" in
 esac
 EOF
 printf '#!/bin/sh\nexit ${FAKE_PING:-0}\n' >"${TMP}/bin/ping"
+# zstd -t: only the package FAKE_BAD_ZST names reads wrong.
+cat >"${TMP}/bin/zstd" <<'EOF'
+#!/bin/sh
+[ -n "${FAKE_BAD_ZST:-}" ] || exit 0
+case "$*" in *"/${FAKE_BAD_ZST}-"*) exit 1 ;; esac
+exit 0
+EOF
 cat >"${TMP}/bin/curl" <<'EOF'
 #!/bin/sh
 echo "curl $*" >>"${FAKE}/calls"
@@ -303,7 +332,7 @@ wait_for() {
 }
 reset() {
   rm -rf "${TMP}/cache"/* "${TMP}/state" "${TMP}/calls" "${TMP}/done-S" "${TMP}/installed-ok" "${TMP}/inhibit" "${TMP}/failed-once" "${TMP}/drops" \
-    "${TMP}/marker-seen" "${TMP}/corrupt-count" "${TMP}/repaired"
+    "${TMP}/marker-seen" "${TMP}/corrupt-count" "${TMP}/repaired" "${TMP}/trunc-count" "${TMP}/cache-seen" "${TMP}/db/local/retroarch-9-9"
 }
 
 ### check --json
@@ -627,6 +656,34 @@ reset
 OUT=$(FAKE_CORRUPT=retroarch FAKE_CORRUPT_TIMES=2 run)
 check "corrupt twice: one retry only, then the error" "$(field reason <<<"${OUT}")|$(grep -c 'pacman -Suw' "${TMP}/calls")|$(field line <<<"${OUT}")" \
   "install|2|error: failed to commit transaction (cannot open package file)"
+
+# A package that reads wrong while pacman extracts it, with others already
+# replaced: the bad file goes, the whole transaction is installed again at
+# once, and nothing is left for the repair at boot.
+reset
+OUT=$(FAKE_TRUNC=retroarch FAKE_BAD_ZST=retroarch run MOVED_DIR="${TMP}/moved-cut")
+check "a package cut while extracting: installed again at once" \
+  "$?|$(field phase <<<"${OUT}")|$(tr '\n' ' ' <"${TMP}/repaired")|$(ls -A "${TMP}/state" | grep -c pending)" \
+  "0|done|linux retroarch |0"
+check "only the bad file left the cache" "$(tr '\n' ' ' <"${TMP}/cache-seen")" "linux-6.12.95-1-aarch64.pkg.tar.zst "
+check "the half-written db entry was set aside" "$(ls -d "${TMP}"/moved-cut/*/db-local/retroarch-9-9 2>/dev/null | wc -l)|$([ -e "${TMP}/db/local/retroarch-9-9" ] && echo left || echo gone)" "1|gone"
+reset
+OUT=$(FAKE_TRUNC=retroarch run MOVED_DIR="${TMP}/moved-cut")
+check "a good file the card read wrong once: kept and installed" \
+  "$(field phase <<<"${OUT}")|$(grep -c retroarch "${TMP}/cache-seen")" "done|1"
+reset
+OUT=$(FAKE_TRUNC=retroarch FAKE_TRUNC_TIMES=2 run MOVED_DIR="${TMP}/moved-cut")
+check "cut twice: one retry only, the record stays for the boot" \
+  "$(field reason <<<"${OUT}")|$(grep -c 'pacman -S --overwrite' "${TMP}/calls")|$(cut -d' ' -f1 "${TMP}/state/pending-install" | tr '\n' ' ')" \
+  "install|1|linux retroarch "
+reset
+OUT=$(FAKE_TRUNC=retroarch FAKE_BAD_ZST=retroarch FAKE_REPAIR_NET=1 FAKE_PING=0 run MOVED_DIR="${TMP}/moved-cut")
+check "no network for the retry: the record stays for the boot" \
+  "$(field phase <<<"${OUT}")|$(cut -d' ' -f1 "${TMP}/state/pending-install" 2>/dev/null | tr '\n' ' ')" "error|linux retroarch "
+reset
+OUT=$(FAKE_TRUNC=retroarch FAKE_TRUNC_MSG="Write failed: No space left on device" run MOVED_DIR="${TMP}/moved-cut")
+check "a full card is not a bad package: no retry" \
+  "$(field reason <<<"${OUT}")|$(grep -c 'pacman -S --overwrite' "${TMP}/calls")" "install|0"
 
 # What a repair at boot could not bring back, and a half-written db entry
 # (report 1ad5a5b49a74): reinstalled by the next update, also with nothing
