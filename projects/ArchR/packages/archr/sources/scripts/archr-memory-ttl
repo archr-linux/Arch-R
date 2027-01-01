@@ -1,0 +1,75 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2027-present ArchR (https://github.com/archr-linux/Arch-R)
+"""How soon the kernel closes a game that filled the memory, by the card.
+
+MGLRU's min_ttl_ms calls the OOM killer when the pages used in the last N ms
+cannot all stay in RAM. At 1000 (the boot value, archr-mglru.conf) a game
+that only loads fast is closed with the whole swap free: DuckStation, Azahar
+and melonDS in the error reports, and 215 + 500 MB in 2 s in a test. At 100
+the same load lives, and a real shortage is still closed in 5 to 8 s.
+
+But under that pressure the kernel drops the programs' pages too and reads
+some 200 MB of them again. From a card that reads 1.7 MB/s the console stood
+still for 25 to 74 s, so only a card that reads fast gets the short limit.
+"""
+import mmap
+import os
+import random
+import sys
+import time
+
+TTL_FILE = '/sys/kernel/mm/lru_gen/min_ttl_ms'
+FAST_MS, SLOW_MS = 100, 1000
+# MB/s in scattered 64 KB reads: 37 on a good card, 1.7 on the slow one.
+FAST_CARD = 25
+BLOCK, READS, BUDGET = 64 << 10, 24, 1.0
+TRIES, WAIT = 3, 30
+
+
+def root_disk():
+    st = os.stat('/')
+    node = '/sys/dev/block/%d:%d' % (os.major(st.st_dev), os.minor(st.st_dev))
+    return '/dev/' + os.path.basename(os.path.realpath(node))
+
+
+def card_speed(path, clock=time.monotonic):
+    """MB/s of scattered reads past the page cache, for BUDGET seconds at most."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    try:
+        blocks = os.lseek(fd, 0, os.SEEK_END) // BLOCK
+        buf = mmap.mmap(-1, BLOCK)  # aligned, as O_DIRECT asks
+        start = clock()
+        for n in range(1, READS + 1):
+            os.preadv(fd, [buf], random.randrange(blocks) * BLOCK)
+            spent = clock() - start
+            if spent >= BUDGET:
+                break
+        return n * BLOCK / 1e6 / max(spent, 1e-6)
+    finally:
+        os.close(fd)
+
+
+def settle(ttl_file, speed, wait):
+    if not os.path.exists(ttl_file):
+        return
+    ms = SLOW_MS
+    for n in range(TRIES):
+        if n:
+            wait(WAIT)  # the card may have been busy
+        try:
+            got = speed()
+        except OSError as e:
+            print('archr-memory-ttl: the card did not read: %s' % e, file=sys.stderr)
+            continue
+        print('archr-memory-ttl: the card reads %.1f MB/s' % got, flush=True)
+        if got >= FAST_CARD:
+            ms = FAST_MS
+            break
+    with open(ttl_file, 'w') as f:
+        f.write('%d\n' % ms)
+    print('archr-memory-ttl: min_ttl_ms %d' % ms, flush=True)
+
+
+if __name__ == '__main__':
+    settle(TTL_FILE, lambda: card_speed(root_disk()), time.sleep)

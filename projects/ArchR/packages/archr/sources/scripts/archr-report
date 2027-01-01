@@ -229,7 +229,8 @@ state() {
   f="${ROOT}/sys/devices/system/cpu/cpufreq/policy0"
   echo "cpu: $(cat "${f}/scaling_governor" 2>/dev/null), $(($(cat "${f}/scaling_cur_freq" 2>/dev/null || echo 0) / 1000)) MHz now, $(($(cat "${f}/scaling_max_freq" 2>/dev/null || echo 0) / 1000)) MHz max"
   awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } /^SwapTotal:/ { st = $2 } /^SwapFree:/ { sf = $2 }
-    END { printf "memory: %d MB free of %d MB, swap %d MB used\n", a / 1024, t / 1024, (st - sf) / 1024 }' \
+    END { printf "memory: %d MB free of %d MB, swap %d MB used of %d MB, hot pages kept %s ms\n", a / 1024, t / 1024, (st - sf) / 1024, st / 1024, ttl }' \
+    ttl="$(cat "${ROOT}/sys/kernel/mm/lru_gen/min_ttl_ms" 2>/dev/null || echo ?)" \
     "${ROOT}/proc/meminfo" 2>/dev/null
   df -Pm "${ROOT}/storage" 2>/dev/null | awk 'NR == 2 { printf "storage: %d MB free of %d MB\n", $4, $2 }'
   # The ROMs often live on their own (exFAT) partition or card: a full one

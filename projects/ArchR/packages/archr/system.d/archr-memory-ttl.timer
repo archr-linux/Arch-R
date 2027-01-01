@@ -1,0 +1,10 @@
+[Unit]
+Description=ArcherOS memory: ask the card's speed once the console is up
+
+[Timer]
+# Not in the boot's way.
+OnBootSec=30
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target
