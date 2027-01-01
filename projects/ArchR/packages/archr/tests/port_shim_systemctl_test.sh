@@ -3,8 +3,9 @@
 # Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
 
 # Host test for the ports' systemctl shim: starting, stopping or restarting
-# EmulationStation (which ArchR does not have) succeeds without calling the
-# real systemctl; every other call reaches it unchanged, with its exit code.
+# EmulationStation (which ArchR does not have) or the launcher's own session
+# (which holds the running port) succeeds without calling the real
+# systemctl; every other call reaches it unchanged, with its exit code.
 # runemu.sh puts the shim first on a port's PATH.
 #   bash projects/ArchR/packages/archr/tests/port_shim_systemctl_test.sh
 
@@ -49,7 +50,16 @@ check "start emustation"              "$(run start emustation)"                 
 check "status passes through"         "$(run status emustation)"                   "5:status emustation"
 check "is-active passes through"      "$(run is-active emustation)"                "5:is-active emustation"
 check "other unit passes through"     "$(run restart input)"                       "5:restart input"
-check "mixed units pass through"      "$(run restart emustation input)"            "5:restart emustation input"
+check "mixed units pass through"      "$(run restart emustation input)"            "5:restart input"
+check "stop archr-launcher-session"   "$(run stop archr-launcher-session)"         "0:"
+check "stop ...session.service"       "$(run stop archr-launcher-session.service)" "0:"
+check "restart ...session"            "$(run restart archr-launcher-session)"      "0:"
+check "kill ...session"               "$(run kill -s TERM archr-launcher-session)" "0:"
+check "disable --now ...session"      "$(run disable --now archr-launcher-session)" "0:"
+check "the launcher is left out of a list" \
+  "$(run stop archr-launcher-session archr-playerd smbd)" "5:stop archr-playerd smbd"
+check "options stay with the list"    "$(run --no-block stop smbd archr-launcher-session)" "5:--no-block stop smbd"
+check "is-active ...session passes"   "$(run is-active archr-launcher-session)"    "5:is-active archr-launcher-session"
 check "no arguments pass through"     "$(run)"                                     "5:"
 
 line=$(grep -n 'export PATH="/usr/lib/archr/port-shims:${PATH}"' "${RUNEMU}" | cut -d: -f1)

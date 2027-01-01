@@ -5,33 +5,60 @@
 # re-reads the ports folder when the port returns. runemu.sh puts this
 # directory first on a port's PATH; a start, stop or restart of the
 # menu succeeds here, and everything else goes to the real systemctl.
+#
+# archr-launcher-session is that menu too, and the port runs inside it: a
+# port that stopped it for its memory (NFSMW) closed itself and left a
+# black screen until the console was reset. It is taken out of the list;
+# the other units of the same call still reach systemctl.
 real=${ARCHR_REAL_SYSTEMCTL:-/usr/bin/systemctl}
 
 verb=
-menu=0
-other=0
+value=0
 for arg in "$@"; do
+    if [ "$value" -eq 1 ]; then
+        value=0
+        continue
+    fi
     case "$arg" in
+        -s|-n|-o|-t|-p|-P|-H|-M) value=1 ;;
         -*) ;;
-        *)
-            if [ -z "$verb" ]; then
-                verb=$arg
-                continue
-            fi
-            case "$arg" in
-                emustation|emustation.service|emulationstation|emulationstation.service)
-                    menu=1 ;;
-                *) other=1 ;;
-            esac
-            ;;
+        *) verb=$arg; break ;;
     esac
 done
 
 case "$verb" in
-    start|stop|restart|try-restart|reload|reload-or-restart|try-reload-or-restart)
-        if [ "$menu" -eq 1 ] && [ "$other" -eq 0 ]; then
-            exit 0
-        fi
-        ;;
+    start|stop|restart|try-restart|reload|reload-or-restart|try-reload-or-restart|kill|disable|mask) ;;
+    *) exec "$real" "$@" ;;
 esac
+
+# The same arguments without the menu's units.
+menu=0
+units=0
+seen=0
+value=0
+left=$#
+while [ "$left" -gt 0 ]; do
+    arg=$1
+    shift
+    left=$((left - 1))
+    if [ "$value" -eq 1 ]; then
+        value=0
+    else
+        case "$arg" in
+            -s|-n|-o|-t|-p|-P|-H|-M) value=1 ;;
+            -*) ;;
+            emustation|emustation.service|emulationstation|emulationstation.service|\
+            archr-launcher-session|archr-launcher-session.service)
+                menu=1
+                continue ;;
+            *)
+                if [ "$seen" -eq 0 ]; then seen=1; else units=1; fi ;;
+        esac
+    fi
+    set -- "$@" "$arg"
+done
+
+if [ "$menu" -eq 1 ] && [ "$units" -eq 0 ]; then
+    exit 0
+fi
 exec "$real" "$@"
