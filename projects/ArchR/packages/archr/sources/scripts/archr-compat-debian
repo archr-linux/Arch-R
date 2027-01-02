@@ -195,6 +195,7 @@ enter() {
     mount -t tmpfs -o mode=0755 archr-user "${m}/run/user" 2>/dev/null &&
       ln -s "$(readlink -f "${XDG_RUNTIME_DIR}")" "${m}/run/user/0"
   fi
+  host_displays "${m}"
   mkdir -p "${m}/.host/usr"
   mount -o rbind /usr "${m}/.host/usr" && mount -o remount,bind,ro "${m}/.host/usr"
   # The certificates, DNS and time zone are Arch R's.
@@ -243,7 +244,45 @@ enter() {
     rc=$?
     kill -0 "${child}" 2>/dev/null || break
   done
+  port_displays "${m}"
   return "${rc}"
+}
+
+# The X displays in use (sway's :0) are locked by process numbers of outside,
+# which name nobody in here: westonwrap took the lock for a stale one,
+# removed the lock and sway's socket and waited for that socket for ever
+# (Switchfin), and no port on westonwrap opened again until the next boot,
+# in here or not. In here the lock of a living server names PID 1, this
+# script; what a server that is gone left goes.
+host_displays() { # ROOT [PROC]
+  local m=$1 proc=${2:-/proc} lock pid
+  for lock in "${m}"/tmp/.X*-lock; do
+    [ -f "${lock}" ] || continue
+    pid=$(tr -cd '0-9' <"${lock}")
+    case "$(cat "${proc}/${pid:-none}/comm" 2>/dev/null)" in
+    sway | *weston* | gamescope* | Xwayland | Xorg | X)
+      mkdir -p "${m}/run/archr/compat-debian"
+      printf '%10d\n' 1 >"${m}/run/archr/compat-debian/x-lock" &&
+        mount -o bind,ro "${m}/run/archr/compat-debian/x-lock" "${lock}"
+      ;;
+    *) drop_display "${lock}" ;;
+    esac
+  done
+}
+
+# A server started in here ended with the port; its lock holds a number of
+# in here, which outside is any other process.
+port_displays() { # ROOT
+  local lock
+  for lock in "$1"/tmp/.X*-lock; do
+    [ -f "${lock}" ] && [ "$(tr -cd '0-9' <"${lock}")" != 1 ] && drop_display "${lock}"
+  done
+}
+
+drop_display() { # LOCK
+  local n=${1##*/.X}
+  n=${n%-lock}
+  rm -f "$1" "${1%/*}/.X11-unix/X${n}"
 }
 
 # /.archr/bin: Arch R programs, run by Arch R's loader with its libraries;
@@ -266,13 +305,39 @@ host_tools() {
     printf '#!/bin/sh\nexit 0\n' >"${d}/shims/${t}"
   done
   # The runtime has no mount (ports mount their PortMaster runtimes, such as
-  # weston_pkg) and no lsusb (device_info.txt): Arch R's, only while the
-  # runtime lacks them. --argv0 keeps the name busybox picks its applet by.
-  for t in mount umount lsusb; do
+  # weston_pkg), no lsusb (device_info.txt) and no strings, glxinfo or dbus
+  # (westonwrap and the ports on it): Arch R's, only while the runtime lacks
+  # them. --argv0 keeps the name busybox picks its applet by. A library the
+  # port preloads is made for the runtime's programs, not for these.
+  for t in mount umount lsusb strings glxinfo dbus-daemon; do
     [ -x "/usr/bin/${t}" ] && [ ! -e "${d%/.archr}/usr/bin/${t}" ] || continue
-    printf '#!/bin/sh\nexec /.host%s --library-path /.host/usr/lib --argv0 %s /.host/usr/bin/%s "$@"\n' \
+    printf '#!/bin/sh\nunset LD_PRELOAD\nexec /.host%s --library-path /.host/usr/lib --argv0 %s /.host/usr/bin/%s "$@"\n' \
       "${HOST_LD}" "${t}" "${t}" >"${d}/shims/${t}"
   done
+  if [ -f "${d}/shims/dbus-daemon" ] && [ ! -e "${d%/.archr}/usr/bin/dbus-run-session" ]; then
+    cat >"${d}/shims/dbus-run-session" <<'EOF'
+#!/bin/sh
+# dbus-run-session: a session bus for as long as the command runs, which
+# keeps what the port preloads (Arch R's own would pass it to its loader).
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --) shift; break ;;
+  -*) shift ;;
+  *) break ;;
+  esac
+done
+conf=/usr/share/dbus-1/session.conf
+[ -e "${conf}" ] || conf=/.host${conf}
+bus=$(LD_PRELOAD= /.archr/shims/dbus-daemon --config-file="${conf}" --fork --print-address=1 --print-pid=1)
+pid=${bus##*
+}
+DBUS_SESSION_BUS_ADDRESS=${bus%%
+*}
+export DBUS_SESSION_BUS_ADDRESS
+trap 'kill "${pid}" 2>/dev/null' EXIT
+"$@"
+EOF
+  fi
   chmod 0755 "${d}"/bin/* "${d}"/shims/* 2>/dev/null
 }
 
@@ -308,6 +373,15 @@ host_gl() {
   # westonwrap stopped at "failed to create compositor backend". Arch R's
   # needs only libc (GLIBC_2.17).
   link /usr/lib/libjpeg.so.8
+  # Ports made for Debian 11 systems want OpenSSL 1.1 and take it from the
+  # system (Switchfin with Panfrost); Debian 13 has only 3. Both need libc
+  # alone (GLIBC_2.38).
+  link /usr/lib/compat/libcrypto.so.1.1
+  link /usr/lib/compat/libssl.so.1.1
+  # westonwrap (weston_pkg) asks for libdrm.so, which only Debian's -dev
+  # package has.
+  f=/usr/lib/aarch64-linux-gnu/libdrm.so.2
+  [ -e "${gl%/.archr/gl}${f}" ] && ln -sf "${f}" "${gl}/libdrm.so"
   unset -f link
 }
 

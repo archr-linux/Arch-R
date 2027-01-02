@@ -3,6 +3,7 @@
 
 PKG_NAME="shared-mime-info"
 PKG_VERSION="2.4"
+PKG_REV="2"
 PKG_LICENSE="GPL-2.0-only"
 PKG_SITE="https://freedesktop.org/wiki/Software/shared-mime-info/"
 PKG_URL="https://gitlab.freedesktop.org/xdg/${PKG_NAME}/-/archive/${PKG_VERSION}/${PKG_NAME}-${PKG_VERSION}.tar.bz2"
@@ -25,8 +26,11 @@ post_makeinstall_target() {
   mkdir -p ${SYSROOT_PREFIX}/usr/lib/pkgconfig
     cp shared-mime-info.pc ${SYSROOT_PREFIX}/usr/lib/pkgconfig
 
-  # Create /usr/share/mime/mime.cache
-  if [ "${WINDOWMANAGER}" = "sway" ]; then
-    ${TOOLCHAIN}/bin/update-mime-database ${INSTALL}/usr/share/mime
-  fi
+  # Create /usr/share/mime/mime.cache. This was done only for a window manager
+  # called "sway"; ours is "swaywm-env", and without the file GTK recognizes no
+  # picture, not even a PNG. The folders with one file per type only hold their
+  # descriptions.
+  ${TOOLCHAIN}/bin/update-mime-database ${INSTALL}/usr/share/mime
+  [ -s ${INSTALL}/usr/share/mime/mime.cache ] || die "shared-mime-info: no mime.cache"
+  find ${INSTALL}/usr/share/mime -mindepth 1 -maxdepth 1 -type d ! -name packages -exec rm -r {} +
 }

@@ -3,7 +3,7 @@
 
 PKG_NAME="portmaster"
 PKG_VERSION="2026.11.17-0700"
-PKG_REV="33"
+PKG_REV="34"
 PKG_ARCH="arm aarch64"
 PKG_LICENSE="MIT"
 PKG_SITE="https://github.com/PortsMaster/PortMaster-GUI"
@@ -48,6 +48,10 @@ makeinstall_target() {
     # The zip's libcrypto.so.1.1 is 1.1.1c and comes without libssl.so.1.1;
     # openssl11 (dependency) ships the pair from 1.1.1w.
     rm -f ${INSTALL}/usr/lib/compat/libcrypto.so.1.1
+    # The zip's libgdk_pixbuf opens pictures with modules that are in no
+    # package and came before the system's, which has them built in: GTK
+    # ended ports with "Unable to load image-loading module" (Switchfin).
+    rm -f ${INSTALL}/usr/lib/compat/libgdk_pixbuf-2.0.so.0
 
     # libcodec2.so.0.9, libx264.so.160 e libx265.so.192 (SONAMEs do
     # Debian 11 listados no PortMaster_CFW.md) sao instaladas como
