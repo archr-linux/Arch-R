@@ -8,9 +8,9 @@ PKG_REPLACES="yabasanshiro-sa"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://github.com/pirrypirrypirry/yabasanshiro-pirry"
 PKG_URL="${PKG_SITE}.git"
-# v1.6.2
-PKG_VERSION="ba771f1791bf59b858b2ffdbc25b3cf04a4d8996"
-PKG_REV="3"
+# v1.6.5
+PKG_VERSION="fab667e169c594429fa9a70887ea781e069e9ea2"
+PKG_REV="4"
 PKG_ARCH="aarch64"
 # curl is dlopen()ed at run time (libcurl.so.4) for RetroAchievements
 PKG_DEPENDS_TARGET="toolchain SDL2 openal-soft zlib libpng curl"
