@@ -585,11 +585,15 @@ port_exit_stop() {
   wait "${PORT_EXIT_TIMER}" 2>/dev/null
   PORT_EXIT_TIMER=""
 }
-# One of the two let go before the time: a notice says to hold them, once in
-# the port's run. Some ports close with a tap of the two: it waits, and a
-# port that is gone by then says nothing.
+# One of the two let go before the time: a notice says to hold them, once for
+# the taps of PORT_EXIT_AGAIN seconds. Once in the whole run was not enough:
+# a person went on tapping for 80 s and then cut the power (report
+# 3b330bd55646). Some ports close with a tap of the two: it waits, and a port
+# that is gone by then says nothing.
 : "${PORT_EXIT_HINT:=1}"
-: "${PORT_EXIT_HINTED:=/run/archr/port-exit-hinted}"
+: "${PORT_EXIT_AGAIN:=10}"
+PORT_EXIT_HINTED=""
+PORT_EXIT_HINTED_AT=0
 port_exit_release() {
   local run
   [ -n "${PORT_EXIT_TIMER}" ] || return 0
@@ -598,8 +602,8 @@ port_exit_release() {
   port_exit_stop
   port_runs || return 0
   run="$(cat "${CURRENT_GAME}")"
-  [ "${run}" != "$(cat "${PORT_EXIT_HINTED}" 2>/dev/null)" ] || return 0
-  printf '%s\n' "${run}" >"${PORT_EXIT_HINTED}"
+  [ "${run}" != "${PORT_EXIT_HINTED}" ] || [ $((SECONDS - PORT_EXIT_HINTED_AT)) -ge "${PORT_EXIT_AGAIN}" ] || return 0
+  PORT_EXIT_HINTED=${run} PORT_EXIT_HINTED_AT=${SECONDS}
   (
     sleep "${PORT_EXIT_HINT}"
     port_runs || exit 0

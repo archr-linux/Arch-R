@@ -46,7 +46,7 @@ CURRENT_GAME="${d}/current-game"
 EXIT_SHORTCUT="${d}/exit-shortcut"
 PORT_EXIT_HOLD=1
 PORT_EXIT_HINT=0.2
-PORT_EXIT_HINTED="${d}/hinted"
+PORT_EXIT_AGAIN=2
 PATH="${d}/bin:\${PATH}"
 PROFILE
   cat >"${d}/bin/udevadm" <<STUB
@@ -69,7 +69,7 @@ STUB
   chmod +x "${d}/bin/"*
   INPUT_SENSE_PROFILE="${d}/profile" setsid bash "${SCRIPT}" >/dev/null 2>&1 &
   local pid=$!
-  sleep 4
+  sleep 5
   kill -TERM -- "-${pid}" 2>/dev/null
   wait "${pid}" 2>/dev/null
   sleep 0.2
@@ -90,7 +90,8 @@ BOTH=("${SEL1}" "${STA1}" "${SEL0}" "${STA0}")
   scene "port: the two held alone close it, once" "port-stop" "/roms/ports/a.sh" "@port" "" "${SEL1}" "${STA1}" "sleep 1.6" "${SEL0}" "${STA0}" &
   scene "port: let go before the time" "osd send port-exit" "/roms/ports/a.sh" "@port" "" "${SEL1}" "${STA1}" "sleep 0.5" "${STA0}" "sleep 1" "${SEL0}" &
   scene "port: another button meanwhile is the port's" "" "/roms/ports/a.sh" "@port" "" "${SEL1}" "${STA1}" "sleep 0.3" "${A1}" "sleep 1.3" "${STA0}" &
-  scene "port: the notice comes once in a run" "osd send port-exit" "/roms/ports/a.sh" "@port" "" "${BOTH[@]}" "sleep 0.5" "${BOTH[@]}" &
+  scene "port: tapped again later, it says so again" "osd send port-exit osd send port-exit" "/roms/ports/a.sh" "@port" "" "${BOTH[@]}" "sleep 2.1" "${BOTH[@]}" &
+  scene "port: taps in a row, one notice" "osd send port-exit" "/roms/ports/a.sh" "@port" "" "${BOTH[@]}" "sleep 0.5" "${BOTH[@]}" &
   scene "port: tapped with the exit shortcut turned off" "" "/roms/ports/a.sh" "@port" "hotkey.exit.enabled=0" "${BOTH[@]}" &
   scene "port: held, the exit shortcut turned off" "" "/roms/ports/a.sh" "@port" "hotkey.exit.enabled=0" "${SEL1}" "${STA1}" "sleep 1.6" &
   scene "port: L1 + Select + Start closes it at once" "port-stop" "/roms/ports/a.sh" "@port" "" "${L11}" "${SEL1}" "${STA1}" "sleep 1.6" &
@@ -105,4 +106,4 @@ BOTH=("${SEL1}" "${STA1}" "${SEL0}" "${STA0}")
   scene "installer: never by accident" "" "" "installer" "" "${BOTH[@]}" &
   wait
 } | tee "${TMP}/out"
-[ "$(grep -c '^ok ' "${TMP}/out")" = 24 ] || exit 1
+[ "$(grep -c '^ok ' "${TMP}/out")" = 25 ] || exit 1
