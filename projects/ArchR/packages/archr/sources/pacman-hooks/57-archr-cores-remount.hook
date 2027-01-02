@@ -3,6 +3,8 @@
 # mounted before that kept serving the old one until the next boot: a
 # fixed core never reached the games. Mount it again after a transaction
 # that changes cores; the lazy unmount lets a running game keep its own.
+# Its folders are made first: with /storage/.tmp deleted the mount failed and
+# RetroArch had no cores until the next boot.
 [Trigger]
 Operation = Install
 Operation = Upgrade
@@ -13,4 +15,4 @@ Target = usr/lib/libretro/*
 [Action]
 Description = Refreshing the RetroArch cores folder...
 When = PostTransaction
-Exec = /bin/sh -c 'mountpoint -q /tmp/cores || exit 0; umount -l /tmp/cores && systemctl restart tmp-cores.mount'
+Exec = /bin/sh -c 'mountpoint -q /tmp/cores || exit 0; mkdir -p /storage/cores /storage/.tmp/cores-workdir; umount -l /tmp/cores && systemctl restart tmp-cores.mount'
