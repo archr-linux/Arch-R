@@ -16,7 +16,7 @@ PKG_NAME="archr"
 # versions; the install silently skipped a PKG_INSTALL dir that did not
 # exist and the image assembly then failed in post_install.
 PKG_VERSION="$(date +%Y%m%d)"
-PKG_REV="233"
+PKG_REV="234"
 PKG_LICENSE="GPLv2"
 PKG_SITE=""
 PKG_URL=""
@@ -270,6 +270,9 @@ EOF
   # The kernel's sleep: the blink pauses, and the LEDs come back on waking.
   install -Dm755 ${PKG_DIR}/sources/systemd/archr-leds.sleep \
     ${INSTALL}/usr/lib/systemd/system-sleep/archr-leds
+  # Two real sleeps in a row without waking up: the alternative sleep.
+  install -Dm755 ${PKG_DIR}/sources/systemd/archr-sleep-guard.sleep \
+    ${INSTALL}/usr/lib/systemd/system-sleep/archr-sleep-guard
   # Out of memory, the OOM killer takes the process it scores highest, and
   # the GPU memory sway and the launcher map counts for them: on a 512 MB
   # console it killed sway and left a black screen. They are protected;
@@ -328,6 +331,8 @@ EOF
   # Repeated kernel crashes: the CPU's ceiling drops to 1296 MHz.
   cp ${PKG_DIR}/sources/systemd/archr-cpu-rescue.service ${units}
   ln -sf ../archr-cpu-rescue.service ${units}/multi-user.target.wants/archr-cpu-rescue.service
+  cp ${PKG_DIR}/sources/systemd/archr-sleep-guard.service ${units}
+  ln -sf ../archr-sleep-guard.service ${units}/multi-user.target.wants/archr-sleep-guard.service
   # The RAM speed on the RK3326 (archr-ddr-speed): px30_dmc boots capped
   # at 528 and this lifts the cap to the user's choice (system.ddr.mhz,
   # 666 by default) once the board has shown it takes it.

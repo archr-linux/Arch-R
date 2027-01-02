@@ -1,0 +1,14 @@
+[Unit]
+Description=ArcherOS: back to the alternative sleep when the real one never wakes
+RequiresMountsFor=/storage
+# The sleep mode is applied there.
+After=archr-autostart.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/archr-sleep-guard boot
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

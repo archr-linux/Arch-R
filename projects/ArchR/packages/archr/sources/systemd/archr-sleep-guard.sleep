@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2027-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# systemd-sleep hook: notes the kernel's sleep and the waking up.
+exec /usr/bin/archr-sleep-guard "$1"

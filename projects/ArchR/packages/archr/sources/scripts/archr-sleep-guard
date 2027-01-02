@@ -1,0 +1,81 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2027-present ArchR (https://github.com/archr-linux/Arch-R)
+#
+# archr-sleep-guard pre|post|boot: on some consoles the kernel's sleep
+# ("Real sleep") never comes back: the last line of their log is "PM:
+# suspend entry (deep)" and only holding the power button helps. After
+# LOST sleeps in a row like that, the console returns by itself to the
+# alternative sleep, with a notice on the screen. One sleep it wakes up
+# from starts the count over, and so does the user's own change; switched
+# on again, it needs as many new ones.
+#
+# pre and post come from systemd-sleep (system-sleep/archr-sleep-guard),
+# boot from archr-sleep-guard.service.
+
+R=${ARCHR_SLEEP_ROOT:-}	# tests: a scratch root
+LOST=2
+LOW_BATTERY=10
+STATE=${R}/storage/.config/archr-sleep-guard
+
+# Going to sleep writes one small file and waits for the card to have it.
+case "$1" in
+  pre)
+    # Almost empty, the battery may end during the sleep: not a failure.
+    level=$(cat "${R}/sys/class/power_supply/battery/capacity" 2>/dev/null)
+    [[ "${level}" =~ ^[0-9]+$ ]] && [ "${level}" -le "${LOW_BATTERY}" ] && exit 0
+    mkdir -p "${STATE}" && : >"${STATE}/asleep" && sync "${STATE}/asleep" "${STATE}"
+    exit 0
+    ;;
+  post)
+    rm -f -- "${STATE}/asleep" "${STATE}/lost"
+    exit 0
+    ;;
+  boot) ;;
+  *) exit 2 ;;
+esac
+
+[ -d "${STATE}" ] || exit 0
+
+# shellcheck source=/dev/null
+. "${ARCHR_SLEEP_PROFILE:-/etc/profile}"
+
+log() { echo "archr-sleep-guard: $*"; }
+
+notice() {
+  local title detail
+  case "$(get_setting system.language 2>/dev/null)" in
+    pt*) title="Suspensão real desligada"; detail="O console não voltou da suspensão ${LOST} vezes seguidas e agora usa a alternativa. Para religar: Configurações › Bateria." ;;
+    es*) title="Suspensión real desactivada"; detail="La consola no volvió de la suspensión ${LOST} veces seguidas y ahora usa la alternativa. Para reactivarla: Configuración › Batería." ;;
+    ru*) title="Настоящий сон отключён"; detail="Консоль ${LOST} раза подряд не проснулась и теперь использует обычный сон. Включить снова: Настройки › Батарея." ;;
+    de*) title="Echter Ruhezustand ausgeschaltet"; detail="Die Konsole ist ${LOST}-mal nacheinander nicht aufgewacht und nutzt jetzt die Alternative. Wieder einschalten: Einstellungen › Akku." ;;
+    zh*) title="已关闭真实休眠"; detail="主机连续 ${LOST} 次未能从休眠中恢复，现改用替代休眠。重新开启：设置 › 电池。" ;;
+    *) title="Real sleep switched off"; detail="The console did not wake up ${LOST} times in a row and now uses the alternative sleep. To switch it back on: Settings › Battery." ;;
+  esac
+  archr-toast error errors "${title}" "${detail}" >/dev/null 2>&1 || :
+}
+
+if [ "$(get_setting system.suspend.experimental)" != 1 ]; then
+  rm -f -- "${STATE}/asleep" "${STATE}/lost"
+  exit 0
+fi
+[ -e "${STATE}/asleep" ] || exit 0
+
+lost=$(cat "${STATE}/lost" 2>/dev/null)
+[[ "${lost}" =~ ^[0-9]+$ ]] || lost=0
+lost=$((lost + 1))
+echo "${lost}" >"${STATE}/lost"
+rm -f -- "${STATE}/asleep"
+log "the console did not come back from its last sleep: ${lost} in a row"
+
+# The quirk puts the alternative sleep back, as when the option is off.
+quirk=${R}/usr/lib/autostart/quirks/platforms/${HW_DEVICE}/030-suspend_mode
+if [ "${lost}" -ge "${LOST}" ] && [ -x "${quirk}" ]; then
+  if set_setting system.suspend.experimental 0 && "${quirk}"; then
+    log "back to the alternative sleep"
+    rm -f -- "${STATE}/lost"
+    notice
+  fi
+fi
+sync
+exit 0
