@@ -87,6 +87,15 @@ export SDL_VIDEO_DRIVER=x11 SDL_VIDEODRIVER=wayland
 check "SDL 3's own variable says x11: its own" "taken own" "$(run beside 2)"
 check "SDL 2 does not read SDL 3's variable" "taken system" "$(run beside 1)"
 unset SDL_VIDEO_DRIVER
+
+# The x86 one under box64: the system's SDL has a name of its own there.
+$cc -shared -fPIC -O2 -Wall -Werror -DSDL_BY_NAME -o "$t/x86.so" "$here/../sources/port-sdl.c" -ldl || exit 1
+mkdir "$t/box"
+cp "$t/usr/lib/libSDL2-2.0.so.0" "$t/box/libSDL2-2.0.so.1"
+by_name() { LD_LIBRARY_PATH="$t/box" SDL_DYNAMIC_API="$t/x86.so" run "$@"; }
+check "x86, no Wayland: the system's" "taken system" "$(by_name beside)"
+check "x86 with Wayland: its own" "taken own" "$(by_name beside-DWAYLAND)"
+
 mv "$t/usr/lib/libSDL2-2.0.so.0" "$t/usr/lib/gone"
 check "no system SDL: its own" "taken own" "$(run beside)"
 echo "1..$n"

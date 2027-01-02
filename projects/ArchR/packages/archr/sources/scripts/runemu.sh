@@ -689,13 +689,13 @@ function port_render_driver() {
 # Many ports bring an SDL built without Wayland, often inside the program:
 # "wayland not available", and the port ended (66 consoles in the reports).
 # SDL lets another one take over; port-sdl.so (compat-port-sdl) gives the
-# system's to those alone. Two files: 64-bit and 32-bit programs each open
-# the one that fits.
+# system's to those alone. Three files, 64-bit, 32-bit and x86 under box64:
+# each program opens the one that fits.
 function port_sdl() {
   local r=${PORT_SDL_ROOT:-}
   [ -e "${r}/usr/lib/archr/port-sdl.so" ] || return 0
   [ -n "${SDL_DYNAMIC_API}" ] && return 0
-  export SDL_DYNAMIC_API="${r}/usr/lib/archr/port-sdl.so,${r}/usr/lib32/archr/port-sdl.so"
+  export SDL_DYNAMIC_API="${r}/usr/lib/archr/port-sdl.so,${r}/usr/lib32/archr/port-sdl.so,${r}/usr/share/box64/lib/port-sdl.so"
   export SDL3_DYNAMIC_API="${SDL_DYNAMIC_API}"
 }
 
