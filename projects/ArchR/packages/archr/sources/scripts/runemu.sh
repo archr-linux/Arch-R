@@ -289,6 +289,18 @@ CURRENT_GAME="/run/archr/current-game"
 NETWORK_PLAY="No"
 SET_SETTINGS_TMP="/tmp/shader"
 OUTPUT_LOG="${LOG_DIRECTORY}/${LOG_FILE}"
+# /var/log is a bind of LOG_STORE. Deleted while the console is on (a file
+# manager, the PC), nothing can be written there, and a command whose output
+# goes to a file that cannot be opened is not run: no game started until the
+# next boot (report e1d8a05fa74c).
+LOG_STORE="/storage/.cache/log"
+function log_folder() {
+  { : >>"${OUTPUT_LOG}"; } 2>/dev/null && return
+  mkdir -p "${LOG_STORE}" 2>/dev/null && umount -l "${LOG_DIRECTORY}" 2>/dev/null
+  mount --bind "${LOG_STORE}" "${LOG_DIRECTORY}" 2>/dev/null
+  { : >>"${OUTPUT_LOG}"; } 2>/dev/null || OUTPUT_LOG="${TMPDIR:-/tmp}/${LOG_FILE}"
+}
+log_folder
 SCRIPT_NAME=$(basename "$0")
 GAMBATTE_OPT="/storage/.config/retroarch/config/Gambatte/Gambatte.opt"
 GAMBATTE_OPT_SAVED="/tmp/.runemu-gambatte.opt"
