@@ -3,7 +3,7 @@
 
 PKG_NAME="emulators"
 # The version is constant, so PKG_REV is what publishes a catalog change.
-PKG_REV="20"
+PKG_REV="21"
 PKG_LICENSE="GPLv2"
 PKG_SITE="https://arch-r.io"
 PKG_SECTION="emulation" # Do not change to virtual or makeinstall_target will not execute.
@@ -150,6 +150,10 @@ makeinstall_target() {
 
   ### Add themes directory
   add_system_dir /storage/roms/themes
+
+  ### Modules and boot screens the launcher installs from the card, offline
+  add_system_dir /storage/roms/modules
+  add_system_dir /storage/roms/bootscreens
 
   ### Add the screenshots directory: RetroArch saves "default" in place of
   ### a screenshot_directory that does not exist yet.

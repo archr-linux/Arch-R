@@ -1,0 +1,30 @@
+{
+  "serial": 12,
+  "expires": 1806518683,
+  "modules": [
+    {
+      "repo": "archr-linux/archr-module-bateria-detalhada",
+      "digest": "sha256:823446196ab8c8857f71bde7708812853828cba53c87432db01f5f225b07b859"
+    },
+    {
+      "repo": "archr-linux/archr-module-perfil-cpu",
+      "digest": "sha256:ad517cbfb8b246cf338c973097a78c6f21671ac81b2d06c1afc09722a76f143f"
+    },
+    {
+      "repo": "archr-linux/archr-module-ajuste-cpu",
+      "digest": "sha256:7fe6ed9c28bb2c66facc2db6adf03e46d8f3c20a275cdd5efcd842da1c1985ed"
+    },
+    {
+      "repo": "archr-linux/archr-module-itchio",
+      "digest": "sha256:00bd678638b56e6a7648e5a50c7412a1890040e04c42efe67d601cf2df83e4c5"
+    },
+    {
+      "repo": "archr-linux/archr-module-desempenho",
+      "digest": "sha256:5ca3bd50bcee461c30d98718184ef255cbbc20a4252bd010805d585d2cffb0ea"
+    },
+    {
+      "repo": "archr-linux/archr-module-arquivos",
+      "digest": "sha256:1153f91e0939fbefcaf9fc56be3272a0e2c5397e59c48bdfac26aca684afe749"
+    }
+  ]
+}

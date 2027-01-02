@@ -2,8 +2,8 @@
 # Copyright (C) 2026 ArchR (https://github.com/archr-linux/Arch-R)
 
 PKG_NAME="archr-launcher"
-PKG_VERSION="ed8559298a3cd6aa27cc5afca017f8e730b44e1a"
-PKG_SHA256="3d8223c8c6419b7c4a6bb2fb3d12691acd28a7b2ace2eb6a1c840644bf1c7bdc"
+PKG_VERSION="31fd73db283a605501d90d9c5877f849614a5590"
+PKG_SHA256="a6bec29be5d810044ee9d542ad752bac21fbf30b94ad65a94f83b99de6fcab2c"
 PKG_ARCH="aarch64"
 # Bundled fonts retain their separate OFL licenses.
 PKG_LICENSE="GPL-2.0-or-later"
@@ -99,6 +99,11 @@ makeinstall_target() {
     cp -a "${PKG_BUILD}/themes/${theme}" "${INSTALL}/usr/share/archr-launcher/themes/"
   done
   install -m644 "${PKG_BUILD}"/locales/*.toml "${INSTALL}/usr/share/archr-launcher/locales/"
+  # The signed list of reviewed modules (archr-linux/archr-modules): a module
+  # copied to the card has its seal without a network. Newer ones come online.
+  install -m644 "${PKG_DIR}/sources/modules-reviewed.json" \
+    "${PKG_DIR}/sources/modules-reviewed.json.sig" \
+    "${INSTALL}/usr/share/archr-launcher/"
 
   # Not enabled: autostart starts it through UI_SERVICE (090-ui_service).
 }
