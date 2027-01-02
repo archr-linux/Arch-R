@@ -21,9 +21,11 @@
 
 typedef int (*entry_fn)(uint32_t version, void *table, uint32_t size);
 
+#ifndef SDL_BY_NAME
 /* An address in this library. Not SDL_DYNAPI_entry's: the port's SDL exports
  * the same name, and the loader gives that one. */
 static const char here[] = "port-sdl";
+#endif
 
 struct object {
   const void *inside; /* an address in it: what to look for */
@@ -101,20 +103,34 @@ static int told_wayland(uint32_t version) {
 
 /* /usr/lib/archr/port-sdl.so takes /usr/lib/libSDL2-2.0.so.0: the same with
  * /usr/lib32, and with /.host/usr in the Debian mode. */
+static int system_lib(char *path, size_t room, const char *name) {
+#ifdef SDL_BY_NAME
+  /* An x86 program: box64 answers some names with the system's SDL. Its usual
+   * name gives the port's own file when there is one (BOX64_PREFER_EMULATED,
+   * BOX64_EMULATED_LIBS); .so.1 is a name nobody ships. */
+  if (!strcmp(name, "libSDL2-2.0.so.0")) name = "libSDL2-2.0.so.1";
+  return snprintf(path, room, "%s", name) < (int)room;
+#else
+  Dl_info me;
+  size_t dir;
+
+  if (!dladdr(here, &me) || !me.dli_fname) return 0;
+  dir = strlen(me.dli_fname);
+  for (int up = 0; up < 2; up++) {
+    while (dir && me.dli_fname[dir - 1] != '/') dir--;
+    if (!dir) return 0;
+    dir--;
+  }
+  return snprintf(path, room, "%.*s/%s", (int)dir, me.dli_fname, name) < (int)room;
+#endif
+}
+
 static int system_sdl(uint32_t version, void *table, uint32_t size) {
   char path[PATH_MAX];
-  Dl_info me;
   void *lib;
   entry_fn entry;
 
-  if (!dladdr(here, &me) || !me.dli_fname) return -1;
-  for (int up = 0; up < 2; up++) {
-    if (!up && snprintf(path, sizeof(path), "%s", me.dli_fname) >= (int)sizeof(path) - 32) return -1;
-    char *slash = strrchr(path, '/');
-    if (!slash) return -1;
-    *slash = 0;
-  }
-  strcat(path, version == 2 ? "/libSDL3.so.0" : "/libSDL2-2.0.so.0");
+  if (!system_lib(path, sizeof(path), version == 2 ? "libSDL3.so.0" : "libSDL2-2.0.so.0")) return -1;
   lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
   entry = lib ? (entry_fn)dlsym(lib, "SDL_DYNAPI_entry") : NULL;
   return entry ? entry(version, table, size) : -1;
