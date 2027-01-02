@@ -107,4 +107,7 @@ EOF
     exit 1
   fi
   rm -f "${BACKUP}"
+  # On the card now: a console switched off by force right after the change
+  # came back with a sleep.conf of zeros, and real sleep is the default then.
+  sync "${SLEEP_CONF}"
 fi

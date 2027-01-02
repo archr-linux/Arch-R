@@ -45,12 +45,12 @@ log() { echo "archr-sleep-guard: $*"; }
 notice() {
   local title detail
   case "$(get_setting system.language 2>/dev/null)" in
-    pt*) title="Suspensão real desligada"; detail="O console não voltou da suspensão ${LOST} vezes seguidas e agora usa a alternativa. Para religar: Configurações › Bateria." ;;
-    es*) title="Suspensión real desactivada"; detail="La consola no volvió de la suspensión ${LOST} veces seguidas y ahora usa la alternativa. Para reactivarla: Configuración › Batería." ;;
-    ru*) title="Настоящий сон отключён"; detail="Консоль ${LOST} раза подряд не проснулась и теперь использует обычный сон. Включить снова: Настройки › Батарея." ;;
-    de*) title="Echter Ruhezustand ausgeschaltet"; detail="Die Konsole ist ${LOST}-mal nacheinander nicht aufgewacht und nutzt jetzt die Alternative. Wieder einschalten: Einstellungen › Akku." ;;
-    zh*) title="已关闭真实休眠"; detail="主机连续 ${LOST} 次未能从休眠中恢复，现改用替代休眠。重新开启：设置 › 电池。" ;;
-    *) title="Real sleep switched off"; detail="The console did not wake up ${LOST} times in a row and now uses the alternative sleep. To switch it back on: Settings › Battery." ;;
+    pt*) title="Suspensão real desligada"; detail="Não acordou ${LOST} vezes seguidas. Para religar: Configurações › Bateria." ;;
+    es*) title="Suspensión real desactivada"; detail="No despertó ${LOST} veces seguidas. Para reactivarla: Configuración › Batería." ;;
+    ru*) title="Настоящий сон отключён"; detail="Консоль ${LOST} раза подряд не проснулась. Включить: Настройки › Батарея." ;;
+    de*) title="Echter Ruhezustand ausgeschaltet"; detail="${LOST}-mal nacheinander nicht aufgewacht. Wieder an: Einstellungen › Akku." ;;
+    zh*) title="已关闭真实休眠"; detail="连续 ${LOST} 次未能唤醒。重新开启：设置 › 电池。" ;;
+    *) title="Real sleep switched off"; detail="It did not wake up ${LOST} times in a row. Back on: Settings › Battery." ;;
   esac
   archr-toast error errors "${title}" "${detail}" >/dev/null 2>&1 || :
 }
