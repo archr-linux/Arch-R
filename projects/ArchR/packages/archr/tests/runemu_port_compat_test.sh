@@ -270,7 +270,7 @@ toast >/dev/null
 printf 'nxv7: game directory missing\n' >"${OUTPUT_LOG}"
 PORT_COMPAT=1
 mkdir -p "${COMPAT_STATE}/wanted"
-for run in "84 8 " "84 600 Mark.sh" "0 8 Mark.sh"; do
+for run in "84 8 " "84 600 Mark.sh" "0 8 Mark.sh" "143 8 Mark.sh"; do
   read -r rc secs left <<<"${run}"
   : >"${COMPAT_STATE}/wanted/Mark.sh"
   port_compat_learn "${PORTS}/Mark.sh" 0 "${secs}" "${rc}"

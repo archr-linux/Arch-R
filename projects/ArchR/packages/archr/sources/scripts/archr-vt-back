@@ -12,9 +12,50 @@
 SWAY_TTY=tty1
 ACTIVE_FILE=${ARCHR_VT_ACTIVE:-/sys/class/tty/tty0/active}
 
+DRI_STATE=${ARCHR_DRI_STATE:-/sys/kernel/debug/dri/*/state}
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/var/run/0-runtime-dir}
+export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}
+
+# The other way to lose the screen: Weston (PortMaster's westonwrap) ended by
+# a signal puts the terminal it found, sway's own, in text mode. The kernel's
+# console takes the screen and sway keeps failing to draw ("Atomic commit
+# failed: Invalid argument"): a frozen picture until the next start. Graphics
+# mode alone is not enough, sway has to set its screens again.
+console_has_screen() {
+  # shellcheck disable=SC2086 # a pattern
+  grep -qsF 'allocated by = [fbcon]' ${DRI_STATE}
+}
+take_from_console() {
+  echo "archr-vt-back: the console took the screen, it goes back to sway" >&2
+  python3 -I - graphics "${SWAY_TTY}" <<'PY' || return 1
+import fcntl, os, sys
+KDSETMODE, KD_GRAPHICS = 0x4B3A, 1
+fd = os.open("/dev/" + sys.argv[-1], os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+fcntl.ioctl(fd, KDSETMODE, KD_GRAPHICS)
+PY
+  if [ -z "${SWAYSOCK:-}" ]; then
+    for SWAYSOCK in "${XDG_RUNTIME_DIR}"/sway-ipc*.sock; do :; done
+    export SWAYSOCK
+  fi
+  swaymsg 'output * power off' >/dev/null
+  swaymsg 'output * power on' >/dev/null
+}
+
+# A Weston whose port is gone (wp_weston, the name in PortMaster's package)
+# stays until the game's scope is stopped, after this, and the TERM it gets
+# then is what makes it put the terminal in text mode. Killed here, it never
+# does: the screen is not lost, and the menu comes back at once.
+# shellcheck disable=SC2086 # one pid per word
+WESTON=$(pidof weston wp_weston) && kill -KILL ${WESTON} 2>/dev/null
+
 active=$(cat "${ACTIVE_FILE}" 2>/dev/null)
 case "${active}" in
-  "" | "${SWAY_TTY}") exit 0 ;;
+  "") exit 0 ;;
+  "${SWAY_TTY}")
+    console_has_screen || exit 0
+    take_from_console
+    exit
+    ;;
 esac
 echo "archr-vt-back: ${active} was left active, the screen goes back to sway (${SWAY_TTY})" >&2
 
@@ -28,8 +69,6 @@ fcntl.ioctl(fd, VT_ACTIVATE, int(sway[3:]))
 PY
 
 # sway has its output back a moment later: what comes next draws on it.
-export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/var/run/0-runtime-dir}
-export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}
 for _ in {1..30}; do
   wlr-randr 2>/dev/null | grep -q 'Enabled: yes' && exit 0
   sleep 0.1

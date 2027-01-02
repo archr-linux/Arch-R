@@ -34,18 +34,73 @@ if [ "$n" -gt 0 ]; then echo $((n - 1)) >"${D}/late"; exit 0; fi
 printf 'DSI-1 "(null)"\n  Enabled: yes\n'
 STUB
 printf '#!/bin/bash\n:\n' >"${TMP}/bin/sleep"
+# A swaymsg that writes down what it is asked and has the screen back after "on".
+cat >"${TMP}/bin/swaymsg" <<'STUB'
+#!/bin/bash
+D=$(dirname "$(dirname "$0")")
+echo "$*" >>"${D}/sway"
+STUB
 chmod +x "${TMP}"/bin/*
 run() { # active terminal, [late], [refuses]
-  rm -f "${TMP}"/{calls,asked,late,refuses}
+  rm -f "${TMP}"/{calls,asked,late,refuses,sway}
   echo "$1" >"${TMP}/active"
   [ -n "${2:-}" ] && echo "$2" >"${TMP}/late"
   [ -n "${3:-}" ] && : >"${TMP}/refuses"
-  PATH="${TMP}/bin:${PATH}" ARCHR_VT_ACTIVE="${TMP}/active" bash "${SCRIPT}" 2>"${TMP}/err"
+  PATH="${TMP}/bin:${PATH}" ARCHR_VT_ACTIVE="${TMP}/active" ARCHR_DRI_STATE="${TMP}/state" bash "${SCRIPT}" 2>"${TMP}/err"
   RC=$?
 }
 run tty1
 check "sway's terminal is active: nothing is done" "$(cat "${TMP}/calls" "${TMP}/asked" 2>/dev/null)" ""
 check "... and it is no error" "${RC}" 0
+# Weston's own seatd, ended by a signal, puts sway's terminal in text mode:
+# the kernel's console takes the screen and every frame of sway's fails
+# ("Atomic commit failed: Invalid argument", Switchfin 2027-01-02).
+printf 'plane[32]: plane-0\n\tcrtc=crtc-0\n\tfb=41\n\t\tallocated by = sway\n' >"${TMP}/state"
+run tty1
+check "sway has the screen: nothing is done" "$(cat "${TMP}/calls" "${TMP}/sway" 2>/dev/null)" ""
+printf 'plane[32]: plane-0\n\tcrtc=crtc-0\n\tfb=41\n\t\tallocated by = [fbcon]\n' >"${TMP}/state"
+run tty1
+check "the console has the screen: sway's terminal goes to graphics mode" "$(cat "${TMP}/calls")" "graphics tty1"
+check "... and sway sets its screens again" "$(cat "${TMP}/sway")" "output * power off
+output * power on"
+check "... and it is no error" "${RC}" 0
+check "... and the journal says so" "$(grep -c 'console' "${TMP}/err")" 1
+# A Weston left behind by its port: told to end (TERM, what stopping the
+# game's scope does) it puts the terminal in text mode; it is killed before.
+cat >"${TMP}/weston" <<'STUB'
+#!/bin/bash
+D=$(dirname "$0")
+end() {
+  kill "${S}"
+  printf '\t\tallocated by = [fbcon]\n' >"${D}/state"
+  exit
+}
+trap end TERM
+sleep 30 &
+S=$!
+echo up >"${D}/up"
+wait "${S}"
+STUB
+cat >"${TMP}/bin/pidof" <<'STUB'
+#!/bin/bash
+D=$(dirname "$(dirname "$0")")
+# PortMaster's weston_pkg names it wp_weston.
+[[ " $* " = *" wp_weston "* ]] && kill -0 "$(cat "${D}/pid" 2>/dev/null)" 2>/dev/null && cat "${D}/pid"
+STUB
+chmod +x "${TMP}/weston" "${TMP}/bin/pidof"
+weston() {
+  rm -f "${TMP}/up"
+  printf '\t\tallocated by = sway\n' >"${TMP}/state"
+  bash "${TMP}/weston" 2>/dev/null &
+  echo $! >"${TMP}/pid"
+  disown
+  until [ -e "${TMP}/up" ]; do :; done
+}
+weston
+run tty1
+check "a Weston left behind is closed" "$(kill -0 "$(cat "${TMP}/pid")" 2>/dev/null && echo alive)" ""
+check "... with no chance to lose the screen" "$(cat "${TMP}/calls" "${TMP}/sway" 2>/dev/null)$(grep -c fbcon "${TMP}/state")" 0
+rm -f "${TMP}/state" "${TMP}/pid"
 run tty2
 check "another terminal is active: it is left for sway's" "$(cat "${TMP}/calls")" "tty2 tty1"
 check "... and it is no error" "${RC}" 0

@@ -4,6 +4,29 @@
 # Copyright (C) 2019-present Shanti Gilbert (https://github.com/shantigilbert)
 # Copyright (C) 2023 JELOS (https://github.com/JustEnoughLinuxOS)
 
+# PORT ARGUMENTS
+# A port closes itself with PortMaster's gptokeyb, "pkill -f NAME": every
+# process with the name in its command line. The port's own path is in ours,
+# so runemu.sh ended too and nothing after the game ran. For a port it
+# starts again with its arguments in the environment instead.
+if [ -n "${RUNEMU_ARGV+x}" ]; then
+  eval "set -- ${RUNEMU_ARGV}"
+  unset RUNEMU_ARGV
+else
+  for ARG in "$@"; do
+    case "${ARG}" in
+      *.sh | *.SH)
+        shopt -s execfail
+        RUNEMU_ARGV="${*@Q}" exec "$0"
+        shopt -u execfail
+        unset RUNEMU_ARGV
+        break
+        ;;
+    esac
+  done
+fi
+# END PORT ARGUMENTS
+
 # Source predefined functions and variables
 . /etc/profile
 . /etc/os-release
@@ -891,6 +914,8 @@ function port_compat_learn() { # SCRIPT OFFSET SECONDS EXIT
                 # A port sent to Debian by a mark that fails there at once,
                 # and not for a library: Arch R gets the next run. Without
                 # this the mark stayed and the port never opened again.
+                # One that a signal closed (its own exit, "pkill") did not fail.
+                case "${rc}" in 129 | 130 | 143) return 0 ;; esac
                 if [ "${PORT_COMPAT}" = 1 ] && [ "${rc}" != 0 ] && [ "${seconds}" -lt 30 ] &&
                    [ -e "${COMPAT_STATE}/wanted/${base}" ]; then
                         rm -f "${COMPAT_STATE}/wanted/${base}"
