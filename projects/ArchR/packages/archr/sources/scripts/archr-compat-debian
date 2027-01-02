@@ -255,11 +255,14 @@ enter() {
 # in here or not. In here the lock of a living server names PID 1, this
 # script; what a server that is gone left goes.
 host_displays() { # ROOT [PROC]
-  local m=$1 proc=${2:-/proc} lock pid
+  local m=$1 proc=${2:-/proc} lock pid comm
   for lock in "${m}"/tmp/.X*-lock; do
     [ -f "${lock}" ] || continue
-    pid=$(tr -cd '0-9' <"${lock}")
-    case "$(cat "${proc}/${pid:-none}/comm" 2>/dev/null)" in
+    pid=$(lock_pid "${lock}")
+    [ -n "${pid}" ] || continue
+    comm=
+    [ -d "${proc}/${pid}" ] && read -r comm <"${proc}/${pid}/comm"
+    case "${comm}" in
     sway | *weston* | gamescope* | Xwayland | Xorg | X)
       mkdir -p "${m}/run/archr/compat-debian"
       printf '%10d\n' 1 >"${m}/run/archr/compat-debian/x-lock" &&
@@ -273,16 +276,28 @@ host_displays() { # ROOT [PROC]
 # A server started in here ended with the port; its lock holds a number of
 # in here, which outside is any other process.
 port_displays() { # ROOT
-  local lock
+  local lock pid
   for lock in "$1"/tmp/.X*-lock; do
-    [ -f "${lock}" ] && [ "$(tr -cd '0-9' <"${lock}")" != 1 ] && drop_display "${lock}"
+    [ -f "${lock}" ] || continue
+    pid=$(lock_pid "${lock}")
+    [ -n "${pid}" ] && [ "${pid}" != 1 ] && drop_display "${lock}"
   done
+  return 0
 }
 
+# Without other programs: closing a port ends them too, half way, and a lock
+# read as nothing looked like another server's (sway's socket was removed).
+lock_pid() { # LOCK
+  local n=
+  read -r n <"$1" 2>/dev/null
+  [[ ${n} =~ ^[0-9]+$ ]] && echo "${n}"
+}
+
+# The socket only goes with its lock: one mounted over is in use.
 drop_display() { # LOCK
   local n=${1##*/.X}
   n=${n%-lock}
-  rm -f "$1" "${1%/*}/.X11-unix/X${n}"
+  rm -f "$1" 2>/dev/null && rm -f "${1%/*}/.X11-unix/X${n}"
 }
 
 # /.archr/bin: Arch R programs, run by Arch R's loader with its libraries;

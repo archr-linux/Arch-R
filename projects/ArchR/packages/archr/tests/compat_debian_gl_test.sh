@@ -69,7 +69,7 @@ printf '%10d\n' 999 >"${tmp}/rx/tmp/.X2-lock"
 touch "${tmp}/rx/tmp/.X11-unix/X0" "${tmp}/rx/tmp/.X11-unix/X1"
 (
   mount() { cp "$3" "$4"; }
-  eval "$(sed -n '/^host_displays() {/,/^}/p; /^port_displays() {/,/^}/p; /^drop_display() {/,/^}/p' "${script}")"
+  eval "$(sed -n '/^host_displays() {/,/^}/p; /^port_displays() {/,/^}/p; /^lock_pid() {/,/^}/p; /^drop_display() {/,/^}/p' "${script}")"
   host_displays "${tmp}/rx" "${tmp}/proc"
   ls -A "${tmp}/rx/tmp" "${tmp}/rx/tmp/.X11-unix" | grep X >"${tmp}/x-start"
   printf '%10d\n' 88 >"${tmp}/rx/tmp/.X1-lock"
@@ -78,6 +78,36 @@ touch "${tmp}/rx/tmp/.X11-unix/X0" "${tmp}/rx/tmp/.X11-unix/X1"
 check "the lock of a living X server names PID 1" '[ "$(tr -d " " <"${tmp}/rx/tmp/.X0-lock")" = 1 ]'
 check "locks of ended servers go, sockets too" '[ "$(grep -cE "^(X[12]|\.X[12]-lock)$" "${tmp}/x-start")" = 0 ] && grep -qx X0 "${tmp}/x-start"'
 check "what the port's own server left goes with it" '[ ! -e "${tmp}/rx/tmp/.X1-lock" ] && [ -e "${tmp}/rx/tmp/.X0-lock" ] && [ -e "${tmp}/rx/tmp/.X11-unix/X0" ]'
+# Closing a port ends every program of its group, this script's helpers too:
+# a lock read as nothing was taken for another server's and sway's socket
+# went, while its lock, mounted over, stayed.
+printf '%10d\n' 1 >"${tmp}/rx/tmp/.X0-lock"
+(
+  tr() { return 143; }
+  cat() { return 143; }
+  eval "$(sed -n '/^host_displays() {/,/^}/p; /^port_displays() {/,/^}/p; /^lock_pid() {/,/^}/p; /^drop_display() {/,/^}/p' "${script}")"
+  port_displays "${tmp}/rx"
+)
+check "helpers ended by the closing: sway's socket stays" '[ -e "${tmp}/rx/tmp/.X11-unix/X0" ]'
+touch "${tmp}/rx/tmp/.X11-unix/X0"
+: >"${tmp}/rx/tmp/.X0-lock"
+(
+  eval "$(sed -n '/^host_displays() {/,/^}/p; /^port_displays() {/,/^}/p; /^lock_pid() {/,/^}/p; /^drop_display() {/,/^}/p' "${script}")"
+  port_displays "${tmp}/rx"
+)
+check "an empty lock says nothing: its socket stays" '[ -e "${tmp}/rx/tmp/.X11-unix/X0" ]'
+touch "${tmp}/rx/tmp/.X11-unix/X0"
+printf '%10d\n' 77 >"${tmp}/rx/tmp/.X0-lock"
+(
+  rm() { # as with a mount over the lock: the rest goes
+    local f r=0
+    for f; do case "${f}" in -*) ;; *-lock) r=1 ;; *) command rm -f "${f}" ;; esac; done
+    return "${r}"
+  }
+  eval "$(sed -n '/^host_displays() {/,/^}/p; /^port_displays() {/,/^}/p; /^lock_pid() {/,/^}/p; /^drop_display() {/,/^}/p' "${script}")"
+  port_displays "${tmp}/rx"
+)
+check "a lock that cannot go keeps its socket" '[ -e "${tmp}/rx/tmp/.X11-unix/X0" ]'
 # dbus-run-session: the port gets a bus and what it preloads; the system's
 # programs do not, and the bus ends with the port.
 mkdir -p "${tmp}/rt2/.archr/shims"
