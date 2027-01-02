@@ -265,6 +265,9 @@ EOF
   # The kernel's sleep: the blink pauses, and the LEDs come back on waking.
   install -Dm755 ${PKG_DIR}/sources/systemd/archr-leds.sleep \
     ${INSTALL}/usr/lib/systemd/system-sleep/archr-leds
+  # Two real sleeps in a row without waking up: the alternative sleep.
+  install -Dm755 ${PKG_DIR}/sources/systemd/archr-sleep-guard.sleep \
+    ${INSTALL}/usr/lib/systemd/system-sleep/archr-sleep-guard
   # Out of memory, the OOM killer takes the process it scores highest, and
   # the GPU memory sway and the launcher map counts for them: on a 512 MB
   # console it killed sway and left a black screen. They are protected;
@@ -304,6 +307,8 @@ EOF
   # update brings it enabled.
   cp ${PKG_DIR}/sources/systemd/archr-battery-learn.service ${units}
   ln -sf ../archr-battery-learn.service ${units}/multi-user.target.wants/archr-battery-learn.service
+  cp ${PKG_DIR}/sources/systemd/archr-sleep-guard.service ${units}
+  ln -sf ../archr-sleep-guard.service ${units}/multi-user.target.wants/archr-sleep-guard.service
   # Repeated kernel crashes: the CPU's ceiling drops to 1296 MHz.
   cp ${PKG_DIR}/sources/systemd/archr-cpu-rescue.service ${units}
   ln -sf ../archr-cpu-rescue.service ${units}/multi-user.target.wants/archr-cpu-rescue.service
