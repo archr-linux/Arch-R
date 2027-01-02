@@ -1,0 +1,33 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2027-present ArchR (https://github.com/archr-linux/Arch-R)
+# The screen for a port that draws straight on the display (KMS), as on
+# systems without a compositor: a spare virtual terminal comes to the front
+# and sway lets the display go, which is then free for who opens it.
+# archr-vt-back gives it back to sway after the port (runemu.sh).
+
+ACTIVE_FILE=${ARCHR_VT_ACTIVE:-/sys/class/tty/tty0/active}
+
+spare=$(python3 -I - <<'PY'
+import fcntl, os, struct
+VT_OPENQRY, VT_ACTIVATE = 0x5600, 0x5606
+flags = os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC
+console = os.open("/dev/tty0", flags)
+n = struct.unpack("i", fcntl.ioctl(console, VT_OPENQRY, struct.pack("i", 0)))[0]
+if n < 1:
+    raise SystemExit(1)
+tty = os.open(f"/dev/tty{n}", flags)
+os.write(tty, b"\033[2J\033[H\033[?25l")  # empty, without a cursor
+fcntl.ioctl(tty, VT_ACTIVATE, n)
+print(f"tty{n}")
+PY
+) || { echo "archr-own-screen: no spare terminal" >&2; exit 1; }
+
+# sway answers the switch: until then the screen is still its own.
+for _ in {1..30}; do
+  [ "$(cat "${ACTIVE_FILE}" 2>/dev/null)" = "${spare}" ] && exit 0
+  sleep 0.1
+done
+echo "archr-own-screen: sway did not let the screen go" >&2
+archr-vt-back
+exit 1
