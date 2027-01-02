@@ -976,6 +976,62 @@ function port_compat_learn() { # SCRIPT OFFSET SECONDS EXIT
                 "${name}" "Next time it opens with Debian's libraries"
 }
 
+# Some ports draw straight on the display (KMS), without SDL or Wayland, as on
+# systems where nothing else is on the screen. Here it is sway's, and they ran
+# with a black one (Horizon, in every report of it). Their message marks them,
+# in this run or in a log of theirs from before, and from then on they open on
+# a terminal of their own (archr-own-screen).
+PORT_SCREEN_STATE=${PORT_SCREEN_STATE:-/storage/.cache/archr/port-screen}
+PORT_SCREEN_SIGNS="SetCrtc[^[:cntrl:]]{0,40}(\(-13\)|[Pp]ermission denied)"
+PORT_SCREEN=0
+function port_screen_wanted() { # SCRIPT
+        local script=$1 base=${1##*/} dir log
+        if [ -e "${PORT_SCREEN_STATE}/no/${base}" ]; then
+                # Another version of the port may do better.
+                [ "${script}" -nt "${PORT_SCREEN_STATE}/no/${base}" ] || return 1
+                rm -f "${PORT_SCREEN_STATE}/no/${base}"
+        fi
+        [ -e "${PORT_SCREEN_STATE}/wanted/${base}" ] && return 0
+        dir=$(port_dir "${script}")
+        [ -n "${dir}" ] || return 1
+        while IFS= read -r log; do
+                tail -n 400 "${log}" 2>/dev/null | grep -qaE "${PORT_SCREEN_SIGNS}" || continue
+                mkdir -p "${PORT_SCREEN_STATE}/wanted" && : >"${PORT_SCREEN_STATE}/wanted/${base}"
+                return 0
+        done < <(find "${dir}" -maxdepth 1 -type f \( -name '*.log' -o -name 'log*.txt' \) 2>/dev/null | head -n 5)
+        return 1
+}
+function port_screen_learn() { # SCRIPT OFFSET SECONDS EXIT
+        local script=$1 offset=$2 seconds=${3:-0} rc=${4:-0} base=${1##*/} name
+        if [ "${PORT_SCREEN}" = 1 ]; then
+                # Ended from outside: nothing to learn.
+                case "${rc}" in 129 | 130 | 137 | 143) return 0 ;; esac
+                if [ "${rc}" = 0 ] || [ "${seconds}" -ge 30 ]; then
+                        : >"${PORT_SCREEN_STATE}/wanted/${base}"
+                        return 0
+                fi
+                # Once may be for another reason (the game's files are missing).
+                if [ ! -s "${PORT_SCREEN_STATE}/wanted/${base}" ]; then
+                        echo 1 >"${PORT_SCREEN_STATE}/wanted/${base}"
+                        return 0
+                fi
+                rm -f "${PORT_SCREEN_STATE}/wanted/${base}"
+                mkdir -p "${PORT_SCREEN_STATE}/no" && : >"${PORT_SCREEN_STATE}/no/${base}"
+                log $0 "${base} failed twice on a screen of its own (exit ${rc}, ${seconds} s): not again"
+                return 0
+        fi
+        [ -e "${PORT_SCREEN_STATE}/no/${base}" ] && [ ! "${script}" -nt "${PORT_SCREEN_STATE}/no/${base}" ] && return 0
+        tail -c +$((offset + 1)) "${OUTPUT_LOG}" 2>/dev/null | grep -qaE "${PORT_SCREEN_SIGNS}" || return 0
+        mkdir -p "${PORT_SCREEN_STATE}/wanted" && : >"${PORT_SCREEN_STATE}/wanted/${base}" || return 0
+        rm -f "${PORT_SCREEN_STATE}/no/${base}"
+        log $0 "${base} draws straight on the display: a screen of its own from the next run"
+        name=$(port_title "${script}" "$(port_dir "${script}")")
+        port_compat_toast info errors \
+                "${name}" "Na próxima vez abre com a tela só para ele" \
+                "${name}" "La próxima vez se abre con la pantalla para él solo" \
+                "${name}" "Next time it opens with the screen to itself"
+}
+
 # PortMaster's bind_directories/bind_files mount a port's save folder (in the
 # ports folder) over a path such as ~/.config or /tmp and never take it back. A port deleted
 # afterwards leaves that path on a dead folder, and the next port that uses it
@@ -1606,6 +1662,7 @@ case ${EMULATOR} in
         fi
         port_render_driver
         port_sdl
+        port_screen_wanted "${ROMNAME}" && PORT_SCREEN=1
         if port_compat_wanted "${ROMNAME}"; then
           port_compat_ready "${ROMNAME}" || { prep_end; quit 0; }
           PORT_COMPAT=1
@@ -1816,6 +1873,9 @@ else
           # shellcheck disable=SC2128 # $! is the probe's pid
           PERF_PROBE=$!
         fi
+        if [ "${PORT_SCREEN}" = 1 ]; then
+          archr-own-screen &>>${OUTPUT_LOG} || PORT_SCREEN=0
+        fi
         # Launch the emulator at high priority: with the full-preempt
         # kernel this keeps frame pacing stable when background work
         # (udev, journald, wifi) wakes up mid-frame. Same value dArkOS
@@ -1867,6 +1927,7 @@ fi
 if [ "${PLATFORM}" = "ports" ]; then
   comm -13 <(printf '%s\n' "${PORT_BINDS_BEFORE}") <(port_binds) | port_unbind
   port_compat_learn "${ROMNAME}" "${RUN_OFFSET}" "$((SECONDS - RUN_START))" "${ret_error}"
+  port_screen_learn "${ROMNAME}" "${RUN_OFFSET}" "$((SECONDS - RUN_START))" "${ret_error}"
 fi
 
 ### A failed run is reported, unless reports are off. Its own unit: this
