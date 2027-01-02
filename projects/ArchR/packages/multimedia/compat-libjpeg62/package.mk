@@ -10,7 +10,11 @@ PKG_URL="https://github.com/libjpeg-turbo/libjpeg-turbo/archive/${PKG_VERSION}.t
 PKG_DEPENDS_TARGET="toolchain"
 PKG_LONGDESC="libjpeg-turbo 3.0.1 built with the classic IJG v6b ABI (libjpeg.so.62) for the PortMaster compat layer. ArchR's base libjpeg-turbo ships the jpeg8 ABI (libjpeg.so.8); ports compiled against standard libjpeg-turbo expect libjpeg.so.62 (PortMaster_CFW.md section 4, 'commonly expected'). Installed to /usr/lib/compat and exposed in the default path by archr-compat-symlinks."
 PKG_TOOLCHAIN="cmake"
-PKG_BUILD_FLAGS="+pic"
+# -sysroot: its headers and libjpeg.so link took the place of the base
+# library's in the build area, and what was built after it came out with the
+# v6b ABI. gdk-pixbuf then clashed with the older libjpeg.so.62 that some
+# ports bring (report c97ce24b3330, Morrowind).
+PKG_BUILD_FLAGS="+pic -sysroot"
 
 # Default WITH_JPEG8=OFF yields the SONAME libjpeg.so.62 (vs the base
 # package's WITH_JPEG8=ON which yields libjpeg.so.8). TurboJPEG and the
