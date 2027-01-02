@@ -225,6 +225,7 @@ enter() {
   export PATH=/.archr/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
   export LD_LIBRARY_PATH=/.archr/gl
   export ARCHR_COMPAT=debian
+  host_port_sdl
   # The runtime has Debian's libpipewire (1.4) without its modules. Arch R's
   # (1.2) crash in it (GTA 3 and Vice City, in client-node), and with none
   # OpenAL picks PipeWire and makes no context: sound goes by pipewire-pulse,
@@ -354,6 +355,17 @@ trap 'kill "${pid}" 2>/dev/null' EXIT
 EOF
   fi
   chmod 0755 "${d}"/bin/* "${d}"/shims/* 2>/dev/null
+}
+
+# port-sdl.so (runemu.sh, port_sdl) finds the system's SDL from its own folder:
+# in here both are under /.host.
+host_port_sdl() {
+  local v
+  for v in SDL_DYNAMIC_API SDL3_DYNAMIC_API; do
+    case ${!v:-} in
+      /usr/lib/archr/*) export "${v}=/.host${!v//,/,/.host}" ;;
+    esac
+  done
 }
 
 # /.archr/gl: Arch R's GL for the driver in use, and its SDL2, ahead of
