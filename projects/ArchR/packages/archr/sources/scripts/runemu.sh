@@ -686,6 +686,19 @@ function port_render_driver() {
   export SDL_RENDER_DRIVER=opengles2
 }
 
+# Many ports bring an SDL built without Wayland, often inside the program:
+# "wayland not available", and the port ended (66 consoles in the reports).
+# SDL lets another one take over; port-sdl.so (compat-port-sdl) gives the
+# system's to those alone. Two files: 64-bit and 32-bit programs each open
+# the one that fits.
+function port_sdl() {
+  local r=${PORT_SDL_ROOT:-}
+  [ -e "${r}/usr/lib/archr/port-sdl.so" ] || return 0
+  [ -n "${SDL_DYNAMIC_API}" ] && return 0
+  export SDL_DYNAMIC_API="${r}/usr/lib/archr/port-sdl.so,${r}/usr/lib32/archr/port-sdl.so"
+  export SDL3_DYNAMIC_API="${SDL_DYNAMIC_API}"
+}
+
 function port_exec_bits() {
         local dir file magic
         dir=$(port_dir "$1")
@@ -1592,6 +1605,7 @@ case ${EMULATOR} in
           tools_view
         fi
         port_render_driver
+        port_sdl
         if port_compat_wanted "${ROMNAME}"; then
           port_compat_ready "${ROMNAME}" || { prep_end; quit 0; }
           PORT_COMPAT=1
